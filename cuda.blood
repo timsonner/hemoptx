@@ -47,6 +47,11 @@ pub struct Session {
     pub device: i32
 }
 
+@derive(Eq, Show)
+pub enum KernelArtifact {
+    Ptx(str)
+}
+
 priv struct Api {
     cu_init: u64
     cu_device_get: u64
@@ -69,6 +74,19 @@ pub fn Probe.message(p: Probe) -> str {
         .NoDriver => "no CUDA driver",
         .Ready { driver_version } => "CUDA driver $driver_version",
         .Failed { code } => "CUDA driver error $code",
+    }
+}
+
+pub fn KernelArtifact.image_bytes(artifact: KernelArtifact) -> Vec<u8> {
+    match artifact {
+        .Ptx(ptx) => {
+            let out: Vec<u8> = []
+            for i in 0..ptx.len() {
+                out.push(ptx.byte(i))
+            }
+            out.push(0)
+            out
+        },
     }
 }
 
@@ -98,6 +116,27 @@ priv fn open_libcuda() -> u64 needs { std.mem.Arena, Dyn } {
         CudaError.NoDriver => 0,
         CudaError.Driver { code: _ } => 0,
         CudaError.Alloc => 0,
+    }
+}
+
+priv fn close_lib(lib: u64) needs { Dyn } {
+    if lib != 0 {
+        let _ = Dyn.dlclose(lib)
+    }
+}
+
+priv fn free_ptr(p: u64) needs { Dyn } {
+    if p != 0 {
+        Dyn.free(p)
+    }
+}
+
+priv fn rethrow(e: CudaError) fails { CudaError } {
+    match e {
+        .NoDriver => fail .NoDriver,
+        .MissingSymbol => fail .MissingSymbol,
+        .Alloc => fail .Alloc,
+        .Driver { code } => fail .Driver { code },
     }
 }
 
@@ -166,18 +205,33 @@ priv fn write_u64(p: u64, v: u64) needs { std.Unsafe } {
     std.ffi.MutPtr.from_raw<u64>(p).write(v)
 }
 
+priv fn malloc_bytes(n: u64) -> u64 needs { Dyn } fails { CudaError } {
+    let p = Dyn.malloc(n)
+    if p == 0 {
+        fail .Alloc
+    }
+    p
+}
+
+priv fn write_c_bytes(dst: u64, src: [u8]) needs { std.Unsafe } {
+    let bytes = std.ffi.MutPtr.from_raw<u8>(dst)
+    for i in 0..src.len() {
+        bytes.write_at(i, src[i])
+    }
+}
+
 pub fn probe() -> Probe needs { std.mem.Arena, Dyn, std.Unsafe, Driver } {
     let lib = open_libcuda()
     if lib == 0 {
         return .NoDriver
     }
+    let ver_slot: u64 = 0
     let result = try {
         let api = load_api(lib)?
         check(Driver.cu_init(api.cu_init, 0))?
-        let ver_slot = slot_i32()?
+        ver_slot = slot_i32()?
         check(Driver.cu_driver_get_version(api.cu_driver_get_version, ver_slot))?
         let ver = read_i32(ver_slot)
-        Dyn.free(ver_slot)
         Probe.Ready { driver_version: ver }
     } catch {
         CudaError.NoDriver => .NoDriver,
@@ -185,8 +239,41 @@ pub fn probe() -> Probe needs { std.mem.Arena, Dyn, std.Unsafe, Driver } {
         CudaError.Alloc => .Failed { code: -2 },
         CudaError.Driver { code } => .Failed { code },
     }
-    let _ = Dyn.dlclose(lib)
+    free_ptr(ver_slot)
+    close_lib(lib)
     result
+}
+
+priv fn open_session_on(lib: u64) -> Session needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    let api = load_api(lib)?
+    check(Driver.cu_init(api.cu_init, 0))?
+    let dev_slot = slot_i32()?
+    let opened = try {
+        check(Driver.cu_device_get(api.cu_device_get, dev_slot, 0))?
+        let dev = read_i32(dev_slot)
+        let ctx_slot = slot_u64()?
+        let ctx_ready = try {
+            check(Driver.cu_ctx_create(api.cu_ctx_create, ctx_slot, 0, dev))?
+            let ctx = read_u64(ctx_slot)
+            Session { lib, ctx, device: dev }
+        } catch {
+            e => {
+                free_ptr(ctx_slot)
+                rethrow(e)?
+                Session { lib: 0, ctx: 0, device: 0 }
+            }
+        }
+        free_ptr(ctx_slot)
+        ctx_ready
+    } catch {
+        e => {
+            free_ptr(dev_slot)
+            rethrow(e)?
+            Session { lib: 0, ctx: 0, device: 0 }
+        }
+    }
+    free_ptr(dev_slot)
+    opened
 }
 
 pub fn open_session() -> Session needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -194,74 +281,120 @@ pub fn open_session() -> Session needs { std.mem.Arena, Dyn, std.Unsafe, Driver 
     if lib == 0 {
         fail .NoDriver
     }
-    let api = load_api(lib)?
-    check(Driver.cu_init(api.cu_init, 0))?
-    let dev_slot = slot_i32()?
-    check(Driver.cu_device_get(api.cu_device_get, dev_slot, 0))?
-    let dev = read_i32(dev_slot)
-    Dyn.free(dev_slot)
-    let ctx_slot = slot_u64()?
-    check(Driver.cu_ctx_create(api.cu_ctx_create, ctx_slot, 0, dev))?
-    let ctx = read_u64(ctx_slot)
-    Dyn.free(ctx_slot)
-    Session { lib, ctx, device: dev }
+    try {
+        open_session_on(lib)?
+    } catch {
+        e => {
+            close_lib(lib)
+            rethrow(e)?
+            Session { lib: 0, ctx: 0, device: 0 }
+        }
+    }
 }
 
 pub fn close_session(s: Session) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    let closed = try {
+        let api = load_api(s.lib)?
+        check(Driver.cu_ctx_destroy(api.cu_ctx_destroy, s.ctx))?
+        true
+    } catch {
+        e => {
+            close_lib(s.lib)
+            rethrow(e)?
+            false
+        }
+    }
+    close_lib(s.lib)
+    let _ = closed
+}
+
+priv fn load_image(s: Session, image: [u8]) -> u64 needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
-    check(Driver.cu_ctx_destroy(api.cu_ctx_destroy, s.ctx))?
-    let _ = Dyn.dlclose(s.lib)
+    let img = malloc_bytes(image.len())?
+    write_c_bytes(img, image)
+    let loaded = try {
+        let mod_slot = slot_u64()?
+        let module_ready = try {
+            let code = Driver.cu_module_load_data(api.cu_module_load_data, mod_slot, img)
+            check(code)?
+            read_u64(mod_slot)
+        } catch {
+            e => {
+                free_ptr(mod_slot)
+                rethrow(e)?
+                0
+            }
+        }
+        free_ptr(mod_slot)
+        module_ready
+    } catch {
+        e => {
+            free_ptr(img)
+            rethrow(e)?
+            0
+        }
+    }
+    free_ptr(img)
+    loaded
+}
+
+pub fn load_module(s: Session, artifact: KernelArtifact) -> u64 needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    load_image(s, KernelArtifact.image_bytes(artifact))?
 }
 
 pub fn load_ptx(s: Session, ptx: str) -> u64 needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
-    let api = load_api(s.lib)?
-    let n = ptx.len() + 1
-    let img = Dyn.malloc(n)
-    if img == 0 {
-        fail .Alloc
-    }
-    let bytes = std.ffi.MutPtr.from_raw<u8>(img)
-    for i in 0..ptx.len() {
-        bytes.write_at(i, ptx.byte(i))
-    }
-    bytes.write_at(ptx.len(), 0)
-    let mod_slot = slot_u64()?
-    let code = Driver.cu_module_load_data(api.cu_module_load_data, mod_slot, img)
-    Dyn.free(img)
-    check(code)?
-    let module = read_u64(mod_slot)
-    Dyn.free(mod_slot)
-    module
+    load_module(s, .Ptx(ptx.clone()))?
 }
 
 pub fn module_function(s: Session, module: u64, name: str) -> u64 needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
-    let n = name.len() + 1
-    let cname = Dyn.malloc(n)
-    if cname == 0 {
-        fail .Alloc
-    }
+    let cname = malloc_bytes(name.len() + 1)?
     let bytes = std.ffi.MutPtr.from_raw<u8>(cname)
     for i in 0..name.len() {
         bytes.write_at(i, name.byte(i))
     }
     bytes.write_at(name.len(), 0)
-    let fn_slot = slot_u64()?
-    let code = Driver.cu_module_get_function(api.cu_module_get_function, fn_slot, module, cname)
-    Dyn.free(cname)
-    check(code)?
-    let f = read_u64(fn_slot)
-    Dyn.free(fn_slot)
-    f
+    let found = try {
+        let fn_slot = slot_u64()?
+        let fn_ready = try {
+            let code = Driver.cu_module_get_function(api.cu_module_get_function, fn_slot, module, cname)
+            check(code)?
+            read_u64(fn_slot)
+        } catch {
+            e => {
+                free_ptr(fn_slot)
+                rethrow(e)?
+                0
+            }
+        }
+        free_ptr(fn_slot)
+        fn_ready
+    } catch {
+        e => {
+            free_ptr(cname)
+            rethrow(e)?
+            0
+        }
+    }
+    free_ptr(cname)
+    found
 }
 
 pub fn mem_alloc(s: Session, nbytes: u64) -> u64 needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
     let slot = slot_u64()?
-    check(Driver.cu_mem_alloc(api.cu_mem_alloc, slot, nbytes))?
-    let dptr = read_u64(slot)
-    Dyn.free(slot)
-    dptr
+    let allocated = try {
+        check(Driver.cu_mem_alloc(api.cu_mem_alloc, slot, nbytes))?
+        read_u64(slot)
+    } catch {
+        e => {
+            free_ptr(slot)
+            rethrow(e)?
+            0
+        }
+    }
+    free_ptr(slot)
+    allocated
 }
 
 pub fn mem_free(s: Session, dptr: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -271,73 +404,94 @@ pub fn mem_free(s: Session, dptr: u64) needs { std.mem.Arena, Dyn, std.Unsafe, D
 
 pub fn memcpy_htod(s: Session, dst: u64, src: [u8]) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
-    let n = src.len()
-    let host = Dyn.malloc(n)
-    if host == 0 {
-        fail .Alloc
+    let host = malloc_bytes(src.len())?
+    write_c_bytes(host, src)
+    let copied = try {
+        check(Driver.cu_memcpy_htod(api.cu_memcpy_htod, dst, host, src.len()))?
+        true
+    } catch {
+        e => {
+            free_ptr(host)
+            rethrow(e)?
+            false
+        }
     }
-    let bytes = std.ffi.MutPtr.from_raw<u8>(host)
-    for i in 0..n {
-        bytes.write_at(i, src[i])
-    }
-    let code = Driver.cu_memcpy_htod(api.cu_memcpy_htod, dst, host, n)
-    Dyn.free(host)
-    check(code)?
+    free_ptr(host)
+    let _ = copied
 }
 
 pub fn memcpy_dtoh(s: Session, dst_len: u64, src: u64) -> Vec<u8> needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
-    let host = Dyn.malloc(dst_len)
-    if host == 0 {
-        fail .Alloc
+    let host = malloc_bytes(dst_len)?
+    let copied = try {
+        check(Driver.cu_memcpy_dtoh(api.cu_memcpy_dtoh, host, src, dst_len))?
+        let bytes = std.ffi.MutPtr.from_raw<u8>(host)
+        let out: Vec<u8> = []
+        for i in 0..dst_len {
+            out.push(bytes.read_at(i))
+        }
+        out
+    } catch {
+        e => {
+            free_ptr(host)
+            rethrow(e)?
+            []
+        }
     }
-    let code = Driver.cu_memcpy_dtoh(api.cu_memcpy_dtoh, host, src, dst_len)
-    if code != 0 {
-        Dyn.free(host)
-        fail .Driver { code }
-    }
-    let bytes = std.ffi.MutPtr.from_raw<u8>(host)
-    let out: Vec<u8> = []
-    for i in 0..dst_len {
-        out.push(bytes.read_at(i))
-    }
-    Dyn.free(host)
-    out
+    free_ptr(host)
+    copied
+}
+
+priv fn free_launch_slots(p_w: u64, p_x: u64, p_y: u64, p_rows: u64, p_cols: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_w)
+    free_ptr(p_x)
+    free_ptr(p_y)
+    free_ptr(p_rows)
+    free_ptr(p_cols)
 }
 
 pub fn launch_q4k_f32_matvec(s: Session, func: u64, d_w: u64, d_x: u64, d_y: u64, rows: u32, cols: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
-    let p_w = slot_u64()?
-    let p_x = slot_u64()?
-    let p_y = slot_u64()?
-    let p_rows = slot_i32()?
-    let p_cols = slot_i32()?
-    write_u64(p_w, d_w)
-    write_u64(p_x, d_x)
-    write_u64(p_y, d_y)
-    std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
-    std.ffi.MutPtr.from_raw<u32>(p_cols).write(cols)
-    let params = Dyn.malloc(40)
-    if params == 0 {
-        fail .Alloc
+    let p_w: u64 = 0
+    let p_x: u64 = 0
+    let p_y: u64 = 0
+    let p_rows: u64 = 0
+    let p_cols: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_w = slot_u64()?
+        p_x = slot_u64()?
+        p_y = slot_u64()?
+        p_rows = slot_i32()?
+        p_cols = slot_i32()?
+        write_u64(p_w, d_w)
+        write_u64(p_x, d_x)
+        write_u64(p_y, d_y)
+        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
+        std.ffi.MutPtr.from_raw<u32>(p_cols).write(cols)
+        params = malloc_bytes(40)?
+        write_u64(params, p_w)
+        write_u64(params + 8, p_x)
+        write_u64(params + 16, p_y)
+        write_u64(params + 24, p_rows)
+        write_u64(params + 32, p_cols)
+        let block: u32 = 128
+        let grid = (rows + block - 1) / block
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_launch_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+            rethrow(e)?
+            false
+        }
     }
-    write_u64(params, p_w)
-    write_u64(params + 8, p_x)
-    write_u64(params + 16, p_y)
-    write_u64(params + 24, p_rows)
-    write_u64(params + 32, p_cols)
-    let block: u32 = 128
-    let grid = (rows + block - 1) / block
-    let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-    let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
-    Dyn.free(params)
-    Dyn.free(p_w)
-    Dyn.free(p_x)
-    Dyn.free(p_y)
-    Dyn.free(p_rows)
-    Dyn.free(p_cols)
-    check(code)?
-    check(sync)?
+    free_launch_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+    let _ = launched
 }
 
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {

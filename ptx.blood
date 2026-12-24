@@ -10,7 +10,7 @@ priv fn push_line(mut s: str, line: str) {
 }
 
 pub fn emit_module() -> str {
-    let s = std.text.with_capacity(8192)
+    let s = std.text.with_capacity(12288)
     push_line(mut s, ".version 8.0")
     push_line(mut s, ".target sm_86")
     push_line(mut s, ".address_size 64")
@@ -27,7 +27,7 @@ pub fn emit_module() -> str {
     push_line(mut s, "    .reg .b16 %rs<4>;")
     push_line(mut s, "    .reg .f32 %f<24>;")
     push_line(mut s, "    .reg .u32 %r<48>;")
-    push_line(mut s, "    .reg .u64 %rd<24>;")
+    push_line(mut s, "    .reg .u64 %rd<32>;")
     push_line(mut s, "    ld.param.u64 %rd0, [p_w];")
     push_line(mut s, "    ld.param.u64 %rd1, [p_x];")
     push_line(mut s, "    ld.param.u64 %rd2, [p_y];")
@@ -63,18 +63,22 @@ pub fn emit_module() -> str {
     push_line(mut s, "    setp.lt.u32 %p3, %r9, 4;")
     push_line(mut s, "    @%p3 bra SCALE_LO;")
     push_line(mut s, "    add.u64 %rd8, %rd6, 4;")
-    push_line(mut s, "    add.u64 %rd8, %rd8, %r9;")
+    push_line(mut s, "    sub.u32 %r30, %r9, 4;")
+    push_line(mut s, "    cvt.u64.u32 %rd20, %r30;")
+    push_line(mut s, "    add.u64 %rd8, %rd8, %rd20;")
     push_line(mut s, "    ld.global.u8 %r10, [%rd8];")
     push_line(mut s, "    shr.u32 %r11, %r10, 6;")
     push_line(mut s, "    shl.b32 %r11, %r11, 4;")
     push_line(mut s, "    add.u64 %rd9, %rd6, 8;")
-    push_line(mut s, "    add.u64 %rd9, %rd9, %r9;")
+    push_line(mut s, "    cvt.u64.u32 %rd21, %r9;")
+    push_line(mut s, "    add.u64 %rd9, %rd9, %rd21;")
     push_line(mut s, "    ld.global.u8 %r12, [%rd9];")
     push_line(mut s, "    and.b32 %r13, %r12, 15;")
     push_line(mut s, "    or.b32 %r14, %r13, %r11;")
     push_line(mut s, "    shr.u32 %r15, %r12, 4;")
     push_line(mut s, "    add.u64 %rd10, %rd6, 4;")
-    push_line(mut s, "    add.u64 %rd10, %rd10, %r9;")
+    push_line(mut s, "    cvt.u64.u32 %rd22, %r9;")
+    push_line(mut s, "    add.u64 %rd10, %rd10, %rd22;")
     push_line(mut s, "    ld.global.u8 %r16, [%rd10];")
     push_line(mut s, "    shr.u32 %r17, %r16, 6;")
     push_line(mut s, "    shl.b32 %r17, %r17, 4;")
@@ -82,11 +86,13 @@ pub fn emit_module() -> str {
     push_line(mut s, "    bra SCALE_DONE;")
     push_line(mut s, "SCALE_LO:")
     push_line(mut s, "    add.u64 %rd8, %rd6, 4;")
-    push_line(mut s, "    add.u64 %rd8, %rd8, %r9;")
+    push_line(mut s, "    cvt.u64.u32 %rd20, %r9;")
+    push_line(mut s, "    add.u64 %rd8, %rd8, %rd20;")
     push_line(mut s, "    ld.global.u8 %r10, [%rd8];")
     push_line(mut s, "    and.b32 %r14, %r10, 63;")
     push_line(mut s, "    add.u64 %rd9, %rd6, 8;")
-    push_line(mut s, "    add.u64 %rd9, %rd9, %r9;")
+    push_line(mut s, "    cvt.u64.u32 %rd21, %r9;")
+    push_line(mut s, "    add.u64 %rd9, %rd9, %rd21;")
     push_line(mut s, "    ld.global.u8 %r12, [%rd9];")
     push_line(mut s, "    and.b32 %r18, %r12, 63;")
     push_line(mut s, "SCALE_DONE:")
@@ -98,18 +104,22 @@ pub fn emit_module() -> str {
     push_line(mut s, "    setp.lt.u32 %p4, %r19, 4;")
     push_line(mut s, "    @%p4 bra SCALE2_LO;")
     push_line(mut s, "    add.u64 %rd8, %rd6, 4;")
-    push_line(mut s, "    add.u64 %rd8, %rd8, %r19;")
+    push_line(mut s, "    sub.u32 %r31, %r19, 4;")
+    push_line(mut s, "    cvt.u64.u32 %rd20, %r31;")
+    push_line(mut s, "    add.u64 %rd8, %rd8, %rd20;")
     push_line(mut s, "    ld.global.u8 %r10, [%rd8];")
     push_line(mut s, "    shr.u32 %r11, %r10, 6;")
     push_line(mut s, "    shl.b32 %r11, %r11, 4;")
     push_line(mut s, "    add.u64 %rd9, %rd6, 8;")
-    push_line(mut s, "    add.u64 %rd9, %rd9, %r19;")
+    push_line(mut s, "    cvt.u64.u32 %rd21, %r19;")
+    push_line(mut s, "    add.u64 %rd9, %rd9, %rd21;")
     push_line(mut s, "    ld.global.u8 %r12, [%rd9];")
     push_line(mut s, "    and.b32 %r13, %r12, 15;")
     push_line(mut s, "    or.b32 %r20, %r13, %r11;")
     push_line(mut s, "    shr.u32 %r15, %r12, 4;")
     push_line(mut s, "    add.u64 %rd10, %rd6, 4;")
-    push_line(mut s, "    add.u64 %rd10, %rd10, %r19;")
+    push_line(mut s, "    cvt.u64.u32 %rd22, %r19;")
+    push_line(mut s, "    add.u64 %rd10, %rd10, %rd22;")
     push_line(mut s, "    ld.global.u8 %r16, [%rd10];")
     push_line(mut s, "    shr.u32 %r17, %r16, 6;")
     push_line(mut s, "    shl.b32 %r17, %r17, 4;")
@@ -117,11 +127,13 @@ pub fn emit_module() -> str {
     push_line(mut s, "    bra SCALE2_DONE;")
     push_line(mut s, "SCALE2_LO:")
     push_line(mut s, "    add.u64 %rd8, %rd6, 4;")
-    push_line(mut s, "    add.u64 %rd8, %rd8, %r19;")
+    push_line(mut s, "    cvt.u64.u32 %rd20, %r19;")
+    push_line(mut s, "    add.u64 %rd8, %rd8, %rd20;")
     push_line(mut s, "    ld.global.u8 %r10, [%rd8];")
     push_line(mut s, "    and.b32 %r20, %r10, 63;")
     push_line(mut s, "    add.u64 %rd9, %rd6, 8;")
-    push_line(mut s, "    add.u64 %rd9, %rd9, %r19;")
+    push_line(mut s, "    cvt.u64.u32 %rd21, %r19;")
+    push_line(mut s, "    add.u64 %rd9, %rd9, %rd21;")
     push_line(mut s, "    ld.global.u8 %r12, [%rd9];")
     push_line(mut s, "    and.b32 %r21, %r12, 63;")
     push_line(mut s, "SCALE2_DONE:")
@@ -131,7 +143,8 @@ pub fn emit_module() -> str {
     push_line(mut s, "    mul.f32 %f10, %f2, %f8;")
     push_line(mut s, "    mul.lo.u32 %r22, %r8, 32;")
     push_line(mut s, "    add.u64 %rd11, %rd6, 16;")
-    push_line(mut s, "    add.u64 %rd11, %rd11, %r22;")
+    push_line(mut s, "    cvt.u64.u32 %rd23, %r22;")
+    push_line(mut s, "    add.u64 %rd11, %rd11, %rd23;")
     push_line(mut s, "    mul.lo.u32 %r23, %r7, 256;")
     push_line(mut s, "    mul.lo.u32 %r24, %r8, 64;")
     push_line(mut s, "    add.u32 %r25, %r23, %r24;")
@@ -139,7 +152,8 @@ pub fn emit_module() -> str {
     push_line(mut s, "LANE_LO:")
     push_line(mut s, "    setp.ge.u32 %p5, %r26, 32;")
     push_line(mut s, "    @%p5 bra LANE_HI_INIT;")
-    push_line(mut s, "    add.u64 %rd12, %rd11, %r26;")
+    push_line(mut s, "    cvt.u64.u32 %rd24, %r26;")
+    push_line(mut s, "    add.u64 %rd12, %rd11, %rd24;")
     push_line(mut s, "    ld.global.u8 %r27, [%rd12];")
     push_line(mut s, "    and.b32 %r28, %r27, 15;")
     push_line(mut s, "    cvt.rn.f32.u32 %f11, %r28;")
@@ -157,7 +171,8 @@ pub fn emit_module() -> str {
     push_line(mut s, "LANE_HI:")
     push_line(mut s, "    setp.ge.u32 %p6, %r26, 32;")
     push_line(mut s, "    @%p6 bra NEXT_GROUP;")
-    push_line(mut s, "    add.u64 %rd12, %rd11, %r26;")
+    push_line(mut s, "    cvt.u64.u32 %rd24, %r26;")
+    push_line(mut s, "    add.u64 %rd12, %rd11, %rd24;")
     push_line(mut s, "    ld.global.u8 %r27, [%rd12];")
     push_line(mut s, "    shr.u32 %r28, %r27, 4;")
     push_line(mut s, "    cvt.rn.f32.u32 %f11, %r28;")
@@ -216,7 +231,8 @@ pub fn emit_module() -> str {
     push_line(mut s, "    setp.ge.u32 %p1, %r6, 32;")
     push_line(mut s, "    @%p1 bra Q8_DONE;")
     push_line(mut s, "    add.u64 %rd4, %rd3, 4;")
-    push_line(mut s, "    add.u64 %rd4, %rd4, %r6;")
+    push_line(mut s, "    cvt.u64.u32 %rd7, %r6;")
+    push_line(mut s, "    add.u64 %rd4, %rd4, %rd7;")
     push_line(mut s, "    ld.global.s8 %sr0, [%rd4];")
     push_line(mut s, "    cvt.rn.f32.s32 %f1, %sr0;")
     push_line(mut s, "    mul.f32 %f2, %f0, %f1;")
@@ -240,4 +256,32 @@ pub fn ptx_has_comment_line(ptx: str) -> bool {
         }
     }
     false
+}
+
+priv fn line_has_u32_reg(t: str) -> bool {
+    let i: u64 = 0
+    while i + 2 < t.len() {
+        if t.byte(i) == 37 && t.byte(i + 1) == 114 {
+            let c = t.byte(i + 2)
+            if c >= 48 && c <= 57 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn ptx_has_mixed_add_u64(ptx: str) -> bool {
+    for line in ptx.lines() {
+        let t = line.trim()
+        if t.starts_with("add.u64") && line_has_u32_reg(t) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ptx_has_q4k_scale_jm4(ptx: str) -> bool {
+    ptx.contains("sub.u32 %r30, %r9, 4;") && ptx.contains("cvt.u64.u32 %rd20, %r30;") && ptx.contains("sub.u32 %r31, %r19, 4;") && ptx.contains("cvt.u64.u32 %rd20, %r31;")
 }

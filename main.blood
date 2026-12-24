@@ -63,6 +63,14 @@ priv fn cmd_emit() -> u8 needs { std.sys.Stdio } {
         let _ = say("emitted PTX contains a comment line\n")
         return 1
     }
+    if ptx_has_mixed_add_u64(ptx) {
+        let _ = say("emitted PTX mixes add.u64 register widths\n")
+        return 1
+    }
+    if !ptx_has_q4k_scale_jm4(ptx) {
+        let _ = say("emitted PTX is missing Q4_K scales[j-4] addressing\n")
+        return 1
+    }
     say(ptx)
 }
 
@@ -79,7 +87,7 @@ priv fn cmd_probe() -> u8 needs { std.mem.Arena, std.sys.Stdio, Dyn, std.Unsafe,
     }
     try {
         let session = open_session()?
-        let module = load_ptx(session, emit_module())?
+        let module = load_module(session, .Ptx(emit_module()))?
         unload_module(session, module)?
         close_session(session)?
         0

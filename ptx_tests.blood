@@ -22,3 +22,76 @@ test "emitted PTX golden header and entries" {
     assert KERNEL_Q4K_F32_MATVEC == "q4k_f32_matvec"
     assert KERNEL_Q8_1_DEQUANT == "q8_1_dequant"
 }
+
+test "emitted PTX has no mixed add.u64 u32 offsets" {
+    let ptx = emit_module()
+    assert !ptx_has_mixed_add_u64(ptx)
+    assert ptx.contains("cvt.u64.u32")
+}
+
+test "emitted PTX uses Q4_K scales[j-4] for j and j+1" {
+    let ptx = emit_module()
+    assert ptx_has_q4k_scale_jm4(ptx)
+    assert ptx.contains("add.u64 %rd8, %rd6, 4;")
+    assert ptx.contains("add.u64 %rd9, %rd6, 8;")
+    assert ptx.contains("add.u64 %rd10, %rd6, 4;")
+    assert ptx.contains("cvt.u64.u32 %rd21, %r9;")
+    assert ptx.contains("cvt.u64.u32 %rd22, %r9;")
+    assert ptx.contains("cvt.u64.u32 %rd21, %r19;")
+    assert ptx.contains("cvt.u64.u32 %rd22, %r19;")
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0x3c00)
+    w.push_u16_le(0x3c00)
+    w.push_u8(0xc0)
+    w.push_u8(0x80)
+    w.push_u8(0x40)
+    w.push_u8(0x00)
+    w.push_u8(0x00)
+    w.push_u8(0x00)
+    w.push_u8(0xc0)
+    w.push_u8(0x80)
+    w.push_u8(0x01)
+    w.push_u8(0x01)
+    w.push_u8(0x12)
+    w.push_u8(0x12)
+    for _ in 0..128 {
+        w.push_u8(0x11)
+    }
+    let out: Vec<f32> = []
+    dequant_q4_k(w.into_vec(), mut out)?
+    assert out.len() == 256
+    assert out[128] == 49.0
+    assert out[160] == 33.0
+    assert out[192] == -31.0
+    assert out[224] == -31.0
+}
+
+test "KernelArtifact Ptx image is null terminated" {
+    let artifact = KernelArtifact.Ptx(emit_module())
+    let img = KernelArtifact.image_bytes(artifact)
+    assert img.len() == emit_module().len() + 1
+    assert img[img.len() - 1] == 0
+}
+
+test "load_module seam reports no CUDA driver without a session" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let p = probe()
+            if p is .NoDriver {
+                let loaded = try {
+                    let session = open_session()?
+                    load_module(session, .Ptx(emit_module()))?
+                    true
+                } catch {
+                    CudaError.NoDriver => false,
+                    CudaError.MissingSymbol => false,
+                    CudaError.Alloc => false,
+                    CudaError.Driver { code: _ } => false,
+                }
+                assert !loaded
+            } else {
+                assert p is .Ready
+            }
+        }
+    }
+}
