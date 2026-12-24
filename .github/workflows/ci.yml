@@ -18,6 +18,9 @@ jobs:
       - name: Dev environment bootstrap
         run: bash scripts/dev-env/bootstrap.sh
 
+      - name: blood pkg fetch
+        run: blood pkg fetch
+
       - name: blood check
         run: blood check
 
