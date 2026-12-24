@@ -1,0 +1,18 @@
+Package {
+    name: "hemoptx"
+    version: "0.1.0"
+    entry: "hemoptx.main"
+    ffi: Ffi {
+        symbols: ["dlopen", "dlsym", "dlclose", "malloc", "free", "@indirect"]
+    }
+    deps: [
+        Dep {
+            name: "gguf"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                rev: "2d107f137191b2c89b36998034017627a48fbf34"
+                path: "pkg/gguf"
+            }
+        }
+    ]
+}

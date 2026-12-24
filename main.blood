@@ -1,0 +1,160 @@
+namespace hemoptx
+
+priv fn usage() -> str {
+    "usage: hemoptx inspect <file.gguf> | emit-ptx | probe | ref-op\n"
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+priv fn say(s: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        write_out(s)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn cmd_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let buf = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = say("failed to read $path\n")
+            return 1
+        }
+    }
+    let model = try {
+        load_gguf(buf)?
+    } catch {
+        LoadError.Io => {
+            let _ = say("gguf io error\n")
+            return 1
+        },
+        LoadError.BadGguf { status } => {
+            let _ = say("gguf inspect failed: $status\n")
+            return 1
+        },
+        LoadError.RejectedQuant { ggml_type: _, message } => {
+            let _ = say("$message\n")
+            return 1
+        },
+        LoadError.MissingTensor => {
+            let _ = say("missing tensor\n")
+            return 1
+        },
+    }
+    if say("GGUF v${model.version} tensors=${model.tensor_count} alignment=${model.alignment}\n") != 0 {
+        return 1
+    }
+    for t in model.tensors {
+        if say("${t.name} type=${ggml_type_name(t.ggml_type)} bytes=${t.bytes.len()}\n") != 0 {
+            return 1
+        }
+    }
+    0
+}
+
+priv fn cmd_emit() -> u8 needs { std.sys.Stdio } {
+    let ptx = emit_module()
+    if ptx_has_comment_line(ptx) {
+        let _ = say("emitted PTX contains a comment line\n")
+        return 1
+    }
+    say(ptx)
+}
+
+priv fn cmd_probe() -> u8 needs { std.mem.Arena, std.sys.Stdio, Dyn, std.Unsafe, Driver } {
+    let p = probe()
+    if say("${p.message()}\n") != 0 {
+        return 1
+    }
+    if p is .NoDriver {
+        return 0
+    }
+    if p is .Failed { code: _ } {
+        return 1
+    }
+    try {
+        let session = open_session()?
+        let module = load_ptx(session, emit_module())?
+        unload_module(session, module)?
+        close_session(session)?
+        0
+    } catch {
+        CudaError.NoDriver => {
+            let _ = say("no CUDA driver\n")
+            0
+        },
+        CudaError.MissingSymbol => {
+            let _ = say("CUDA driver is missing a required symbol\n")
+            1
+        },
+        CudaError.Alloc => {
+            let _ = say("CUDA host alloc failed\n")
+            1
+        },
+        CudaError.Driver { code } => {
+            let _ = say("CUDA driver error $code\n")
+            1
+        },
+    }
+}
+
+priv fn cmd_ref_op() -> u8 needs { std.sys.Stdio } {
+    let weights = unit_q4_k_block()
+    let act: Vec<f32> = []
+    for _ in 0..256 {
+        act.push(1.0)
+    }
+    let decoded: Vec<f32> = []
+    try {
+        dequant_q4_k(weights, mut decoded)?
+        let y_f32 = matvec_q4_k_f32(weights, act, 1, 256)?
+        let y_q8 = matvec_q4_k_q8_1(weights, unit_q8_1_act(), 1, 256)?
+        let q8_decoded: Vec<f32> = []
+        dequant_q8_1(unit_q8_1_act()[0..36], mut q8_decoded)?
+        let _ = f16_le_to_f32(weights, 0)?
+        if decoded.len() != 256 || y_f32.len() != 1 || y_q8.len() != 1 {
+            return 1
+        }
+        say("q4k_f32_matvec ${y_f32[0]} q4k_q8_1_matvec ${y_q8[0]} q8_1[0] ${q8_decoded[0]}\n")
+    } catch {
+        CpuError.BadLength => {
+            let _ = say("cpu reference op failed\n")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Env } {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let args = std.os.args()
+            if args.len() == 0 {
+                return say(usage())
+            }
+            let cmd = args[0]
+            if cmd == "inspect" {
+                if args.len() < 2 {
+                    let _ = say(usage())
+                    return 1
+                }
+                return cmd_inspect(args[1])
+            }
+            if cmd == "emit-ptx" {
+                return cmd_emit()
+            }
+            if cmd == "probe" {
+                return cmd_probe()
+            }
+            if cmd == "ref-op" {
+                return cmd_ref_op()
+            }
+            let _ = say(usage())
+            1
+        }
+    }
+}

@@ -1,0 +1,95 @@
+namespace hemoptx
+
+priv fn push_str(mut w: std.bytes.Writer, s: str) {
+    w.push_u64_le(s.len())
+    w.push_bytes(s)
+}
+
+priv fn pad32(mut w: std.bytes.Writer) {
+    while w.len() % 32 != 0 {
+        w.push_u8(0)
+    }
+}
+
+priv fn build_q4k_fixture() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3)
+    w.push_u64_le(1)
+    w.push_u64_le(1)
+    push_str(mut w, "general.architecture")
+    w.push_u32_le(gguf.ValueType.String.to_u32())
+    push_str(mut w, "hemoptx")
+    push_str(mut w, "blk.0.weight")
+    w.push_u32_le(2)
+    w.push_u64_le(256)
+    w.push_u64_le(1)
+    w.push_u32_le(12)
+    w.push_u64_le(0)
+    pad32(mut w)
+    w.push_bytes(unit_q4_k_block())
+    pad32(mut w)
+    w.into_vec()
+}
+
+priv fn build_q3k_fixture() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3)
+    w.push_u64_le(1)
+    w.push_u64_le(1)
+    push_str(mut w, "general.architecture")
+    w.push_u32_le(gguf.ValueType.String.to_u32())
+    push_str(mut w, "hemoptx")
+    push_str(mut w, "blk.0.weight")
+    w.push_u32_le(2)
+    w.push_u64_le(256)
+    w.push_u64_le(1)
+    w.push_u32_le(11)
+    w.push_u64_le(0)
+    pad32(mut w)
+    for _ in 0..110 {
+        w.push_u8(0)
+    }
+    pad32(mut w)
+    w.into_vec()
+}
+
+test "gguf header parse reads a tiny Q4_K fixture" {
+    let buf = build_q4k_fixture()
+    let info = gguf.inspect(buf, buf.len())
+    assert info.status == .Ok
+    assert info.version == 3
+    assert info.tensor_count == 1
+    let model = load_gguf(buf)?
+    assert model.tensors.len() == 1
+    assert model.tensors[0].name == "blk.0.weight"
+    assert model.tensors[0].ggml_type == 12
+    assert model.tensors[0].bytes.len() == 144
+    let .Some(layout) = gguf.block_layout(12) else {
+        assert false
+        return
+    }
+    assert layout.elements == 256
+    assert layout.bytes == 144
+}
+
+test "gguf loader rejects a Q3_K tensor" {
+    let buf = build_q3k_fixture()
+    let info = gguf.inspect(buf, buf.len())
+    assert info.status == .Ok
+    let rejected = try {
+        load_gguf(buf)?
+        false
+    } catch {
+        LoadError.RejectedQuant { ggml_type, message } => {
+            assert ggml_type == 11
+            assert message.contains("Q3_K")
+            true
+        },
+        LoadError.Io => false,
+        LoadError.BadGguf { status: _ } => false,
+        LoadError.MissingTensor => false,
+    }
+    assert rejected
+}

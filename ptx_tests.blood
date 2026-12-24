@@ -1,0 +1,24 @@
+namespace hemoptx
+
+test "emitted PTX targets sm_86 and names the reference kernels" {
+    let ptx = emit_module()
+    assert ptx.starts_with(".version 8.0\n")
+    assert ptx.contains(".target sm_86")
+    assert ptx.contains(".address_size 64")
+    assert ptx.contains(".visible .entry q4k_f32_matvec")
+    assert ptx.contains(".visible .entry q8_1_dequant")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+}
+
+test "emitted PTX golden header and entries" {
+    let ptx = emit_module()
+    let lines = ptx.lines()
+    assert lines.len() > 10
+    assert lines[0] == ".version 8.0"
+    assert lines[1] == ".target sm_86"
+    assert lines[2] == ".address_size 64"
+    assert PTX_TARGET == "sm_86"
+    assert KERNEL_Q4K_F32_MATVEC == "q4k_f32_matvec"
+    assert KERNEL_Q8_1_DEQUANT == "q8_1_dequant"
+}

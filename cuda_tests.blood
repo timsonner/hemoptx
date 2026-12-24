@@ -1,0 +1,42 @@
+namespace hemoptx
+
+test "probe reports no CUDA driver when libcuda is absent" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let p = probe()
+            if p is .NoDriver {
+                assert p.message() == "no CUDA driver"
+            } else {
+                assert p is .Ready
+                let .Ready { driver_version } = p else {
+                    assert false
+                    return
+                }
+                assert driver_version > 0
+            }
+        }
+    }
+}
+
+test "open_session fails cleanly without a driver" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let p = probe()
+            if p is .NoDriver {
+                assert p.message() == "no CUDA driver"
+                let opened = try {
+                    open_session()?
+                    true
+                } catch {
+                    CudaError.NoDriver => false,
+                    CudaError.MissingSymbol => false,
+                    CudaError.Alloc => false,
+                    CudaError.Driver { code: _ } => false,
+                }
+                assert !opened
+            } else {
+                assert p is .Ready
+            }
+        }
+    }
+}
