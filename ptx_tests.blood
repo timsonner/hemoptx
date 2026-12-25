@@ -1324,6 +1324,8 @@ test "emitted l2_norm_f32 PTX is warp-per-row GDN L2 norm" {
     let saw_div_u32 = false
     let saw_wide = false
     let saw_bounds = false
+    let saw_ge_u64 = false
+    let saw_add_u64_128 = false
     let n_shfl: u64 = 0
     for line in ptx.lines() {
         if line.contains(".visible .entry l2_norm_f32") {
@@ -1407,6 +1409,13 @@ test "emitted l2_norm_f32 PTX is warp-per-row GDN L2 norm" {
             if line.contains("setp.ge.u32 %p0, %r7, %r17;") {
                 saw_bounds = true
             }
+            if line.contains("setp.ge.u64") {
+                saw_ge_u64 = true
+            }
+            if line.contains("add.u64") && line.contains("128") {
+                saw_add_u64_128 = true
+            }
+            assert !line.contains("add.u32 %r14, %r14, 128")
             assert !line.contains("rsqrt.approx")
             assert !line.contains(".shared")
             assert !line.contains("bar.")
@@ -1438,6 +1447,8 @@ test "emitted l2_norm_f32 PTX is warp-per-row GDN L2 norm" {
     assert saw_div_u32
     assert saw_wide
     assert saw_bounds
+    assert saw_ge_u64
+    assert saw_add_u64_128
     assert n_shfl == 5
 }
 
