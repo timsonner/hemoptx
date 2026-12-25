@@ -867,6 +867,67 @@ pub fn launch_sigmoid_f32(s: Session, func: u64, d_x: u64, d_y: u64, n: u32) nee
     let _ = launched
 }
 
+priv fn free_hc_mix_slots(p_xn: u64, p_sig: u64, p_mixed: u64, p_n: u64, p_n_embd: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_xn)
+    free_ptr(p_sig)
+    free_ptr(p_mixed)
+    free_ptr(p_n)
+    free_ptr(p_n_embd)
+}
+
+pub fn launch_hc_mix_f32(s: Session, func: u64, d_xn: u64, d_sig: u64, d_mixed: u64, n: u32, n_embd: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if n == 0 {
+        return
+    }
+    if n_embd == 0 {
+        return
+    }
+    if n % n_embd != 0 {
+        return
+    }
+    let api = load_api(s.lib)?
+    let p_xn: u64 = 0
+    let p_sig: u64 = 0
+    let p_mixed: u64 = 0
+    let p_n: u64 = 0
+    let p_n_embd: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_xn = slot_u64()?
+        p_sig = slot_u64()?
+        p_mixed = slot_u64()?
+        p_n = slot_i32()?
+        p_n_embd = slot_i32()?
+        write_u64(p_xn, d_xn)
+        write_u64(p_sig, d_sig)
+        write_u64(p_mixed, d_mixed)
+        std.ffi.MutPtr.from_raw<u32>(p_n).write(n)
+        std.ffi.MutPtr.from_raw<u32>(p_n_embd).write(n_embd)
+        params = malloc_bytes(40)?
+        write_u64(params, p_xn)
+        write_u64(params + 8, p_sig)
+        write_u64(params + 16, p_mixed)
+        write_u64(params + 24, p_n)
+        write_u64(params + 32, p_n_embd)
+        let block: u32 = 256
+        let grid = ((n - 1) / block) + 1
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_hc_mix_slots(p_xn, p_sig, p_mixed, p_n, p_n_embd, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_hc_mix_slots(p_xn, p_sig, p_mixed, p_n, p_n_embd, params)
+    let _ = launched
+}
+
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?
