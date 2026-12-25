@@ -12,6 +12,7 @@ test "emitted PTX targets sm_86 and names the reference kernels" {
     assert ptx.contains(".visible .entry q4k_q8_1_dp4a_vec4_matvec")
     assert ptx.contains(".visible .entry rms_norm_f32")
     assert ptx.contains(".visible .entry bf16_f32_matvec")
+    assert ptx.contains(".visible .entry silu_f32")
     assert !ptx_has_comment_line(ptx)
     assert !ptx.contains("//")
 }
@@ -31,6 +32,7 @@ test "emitted PTX golden header and entries" {
     assert KERNEL_Q4K_Q8_1_DP4A_VEC4_MATVEC == "q4k_q8_1_dp4a_vec4_matvec"
     assert KERNEL_RMS_NORM_F32 == "rms_norm_f32"
     assert KERNEL_BF16_F32_MATVEC == "bf16_f32_matvec"
+    assert KERNEL_SILU_F32 == "silu_f32"
 }
 
 test "emitted PTX has no mixed add.u64 u32 offsets" {
@@ -109,7 +111,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 7
+    assert opens == 8
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -307,6 +309,99 @@ test "emitted bf16_f32_matvec PTX is warp-per-row" {
     assert saw_py
     assert saw_prows
     assert saw_pcols
+}
+
+test "emitted silu_f32 PTX is one thread per element" {
+    let ptx = emit_module()
+    assert ptx.contains(".visible .entry silu_f32")
+    assert ptx.contains(".visible .entry q4k_f32_matvec")
+    assert ptx.contains(".visible .entry q8_1_dequant")
+    assert ptx.contains(".visible .entry q8_1_quantize")
+    assert ptx.contains(".visible .entry q4k_q8_1_dp4a_matvec")
+    assert ptx.contains(".visible .entry q4k_q8_1_dp4a_vec4_matvec")
+    assert ptx.contains(".visible .entry rms_norm_f32")
+    assert ptx.contains(".visible .entry bf16_f32_matvec")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_silu = false
+    let saw_px = false
+    let saw_py = false
+    let saw_pn = false
+    let saw_mad = false
+    let saw_setp = false
+    let saw_wide = false
+    let saw_ld = false
+    let saw_log2e = false
+    let saw_ex2 = false
+    let saw_div = false
+    let saw_st = false
+    for line in ptx.lines() {
+        if line.contains(".visible .entry silu_f32") {
+            in_silu = true
+        }
+        if in_silu {
+            if line.contains(".param .u64 p_x,") {
+                assert !saw_py
+                saw_px = true
+            }
+            if line.contains(".param .u64 p_y,") {
+                assert saw_px
+                assert !saw_pn
+                saw_py = true
+            }
+            if line.contains(".param .u32 p_n") {
+                assert saw_py
+                saw_pn = true
+            }
+            if line.contains("mad.lo.u32") {
+                saw_mad = true
+            }
+            if line.contains("setp.ge.u32") {
+                saw_setp = true
+            }
+            if line.contains("mul.wide.u32") {
+                saw_wide = true
+            }
+            if line.contains("ld.global.f32") {
+                saw_ld = true
+            }
+            if line.contains("0f3FB8AA3B") {
+                saw_log2e = true
+            }
+            if line.contains("ex2.approx.f32") {
+                saw_ex2 = true
+            }
+            if line.contains("div.rn.f32") {
+                saw_div = true
+            }
+            if line.contains("st.global.f32") {
+                saw_st = true
+            }
+            assert !line.contains(".ftz")
+            assert !line.contains("rcp")
+            assert !line.contains("div.approx")
+            assert !line.contains("div.full")
+            assert !line.contains("shfl")
+            assert !line.contains("bar.")
+            assert !line.contains("ld.global.v4")
+            if line.trim() == "}" {
+                in_silu = false
+            }
+        }
+    }
+    assert !in_silu
+    assert saw_px
+    assert saw_py
+    assert saw_pn
+    assert saw_mad
+    assert saw_setp
+    assert saw_wide
+    assert saw_ld
+    assert saw_log2e
+    assert saw_ex2
+    assert saw_div
+    assert saw_st
 }
 
 test "KernelArtifact Ptx image is null terminated" {
