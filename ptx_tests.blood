@@ -21,6 +21,7 @@ test "emitted PTX targets sm_86 and names the reference kernels" {
     assert ptx.contains(".visible .entry q6k_q8_1_dp4a_matvec")
     assert ptx.contains(".visible .entry ssm_conv1d_f32")
     assert ptx.contains(".visible .entry l2_norm_f32")
+    assert ptx.contains(".visible .entry gated_delta_net_f32")
     assert !ptx_has_comment_line(ptx)
     assert !ptx.contains("//")
 }
@@ -49,6 +50,7 @@ test "emitted PTX golden header and entries" {
     assert KERNEL_Q6K_Q8_1_DP4A_MATVEC == "q6k_q8_1_dp4a_matvec"
     assert KERNEL_SSM_CONV1D_F32 == "ssm_conv1d_f32"
     assert KERNEL_L2_NORM_F32 == "l2_norm_f32"
+    assert KERNEL_GATED_DELTA_NET_F32 == "gated_delta_net_f32"
 }
 
 test "emitted PTX has no mixed add.u64 u32 offsets" {
@@ -127,7 +129,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 16
+    assert opens == 17
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -1450,6 +1452,258 @@ test "emitted l2_norm_f32 PTX is warp-per-row GDN L2 norm" {
     assert saw_ge_u64
     assert saw_add_u64_128
     assert n_shfl == 5
+}
+
+test "emitted gated_delta_net_f32 PTX is one thread per state column" {
+    let ptx = emit_module()
+    assert ptx.contains(".visible .entry gated_delta_net_f32")
+    assert ptx.contains(".visible .entry l2_norm_f32")
+    assert ptx.contains(".visible .entry ssm_conv1d_f32")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_gdn = false
+    let saw_pq = false
+    let saw_pk = false
+    let saw_pv = false
+    let saw_pg = false
+    let saw_pbeta = false
+    let saw_pstate_in = false
+    let saw_pout = false
+    let saw_pstate_out = false
+    let saw_ps = false
+    let saw_phk = false
+    let saw_phv = false
+    let saw_pnt = false
+    let saw_pnseq = false
+    let saw_psvh = false
+    let saw_psvt = false
+    let saw_psvs = false
+    let saw_psbh = false
+    let saw_psbt = false
+    let saw_psbs = false
+    let saw_copy = false
+    let saw_token = false
+    let saw_decay = false
+    let saw_kv = false
+    let saw_update = false
+    let saw_out = false
+    let saw_done = false
+    let saw_bounds = false
+    let saw_done_label = false
+    let saw_rem = false
+    let saw_ex2 = false
+    let saw_log2e = false
+    let saw_mul = false
+    let saw_add = false
+    let saw_sub = false
+    let saw_sqrt = false
+    let saw_div = false
+    let saw_wide = false
+    let n_rem: u64 = 0
+    for line in ptx.lines() {
+        if line.contains(".visible .entry gated_delta_net_f32") {
+            in_gdn = true
+        }
+        if in_gdn {
+            if line.contains(".param .u64 p_q,") {
+                assert !saw_pk
+                saw_pq = true
+            }
+            if line.contains(".param .u64 p_k,") {
+                assert saw_pq
+                assert !saw_pv
+                saw_pk = true
+            }
+            if line.contains(".param .u64 p_v,") {
+                assert saw_pk
+                assert !saw_pg
+                saw_pv = true
+            }
+            if line.contains(".param .u64 p_g,") {
+                assert saw_pv
+                assert !saw_pbeta
+                saw_pg = true
+            }
+            if line.contains(".param .u64 p_beta,") {
+                assert saw_pg
+                assert !saw_pstate_in
+                saw_pbeta = true
+            }
+            if line.contains(".param .u64 p_state_in,") {
+                assert saw_pbeta
+                assert !saw_pout
+                saw_pstate_in = true
+            }
+            if line.contains(".param .u64 p_out,") {
+                assert saw_pstate_in
+                assert !saw_pstate_out
+                saw_pout = true
+            }
+            if line.contains(".param .u64 p_state_out,") {
+                assert saw_pout
+                assert !saw_ps
+                saw_pstate_out = true
+            }
+            if line.contains(".param .u32 p_s,") {
+                assert saw_pstate_out
+                assert !saw_phk
+                saw_ps = true
+            }
+            if line.contains(".param .u32 p_h_k,") {
+                assert saw_ps
+                assert !saw_phv
+                saw_phk = true
+            }
+            if line.contains(".param .u32 p_h_v,") {
+                assert saw_phk
+                assert !saw_pnt
+                saw_phv = true
+            }
+            if line.contains(".param .u32 p_n_tokens,") {
+                assert saw_phv
+                assert !saw_pnseq
+                saw_pnt = true
+            }
+            if line.contains(".param .u32 p_n_seqs,") {
+                assert saw_pnt
+                assert !saw_psvh
+                saw_pnseq = true
+            }
+            if line.contains(".param .u32 p_stride_v_head,") {
+                assert saw_pnseq
+                assert !saw_psvt
+                saw_psvh = true
+            }
+            if line.contains(".param .u32 p_stride_v_token,") {
+                assert saw_psvh
+                assert !saw_psvs
+                saw_psvt = true
+            }
+            if line.contains(".param .u32 p_stride_v_seq,") {
+                assert saw_psvt
+                assert !saw_psbh
+                saw_psvs = true
+            }
+            if line.contains(".param .u32 p_stride_beta_head,") {
+                assert saw_psvs
+                assert !saw_psbt
+                saw_psbh = true
+            }
+            if line.contains(".param .u32 p_stride_beta_token,") {
+                assert saw_psbh
+                assert !saw_psbs
+                saw_psbt = true
+            }
+            if line.contains(".param .u32 p_stride_beta_seq") {
+                assert saw_psbt
+                saw_psbs = true
+            }
+            if line.contains("GDN_COPY:") {
+                saw_copy = true
+            }
+            if line.contains("GDN_TOKEN:") {
+                saw_token = true
+            }
+            if line.contains("GDN_DECAY:") {
+                saw_decay = true
+            }
+            if line.contains("GDN_KV:") {
+                saw_kv = true
+            }
+            if line.contains("GDN_UPDATE:") {
+                saw_update = true
+            }
+            if line.contains("GDN_OUT:") {
+                saw_out = true
+            }
+            if line.contains("GDN_DONE:") {
+                saw_done = true
+                saw_done_label = true
+            }
+            if line.contains("setp.ge.u32") {
+                if !saw_done_label {
+                    saw_bounds = true
+                }
+            }
+            if line.contains("rem.u32") {
+                saw_rem = true
+                n_rem += 1
+            }
+            if line.contains("ex2.approx.f32") {
+                saw_ex2 = true
+            }
+            if line.contains("0f3FB8AA3B") {
+                saw_log2e = true
+            }
+            if line.contains("mul.rn.f32") {
+                saw_mul = true
+            }
+            if line.contains("add.rn.f32") {
+                saw_add = true
+            }
+            if line.contains("sub.rn.f32") {
+                saw_sub = true
+            }
+            if line.contains("sqrt.rn.f32") {
+                saw_sqrt = true
+            }
+            if line.contains("div.rn.f32") {
+                saw_div = true
+            }
+            if line.contains("mul.wide.u32") {
+                saw_wide = true
+            }
+            assert !line.contains("fma.rn.f32")
+            assert !line.contains(".shared")
+            assert !line.contains("bar.")
+            assert !line.contains("atom")
+            assert !line.contains("shfl")
+            assert !line.contains("ex2.approx.ftz")
+            assert !line.contains(".ftz")
+            if line.trim() == "}" {
+                in_gdn = false
+            }
+        }
+    }
+    assert !in_gdn
+    assert saw_pq
+    assert saw_pk
+    assert saw_pv
+    assert saw_pg
+    assert saw_pbeta
+    assert saw_pstate_in
+    assert saw_pout
+    assert saw_pstate_out
+    assert saw_ps
+    assert saw_phk
+    assert saw_phv
+    assert saw_pnt
+    assert saw_pnseq
+    assert saw_psvh
+    assert saw_psvt
+    assert saw_psvs
+    assert saw_psbh
+    assert saw_psbt
+    assert saw_psbs
+    assert saw_copy
+    assert saw_token
+    assert saw_decay
+    assert saw_kv
+    assert saw_update
+    assert saw_out
+    assert saw_done
+    assert saw_bounds
+    assert saw_rem
+    assert n_rem == 2
+    assert saw_ex2
+    assert saw_log2e
+    assert saw_mul
+    assert saw_add
+    assert saw_sub
+    assert saw_sqrt
+    assert saw_div
+    assert saw_wide
 }
 
 test "KernelArtifact Ptx image is null terminated" {
