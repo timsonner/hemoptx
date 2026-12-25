@@ -9,6 +9,7 @@ pub const KERNEL_Q4K_Q8_1_DP4A_VEC4_MATVEC: str = "q4k_q8_1_dp4a_vec4_matvec"
 pub const KERNEL_RMS_NORM_F32: str = "rms_norm_f32"
 pub const KERNEL_BF16_F32_MATVEC: str = "bf16_f32_matvec"
 pub const KERNEL_SILU_F32: str = "silu_f32"
+pub const KERNEL_SIGMOID_F32: str = "sigmoid_f32"
 
 priv fn push_line(mut s: str, line: str) {
     s.push(line)
@@ -1031,6 +1032,40 @@ pub fn emit_module() -> str {
     push_line(mut s, "    add.u64 %rd4, %rd1, %rd2;")
     push_line(mut s, "    st.global.f32 [%rd4], %f6;")
     push_line(mut s, "SILU_DONE:")
+    push_line(mut s, "    ret;")
+    push_line(mut s, "}")
+    push_line(mut s, "")
+    push_line(mut s, ".visible .entry sigmoid_f32(")
+    push_line(mut s, "    .param .u64 p_x,")
+    push_line(mut s, "    .param .u64 p_y,")
+    push_line(mut s, "    .param .u32 p_n")
+    push_line(mut s, ")")
+    push_line(mut s, "{")
+    push_line(mut s, "    .reg .pred %p<2>;")
+    push_line(mut s, "    .reg .f32 %f<8>;")
+    push_line(mut s, "    .reg .u32 %r<6>;")
+    push_line(mut s, "    .reg .u64 %rd<6>;")
+    push_line(mut s, "    ld.param.u64 %rd0, [p_x];")
+    push_line(mut s, "    ld.param.u64 %rd1, [p_y];")
+    push_line(mut s, "    ld.param.u32 %r0, [p_n];")
+    push_line(mut s, "    mov.u32 %r1, %ctaid.x;")
+    push_line(mut s, "    mov.u32 %r2, %ntid.x;")
+    push_line(mut s, "    mov.u32 %r3, %tid.x;")
+    push_line(mut s, "    mad.lo.u32 %r4, %r1, %r2, %r3;")
+    push_line(mut s, "    setp.ge.u32 %p0, %r4, %r0;")
+    push_line(mut s, "    @%p0 bra SIGMOID_DONE;")
+    push_line(mut s, "    mul.wide.u32 %rd2, %r4, 4;")
+    push_line(mut s, "    add.u64 %rd3, %rd0, %rd2;")
+    push_line(mut s, "    ld.global.f32 %f0, [%rd3];")
+    push_line(mut s, "    neg.f32 %f1, %f0;")
+    push_line(mut s, "    mul.f32 %f2, %f1, 0f3FB8AA3B;")
+    push_line(mut s, "    ex2.approx.f32 %f3, %f2;")
+    push_line(mut s, "    mov.f32 %f4, 0f3F800000;")
+    push_line(mut s, "    add.f32 %f5, %f4, %f3;")
+    push_line(mut s, "    div.rn.f32 %f6, %f4, %f5;")
+    push_line(mut s, "    add.u64 %rd4, %rd1, %rd2;")
+    push_line(mut s, "    st.global.f32 [%rd4], %f6;")
+    push_line(mut s, "SIGMOID_DONE:")
     push_line(mut s, "    ret;")
     push_line(mut s, "}")
     s
