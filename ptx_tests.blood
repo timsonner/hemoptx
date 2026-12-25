@@ -11,6 +11,7 @@ test "emitted PTX targets sm_86 and names the reference kernels" {
     assert ptx.contains(".visible .entry q4k_q8_1_dp4a_matvec")
     assert ptx.contains(".visible .entry q4k_q8_1_dp4a_vec4_matvec")
     assert ptx.contains(".visible .entry rms_norm_f32")
+    assert ptx.contains(".visible .entry bf16_f32_matvec")
     assert !ptx_has_comment_line(ptx)
     assert !ptx.contains("//")
 }
@@ -29,6 +30,7 @@ test "emitted PTX golden header and entries" {
     assert KERNEL_Q4K_Q8_1_DP4A_MATVEC == "q4k_q8_1_dp4a_matvec"
     assert KERNEL_Q4K_Q8_1_DP4A_VEC4_MATVEC == "q4k_q8_1_dp4a_vec4_matvec"
     assert KERNEL_RMS_NORM_F32 == "rms_norm_f32"
+    assert KERNEL_BF16_F32_MATVEC == "bf16_f32_matvec"
 }
 
 test "emitted PTX has no mixed add.u64 u32 offsets" {
@@ -107,7 +109,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 6
+    assert opens == 7
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -226,6 +228,85 @@ test "emitted rms_norm_f32 PTX is warp-per-row" {
         }
     }
     assert !in_rms
+}
+
+test "emitted bf16_f32_matvec PTX is warp-per-row" {
+    let ptx = emit_module()
+    assert ptx.contains(".visible .entry bf16_f32_matvec")
+    assert ptx.contains(".param .u64 p_w,")
+    assert ptx.contains(".param .u64 p_x,")
+    assert ptx.contains(".param .u64 p_y,")
+    assert ptx.contains(".param .u32 p_rows,")
+    assert ptx.contains(".param .u32 p_cols")
+    assert ptx.contains("ld.global.v4.u32")
+    assert ptx.contains("ld.global.v4.f32")
+    assert ptx.contains("shl.b32")
+    assert ptx.contains("0xffff0000")
+    assert ptx.contains("fma.rn.f32")
+    assert ptx.contains("shfl.sync.bfly.b32")
+    assert ptx.contains("0xffffffff")
+    assert ptx.contains("st.global.f32")
+    assert ptx.contains("BF16_LOOP:")
+    assert ptx.contains("BF16_REDUCE:")
+    assert ptx.contains("BF16_STORE:")
+    assert ptx.contains("setp.ge.u64 %p1, %rd13, %rd16;")
+    assert ptx.contains("shl.b64 %rd14, %rd13, 8;")
+    assert ptx.contains(".visible .entry q4k_f32_matvec")
+    assert ptx.contains(".visible .entry q8_1_dequant")
+    assert ptx.contains(".visible .entry q8_1_quantize")
+    assert ptx.contains(".visible .entry q4k_q8_1_dp4a_matvec")
+    assert ptx.contains(".visible .entry q4k_q8_1_dp4a_vec4_matvec")
+    assert ptx.contains(".visible .entry rms_norm_f32")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_bf16 = false
+    let saw_pw = false
+    let saw_px = false
+    let saw_py = false
+    let saw_prows = false
+    let saw_pcols = false
+    for line in ptx.lines() {
+        if line.contains(".visible .entry bf16_f32_matvec") {
+            in_bf16 = true
+        }
+        if in_bf16 {
+            if line.contains(".param .u64 p_w,") {
+                assert !saw_px
+                saw_pw = true
+            }
+            if line.contains(".param .u64 p_x,") {
+                assert saw_pw
+                assert !saw_py
+                saw_px = true
+            }
+            if line.contains(".param .u64 p_y,") {
+                assert saw_px
+                assert !saw_prows
+                saw_py = true
+            }
+            if line.contains(".param .u32 p_rows,") {
+                assert saw_py
+                assert !saw_pcols
+                saw_prows = true
+            }
+            if line.contains(".param .u32 p_cols") {
+                assert saw_prows
+                saw_pcols = true
+            }
+            assert !line.contains("cvt.f32.bf16")
+            assert !line.contains("setp.ge.u32 %p1, %r12, %r1;")
+            if line.trim() == "}" {
+                in_bf16 = false
+            }
+        }
+    }
+    assert !in_bf16
+    assert saw_pw
+    assert saw_px
+    assert saw_py
+    assert saw_prows
+    assert saw_pcols
 }
 
 test "KernelArtifact Ptx image is null terminated" {
