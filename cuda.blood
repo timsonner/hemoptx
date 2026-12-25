@@ -1903,6 +1903,95 @@ pub fn launch_softmax_f32(s: Session, func: u64, d_x: u64, d_y: u64, rows: u32, 
     let _ = launched
 }
 
+priv fn free_topk_norm_f32_slots(p_probs: u64, p_out_indices: u64, p_out_weights: u64, p_rows: u64, p_cols: u64, p_k: u64, p_norm_floor: u64, p_scale: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_probs)
+    free_ptr(p_out_indices)
+    free_ptr(p_out_weights)
+    free_ptr(p_rows)
+    free_ptr(p_cols)
+    free_ptr(p_k)
+    free_ptr(p_norm_floor)
+    free_ptr(p_scale)
+}
+
+pub fn launch_topk_norm_f32(s: Session, func: u64, d_probs: u64, d_out_indices: u64, d_out_weights: u64, rows: u32, cols: u32, k: u32, norm_floor: f32, scale: f32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if rows == 0 {
+        return
+    }
+    if cols == 0 {
+        return
+    }
+    if k == 0 {
+        return
+    }
+    if k > cols {
+        return
+    }
+    let in_elems = rows.to_u64() * cols.to_u64()
+    let limit: u64 = 4611686018427387903
+    if in_elems - 1 > limit {
+        return
+    }
+    let out_elems = rows.to_u64() * k.to_u64()
+    if out_elems - 1 > limit {
+        return
+    }
+    let api = load_api(s.lib)?
+    let p_probs: u64 = 0
+    let p_out_indices: u64 = 0
+    let p_out_weights: u64 = 0
+    let p_rows: u64 = 0
+    let p_cols: u64 = 0
+    let p_k: u64 = 0
+    let p_norm_floor: u64 = 0
+    let p_scale: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_probs = slot_u64()?
+        p_out_indices = slot_u64()?
+        p_out_weights = slot_u64()?
+        p_rows = slot_i32()?
+        p_cols = slot_i32()?
+        p_k = slot_i32()?
+        p_norm_floor = slot_f32()?
+        p_scale = slot_f32()?
+        write_u64(p_probs, d_probs)
+        write_u64(p_out_indices, d_out_indices)
+        write_u64(p_out_weights, d_out_weights)
+        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
+        std.ffi.MutPtr.from_raw<u32>(p_cols).write(cols)
+        std.ffi.MutPtr.from_raw<u32>(p_k).write(k)
+        std.ffi.MutPtr.from_raw<f32>(p_norm_floor).write(norm_floor)
+        std.ffi.MutPtr.from_raw<f32>(p_scale).write(scale)
+        params = malloc_bytes(64)?
+        write_u64(params, p_probs)
+        write_u64(params + 8, p_out_indices)
+        write_u64(params + 16, p_out_weights)
+        write_u64(params + 24, p_rows)
+        write_u64(params + 32, p_cols)
+        write_u64(params + 40, p_k)
+        write_u64(params + 48, p_norm_floor)
+        write_u64(params + 56, p_scale)
+        let warps_per_block: u32 = 4
+        let block: u32 = 128
+        let grid = ((rows - 1) / warps_per_block) + 1
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_topk_norm_f32_slots(p_probs, p_out_indices, p_out_weights, p_rows, p_cols, p_k, p_norm_floor, p_scale, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_topk_norm_f32_slots(p_probs, p_out_indices, p_out_weights, p_rows, p_cols, p_k, p_norm_floor, p_scale, params)
+    let _ = launched
+}
+
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?
