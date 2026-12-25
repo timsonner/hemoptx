@@ -9,6 +9,7 @@ test "emitted PTX targets sm_86 and names the reference kernels" {
     assert ptx.contains(".visible .entry q8_1_dequant")
     assert ptx.contains(".visible .entry q8_1_quantize")
     assert ptx.contains(".visible .entry q4k_q8_1_dp4a_matvec")
+    assert ptx.contains(".visible .entry q4k_q8_1_dp4a_vec4_matvec")
     assert !ptx_has_comment_line(ptx)
     assert !ptx.contains("//")
 }
@@ -25,6 +26,7 @@ test "emitted PTX golden header and entries" {
     assert KERNEL_Q8_1_DEQUANT == "q8_1_dequant"
     assert KERNEL_Q8_1_QUANTIZE == "q8_1_quantize"
     assert KERNEL_Q4K_Q8_1_DP4A_MATVEC == "q4k_q8_1_dp4a_matvec"
+    assert KERNEL_Q4K_Q8_1_DP4A_VEC4_MATVEC == "q4k_q8_1_dp4a_vec4_matvec"
 }
 
 test "emitted PTX has no mixed add.u64 u32 offsets" {
@@ -93,19 +95,17 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
     assert !ptx.contains("//")
     let opens: u64 = 0
     let closes: u64 = 0
-    let i: u64 = 0
-    while i < ptx.len() {
-        let c = ptx.byte(i)
-        if c == 123 {
+    for line in ptx.lines() {
+        let t = line.trim()
+        if t == "{" {
             opens += 1
         }
-        if c == 125 {
+        if t == "}" {
             closes += 1
         }
-        i += 1
     }
     assert opens == closes
-    assert opens == 4
+    assert opens == 5
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -145,6 +145,41 @@ test "emitted q4k_q8_1_dp4a_matvec PTX uses dp4a" {
     assert !ptx_has_comment_line(ptx)
     assert !ptx.contains("//")
     assert !ptx_has_mixed_add_u64(ptx)
+}
+
+test "emitted q4k_q8_1_dp4a_vec4_matvec PTX uses vector loads" {
+    let ptx = emit_module()
+    assert ptx.contains(".visible .entry q4k_q8_1_dp4a_vec4_matvec")
+    assert ptx.contains(".param .u64 p_w,")
+    assert ptx.contains(".param .u64 p_q8,")
+    assert ptx.contains(".param .u64 p_y,")
+    assert ptx.contains(".param .u32 p_rows,")
+    assert ptx.contains(".param .u32 p_cols")
+    assert ptx.contains("ld.global.v4.u32")
+    assert ptx.contains("selp.u32")
+    assert ptx.contains("dp4a.u32.s32")
+    assert ptx.contains("0x0f0f0f0f")
+    assert ptx.contains("0x01010101")
+    assert ptx.contains("shfl.sync.bfly.b32")
+    assert ptx.contains("0xffffffff")
+    assert ptx.contains("V4_BLOCK:")
+    assert ptx.contains("V4_REDUCE:")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_vec4 = false
+    for line in ptx.lines() {
+        if line.contains(".visible .entry q4k_q8_1_dp4a_vec4_matvec") {
+            in_vec4 = true
+        }
+        if in_vec4 {
+            assert !line.contains("ld.global.u8")
+            if line.trim() == "}" {
+                in_vec4 = false
+            }
+        }
+    }
+    assert !in_vec4
 }
 
 test "KernelArtifact Ptx image is null terminated" {
