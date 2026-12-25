@@ -495,6 +495,99 @@ pub fn launch_q4k_f32_matvec(s: Session, func: u64, d_w: u64, d_x: u64, d_y: u64
     let _ = launched
 }
 
+priv fn free_quantize_slots(p_x: u64, p_q: u64, p_blocks: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_x)
+    free_ptr(p_q)
+    free_ptr(p_blocks)
+}
+
+pub fn launch_q8_1_quantize(s: Session, func: u64, d_x: u64, d_q8: u64, blocks: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if blocks == 0 {
+        return
+    }
+    let api = load_api(s.lib)?
+    let p_x: u64 = 0
+    let p_q: u64 = 0
+    let p_blocks: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_x = slot_u64()?
+        p_q = slot_u64()?
+        p_blocks = slot_i32()?
+        write_u64(p_x, d_x)
+        write_u64(p_q, d_q8)
+        std.ffi.MutPtr.from_raw<u32>(p_blocks).write(blocks)
+        params = malloc_bytes(24)?
+        write_u64(params, p_x)
+        write_u64(params + 8, p_q)
+        write_u64(params + 16, p_blocks)
+        let warps_per_block: u32 = 4
+        let block: u32 = 128
+        let grid = (blocks + warps_per_block - 1) / warps_per_block
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_quantize_slots(p_x, p_q, p_blocks, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_quantize_slots(p_x, p_q, p_blocks, params)
+    let _ = launched
+}
+
+pub fn launch_q4k_q8_1_dp4a_matvec(s: Session, func: u64, d_w: u64, d_q8: u64, d_y: u64, rows: u32, cols: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if rows == 0 {
+        return
+    }
+    let api = load_api(s.lib)?
+    let p_w: u64 = 0
+    let p_x: u64 = 0
+    let p_y: u64 = 0
+    let p_rows: u64 = 0
+    let p_cols: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_w = slot_u64()?
+        p_x = slot_u64()?
+        p_y = slot_u64()?
+        p_rows = slot_i32()?
+        p_cols = slot_i32()?
+        write_u64(p_w, d_w)
+        write_u64(p_x, d_q8)
+        write_u64(p_y, d_y)
+        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
+        std.ffi.MutPtr.from_raw<u32>(p_cols).write(cols)
+        params = malloc_bytes(40)?
+        write_u64(params, p_w)
+        write_u64(params + 8, p_x)
+        write_u64(params + 16, p_y)
+        write_u64(params + 24, p_rows)
+        write_u64(params + 32, p_cols)
+        let warps_per_block: u32 = 4
+        let block: u32 = 128
+        let grid = (rows + warps_per_block - 1) / warps_per_block
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_launch_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_launch_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+    let _ = launched
+}
+
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?
