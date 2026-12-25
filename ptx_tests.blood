@@ -17,6 +17,7 @@ test "emitted PTX targets sm_86 and names the reference kernels" {
     assert ptx.contains(".visible .entry hc_mix_f32")
     assert ptx.contains(".visible .entry hc_combine_f32")
     assert ptx.contains(".visible .entry q6k_dequant_row_f32")
+    assert ptx.contains(".visible .entry q6k_f32_matvec")
     assert !ptx_has_comment_line(ptx)
     assert !ptx.contains("//")
 }
@@ -41,6 +42,7 @@ test "emitted PTX golden header and entries" {
     assert KERNEL_HC_MIX_F32 == "hc_mix_f32"
     assert KERNEL_HC_COMBINE_F32 == "hc_combine_f32"
     assert KERNEL_Q6K_DEQUANT_ROW_F32 == "q6k_dequant_row_f32"
+    assert KERNEL_Q6K_F32_MATVEC == "q6k_f32_matvec"
 }
 
 test "emitted PTX has no mixed add.u64 u32 offsets" {
@@ -119,7 +121,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 12
+    assert opens == 13
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -898,6 +900,148 @@ test "emitted q6k_dequant_row_f32 PTX unpacks Q6_K bytes to F32" {
     assert saw_cvt_f16
     assert saw_cvt_s32
     assert n_mul == 2
+    assert n_st == 1
+}
+
+test "emitted q6k_f32_matvec PTX is warp-per-row" {
+    let ptx = emit_module()
+    assert ptx.contains(".visible .entry q6k_f32_matvec")
+    assert ptx.contains(".visible .entry q6k_dequant_row_f32")
+    assert ptx.contains(".visible .entry q4k_f32_matvec")
+    assert ptx.contains(".visible .entry q8_1_dequant")
+    assert ptx.contains(".visible .entry q8_1_quantize")
+    assert ptx.contains(".visible .entry q4k_q8_1_dp4a_matvec")
+    assert ptx.contains(".visible .entry q4k_q8_1_dp4a_vec4_matvec")
+    assert ptx.contains(".visible .entry rms_norm_f32")
+    assert ptx.contains(".visible .entry bf16_f32_matvec")
+    assert ptx.contains(".visible .entry silu_f32")
+    assert ptx.contains(".visible .entry sigmoid_f32")
+    assert ptx.contains(".visible .entry hc_mix_f32")
+    assert ptx.contains(".visible .entry hc_combine_f32")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_q6k = false
+    let saw_pw = false
+    let saw_px = false
+    let saw_py = false
+    let saw_prows = false
+    let saw_pcols = false
+    let saw_shr5 = false
+    let saw_and31 = false
+    let saw_wide = false
+    let saw_stride = false
+    let saw_ld_u8 = false
+    let saw_ld_s8 = false
+    let saw_ld_b16 = false
+    let saw_ld_f32 = false
+    let saw_cvt_f16 = false
+    let saw_cvt_s32 = false
+    let saw_fma = false
+    let n_shfl: u64 = 0
+    let n_mul: u64 = 0
+    let n_st: u64 = 0
+    for line in ptx.lines() {
+        if line.contains(".visible .entry q6k_f32_matvec") {
+            in_q6k = true
+        }
+        if in_q6k {
+            if line.contains(".param .u64 p_w,") {
+                assert !saw_px
+                saw_pw = true
+            }
+            if line.contains(".param .u64 p_x,") {
+                assert saw_pw
+                assert !saw_py
+                saw_px = true
+            }
+            if line.contains(".param .u64 p_y,") {
+                assert saw_px
+                assert !saw_prows
+                saw_py = true
+            }
+            if line.contains(".param .u32 p_rows,") {
+                assert saw_py
+                assert !saw_pcols
+                saw_prows = true
+            }
+            if line.contains(".param .u32 p_cols") {
+                assert saw_prows
+                saw_pcols = true
+            }
+            if line.contains("shr.u32") && line.contains(", 5;") {
+                saw_shr5 = true
+            }
+            if line.contains("and.b32") && line.contains(", 31;") {
+                saw_and31 = true
+            }
+            if line.contains("mul.wide.u32") {
+                saw_wide = true
+            }
+            if line.contains("210") {
+                saw_stride = true
+            }
+            if line.contains("ld.global.u8") {
+                saw_ld_u8 = true
+            }
+            if line.contains("ld.global.s8") {
+                saw_ld_s8 = true
+            }
+            if line.contains("ld.global.b16") {
+                saw_ld_b16 = true
+            }
+            if line.contains("ld.global.f32") {
+                saw_ld_f32 = true
+            }
+            if line.contains("cvt.f32.f16") {
+                saw_cvt_f16 = true
+            }
+            if line.contains("cvt.rn.f32.s32") {
+                saw_cvt_s32 = true
+            }
+            if line.contains("fma.rn.f32") {
+                saw_fma = true
+            }
+            if line.contains("mul.rn.f32") {
+                n_mul += 1
+            }
+            if line.contains("shfl.sync.bfly.b32") {
+                n_shfl += 1
+            }
+            if line.contains("st.global.f32") {
+                n_st += 1
+            }
+            assert !line.contains("ld.global.u32")
+            assert !line.contains("ld.global.v2")
+            assert !line.contains("ld.global.v4")
+            assert !line.contains(".ftz")
+            assert !line.contains("shfl.sync.down")
+            assert !line.contains("bar.")
+            assert !line.contains("dp4a")
+            if line.trim() == "}" {
+                in_q6k = false
+            }
+        }
+    }
+    assert !in_q6k
+    assert saw_pw
+    assert saw_px
+    assert saw_py
+    assert saw_prows
+    assert saw_pcols
+    assert saw_shr5
+    assert saw_and31
+    assert saw_wide
+    assert saw_stride
+    assert saw_ld_u8
+    assert saw_ld_s8
+    assert saw_ld_b16
+    assert saw_ld_f32
+    assert saw_cvt_f16
+    assert saw_cvt_s32
+    assert saw_fma
+    assert n_mul == 2
+    assert n_shfl == 5
     assert n_st == 1
 }
 
