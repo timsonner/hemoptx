@@ -14,6 +14,7 @@ test "emitted PTX targets sm_86 and names the reference kernels" {
     assert ptx.contains(".visible .entry bf16_f32_matvec")
     assert ptx.contains(".visible .entry silu_f32")
     assert ptx.contains(".visible .entry sigmoid_f32")
+    assert ptx.contains(".visible .entry hc_mix_f32")
     assert !ptx_has_comment_line(ptx)
     assert !ptx.contains("//")
 }
@@ -35,6 +36,7 @@ test "emitted PTX golden header and entries" {
     assert KERNEL_BF16_F32_MATVEC == "bf16_f32_matvec"
     assert KERNEL_SILU_F32 == "silu_f32"
     assert KERNEL_SIGMOID_F32 == "sigmoid_f32"
+    assert KERNEL_HC_MIX_F32 == "hc_mix_f32"
 }
 
 test "emitted PTX has no mixed add.u64 u32 offsets" {
@@ -113,7 +115,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 9
+    assert opens == 10
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -511,6 +513,123 @@ test "emitted sigmoid_f32 PTX is one thread per element" {
     assert saw_div
     assert saw_div_one
     assert saw_st
+}
+
+test "emitted hc_mix_f32 PTX mixes four streams" {
+    let ptx = emit_module()
+    assert ptx.contains(".visible .entry hc_mix_f32")
+    assert ptx.contains(".visible .entry q4k_f32_matvec")
+    assert ptx.contains(".visible .entry q8_1_dequant")
+    assert ptx.contains(".visible .entry q8_1_quantize")
+    assert ptx.contains(".visible .entry q4k_q8_1_dp4a_matvec")
+    assert ptx.contains(".visible .entry q4k_q8_1_dp4a_vec4_matvec")
+    assert ptx.contains(".visible .entry rms_norm_f32")
+    assert ptx.contains(".visible .entry bf16_f32_matvec")
+    assert ptx.contains(".visible .entry silu_f32")
+    assert ptx.contains(".visible .entry sigmoid_f32")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_mix = false
+    let saw_pxn = false
+    let saw_psig = false
+    let saw_pmixed = false
+    let saw_pn = false
+    let saw_pn_embd = false
+    let saw_mad = false
+    let saw_setp = false
+    let saw_div = false
+    let saw_wide = false
+    let saw_cvt = false
+    let saw_quarter = false
+    let n_ld: u64 = 0
+    let n_mul: u64 = 0
+    let n_add: u64 = 0
+    let n_st: u64 = 0
+    for line in ptx.lines() {
+        if line.contains(".visible .entry hc_mix_f32") {
+            in_mix = true
+        }
+        if in_mix {
+            if line.contains(".param .u64 p_xn,") {
+                assert !saw_psig
+                saw_pxn = true
+            }
+            if line.contains(".param .u64 p_sig,") {
+                assert saw_pxn
+                assert !saw_pmixed
+                saw_psig = true
+            }
+            if line.contains(".param .u64 p_mixed,") {
+                assert saw_psig
+                assert !saw_pn
+                saw_pmixed = true
+            }
+            if line.contains(".param .u32 p_n,") {
+                assert saw_pmixed
+                assert !saw_pn_embd
+                saw_pn = true
+            }
+            if line.contains(".param .u32 p_n_embd") {
+                assert saw_pn
+                saw_pn_embd = true
+            }
+            if line.contains("mad.lo.u32") {
+                saw_mad = true
+            }
+            if line.contains("setp.ge.u32") {
+                saw_setp = true
+            }
+            if line.contains("div.u32") {
+                saw_div = true
+            }
+            if line.contains("mul.wide.u32") {
+                saw_wide = true
+            }
+            if line.contains("cvt.u64.u32") {
+                saw_cvt = true
+            }
+            if line.contains("ld.global.f32") {
+                n_ld += 1
+            }
+            if line.contains("mul.rn.f32") {
+                n_mul += 1
+            }
+            if line.contains("add.rn.f32") {
+                n_add += 1
+            }
+            if line.contains("0f3E800000") {
+                saw_quarter = true
+            }
+            if line.contains("st.global.f32") {
+                n_st += 1
+            }
+            assert !line.contains(".ftz")
+            assert !line.contains("fma.rn")
+            assert !line.contains("shfl")
+            assert !line.contains("bar.")
+            assert !line.contains("ex2")
+            if line.trim() == "}" {
+                in_mix = false
+            }
+        }
+    }
+    assert !in_mix
+    assert saw_pxn
+    assert saw_psig
+    assert saw_pmixed
+    assert saw_pn
+    assert saw_pn_embd
+    assert saw_mad
+    assert saw_setp
+    assert saw_div
+    assert saw_wide
+    assert saw_cvt
+    assert saw_quarter
+    assert n_ld == 8
+    assert n_mul >= 4
+    assert n_add == 3
+    assert n_st == 1
 }
 
 test "KernelArtifact Ptx image is null terminated" {
