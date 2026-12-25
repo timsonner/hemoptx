@@ -1242,6 +1242,135 @@ pub fn launch_ssm_conv1d_f32(s: Session, func: u64, d_sx: u64, d_c: u64, d_y: u6
     let _ = launched
 }
 
+priv fn free_l2_norm_f32_slots(p_x: u64, p_y: u64, p_n: u64, p_n_heads: u64, p_n_tokens: u64, p_stride_head: u64, p_stride_token: u64, p_eps: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_x)
+    free_ptr(p_y)
+    free_ptr(p_n)
+    free_ptr(p_n_heads)
+    free_ptr(p_n_tokens)
+    free_ptr(p_stride_head)
+    free_ptr(p_stride_token)
+    free_ptr(p_eps)
+}
+
+pub fn launch_l2_norm_f32(s: Session, func: u64, d_x: u64, d_y: u64, n: u32, n_heads: u32, n_tokens: u32, stride_head: u32, stride_token: u32, eps: f32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if n == 0 {
+        return
+    }
+    if n_heads == 0 {
+        return
+    }
+    if n_tokens == 0 {
+        return
+    }
+    if n < 4 {
+        return
+    }
+    if n % 4 != 0 {
+        return
+    }
+    if stride_head < n {
+        return
+    }
+    if n_tokens > 1 {
+        let min_stride = (n_heads.to_u64() - 1) * stride_head.to_u64() + n.to_u64()
+        if stride_token.to_u64() < min_stride {
+            return
+        }
+    }
+    let rows64 = n_heads.to_u64() * n_tokens.to_u64()
+    if rows64 > 4294967295 {
+        return
+    }
+    if d_x % 16 != 0 {
+        return
+    }
+    if d_y % 16 != 0 {
+        return
+    }
+    if stride_head % 4 != 0 {
+        return
+    }
+    if n_tokens > 1 {
+        if stride_token % 4 != 0 {
+            return
+        }
+    }
+    if !(eps >= 0.0) {
+        return
+    }
+    if std.f32.is_infinite(eps) {
+        return
+    }
+    let limit: u64 = 4611686018427387903
+    let token_span = (n_tokens.to_u64() - 1) * stride_token.to_u64()
+    if token_span > limit {
+        return
+    }
+    let head_span = (n_heads.to_u64() - 1) * stride_head.to_u64()
+    if head_span > limit - token_span {
+        return
+    }
+    if n.to_u64() > limit - token_span - head_span {
+        return
+    }
+    let api = load_api(s.lib)?
+    let p_x: u64 = 0
+    let p_y: u64 = 0
+    let p_n: u64 = 0
+    let p_n_heads: u64 = 0
+    let p_n_tokens: u64 = 0
+    let p_stride_head: u64 = 0
+    let p_stride_token: u64 = 0
+    let p_eps: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_x = slot_u64()?
+        p_y = slot_u64()?
+        p_n = slot_i32()?
+        p_n_heads = slot_i32()?
+        p_n_tokens = slot_i32()?
+        p_stride_head = slot_i32()?
+        p_stride_token = slot_i32()?
+        p_eps = slot_f32()?
+        write_u64(p_x, d_x)
+        write_u64(p_y, d_y)
+        std.ffi.MutPtr.from_raw<u32>(p_n).write(n)
+        std.ffi.MutPtr.from_raw<u32>(p_n_heads).write(n_heads)
+        std.ffi.MutPtr.from_raw<u32>(p_n_tokens).write(n_tokens)
+        std.ffi.MutPtr.from_raw<u32>(p_stride_head).write(stride_head)
+        std.ffi.MutPtr.from_raw<u32>(p_stride_token).write(stride_token)
+        std.ffi.MutPtr.from_raw<f32>(p_eps).write(eps)
+        params = malloc_bytes(64)?
+        write_u64(params, p_x)
+        write_u64(params + 8, p_y)
+        write_u64(params + 16, p_n)
+        write_u64(params + 24, p_n_heads)
+        write_u64(params + 32, p_n_tokens)
+        write_u64(params + 40, p_stride_head)
+        write_u64(params + 48, p_stride_token)
+        write_u64(params + 56, p_eps)
+        let rows: u32 = rows64.to_u32()
+        let warps_per_block: u32 = 4
+        let block: u32 = 128
+        let grid = ((rows - 1) / warps_per_block) + 1
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_l2_norm_f32_slots(p_x, p_y, p_n, p_n_heads, p_n_tokens, p_stride_head, p_stride_token, p_eps, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_l2_norm_f32_slots(p_x, p_y, p_n, p_n_heads, p_n_tokens, p_stride_head, p_stride_token, p_eps, params)
+    let _ = launched
+}
+
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?
