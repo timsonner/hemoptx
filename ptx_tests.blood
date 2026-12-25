@@ -1864,6 +1864,9 @@ test "emitted copy_strided_f32 PTX is one thread per element" {
     let saw_zero_d1 = false
     let saw_zero_d2 = false
     let saw_total = false
+    let saw_t01_guard = false
+    let saw_mul_lo = false
+    let saw_total_guard = false
     let saw_mad = false
     let saw_cvt = false
     let saw_bounds = false
@@ -1937,6 +1940,19 @@ test "emitted copy_strided_f32 PTX is one thread per element" {
             if line.contains("mul.wide.u32 %rd2, %r0, %r1;") {
                 saw_total = true
             }
+            if line.contains("setp.gt.u64 %p3, %rd2, 4294967295;") {
+                assert saw_total
+                assert !saw_mul_lo
+                saw_t01_guard = true
+            }
+            if line.contains("mul.lo.u64 %rd4, %rd2, %rd3;") {
+                assert saw_t01_guard
+                saw_mul_lo = true
+            }
+            if line.contains("setp.gt.u64 %p3, %rd4, 4294967295;") {
+                assert saw_mul_lo
+                saw_total_guard = true
+            }
             if line.contains("mad.lo.u32") {
                 saw_mad = true
             }
@@ -1999,6 +2015,9 @@ test "emitted copy_strided_f32 PTX is one thread per element" {
     assert saw_zero_d1
     assert saw_zero_d2
     assert saw_total
+    assert saw_t01_guard
+    assert saw_mul_lo
+    assert saw_total_guard
     assert saw_mad
     assert saw_cvt
     assert saw_bounds

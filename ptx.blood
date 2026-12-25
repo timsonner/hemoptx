@@ -2024,6 +2024,8 @@ pub fn emit_module() -> str {
     push_line(mut s, "    setp.eq.u32 %p2, %r2, 0;")
     push_line(mut s, "    @%p2 bra CPYS_DONE;")
     push_line(mut s, "    mul.wide.u32 %rd2, %r0, %r1;")
+    push_line(mut s, "    setp.gt.u64 %p3, %rd2, 4294967295;")
+    push_line(mut s, "    @%p3 bra CPYS_DONE;")
     push_line(mut s, "    cvt.u64.u32 %rd3, %r2;")
     push_line(mut s, "    mul.lo.u64 %rd4, %rd2, %rd3;")
     push_line(mut s, "    setp.gt.u64 %p3, %rd4, 4294967295;")
