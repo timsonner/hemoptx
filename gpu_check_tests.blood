@@ -1,0 +1,96 @@
+namespace hemoptx
+
+test "f32 little-endian codec round trips gpu-check values" {
+    let values: Vec<f32> = []
+    values.push(0.0)
+    values.push(1.0)
+    values.push(-0.5)
+    values.push(256.0)
+    values.push(-31.0)
+    let bytes = encode_f32_le(values)
+    assert bytes.len() == 20
+    assert bytes[0] == 0
+    assert bytes[1] == 0
+    assert bytes[2] == 0
+    assert bytes[3] == 0
+    let decoded = decode_f32_le(bytes)?
+    assert decoded.len() == values.len()
+    for i in 0..values.len() {
+        assert decoded[i] == values[i]
+    }
+    let bad = try {
+        decode_f32_le([1, 2, 3])?
+        false
+    } catch {
+        CpuError.BadLength => true
+    }
+    assert bad
+}
+
+test "gpu-check vector generator is deterministic and covers Q4_K scale paths" {
+    let a = gpu_check_varied_weights(16, 512)?
+    let b = gpu_check_varied_weights(16, 512)?
+    assert a.len() == 16 * 2 * 144
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i] == b[i]
+    }
+    let act = gpu_check_varied_act(512)?
+    assert act.len() == 512
+    assert act[0] == -0.75
+    let y = matvec_q4_k_f32(a, act, 16, 512)?
+    assert y.len() == 16
+    let unit = gpu_check_unit_act()
+    assert unit.len() == 256
+    assert unit[0] == 1.0
+    let unit_y = matvec_q4_k_f32(unit_q4_k_block(), unit, 1, 256)?
+    assert unit_y[0] == 256.0
+    let saw_nibble0 = false
+    let saw_nibble15 = false
+    let saw_hi_scale = false
+    let saw_neg_d = false
+    for r in 0..16 {
+        for blk in 0..2 {
+            let at = (r * 2 + blk) * 144
+            let d = f16_le_to_f32(a, at)?
+            if d < 0.0 {
+                saw_neg_d = true
+            }
+            for j in 0..4 {
+                if (a[at + 4 + j] >> 6) != 0 {
+                    saw_hi_scale = true
+                }
+            }
+            for i in 0..128 {
+                let q = a[at + 16 + i]
+                if (q & 15) == 0 || (q >> 4) == 0 {
+                    saw_nibble0 = true
+                }
+                if (q & 15) == 15 || (q >> 4) == 15 {
+                    saw_nibble15 = true
+                }
+            }
+        }
+    }
+    assert saw_nibble0
+    assert saw_nibble15
+    assert saw_hi_scale
+    assert saw_neg_d
+}
+
+test "gpu-check error helpers accept abs or rel tolerance" {
+    assert gpu_check_within(256.0, 256.0, 0.0001, 0.0001)
+    assert gpu_check_within(256.00005, 256.0, 0.0001, 0.0001)
+    assert !gpu_check_within(256.1, 256.0, 0.0001, 0.0001)
+    assert gpu_check_within(10.005, 10.0, 0.01, 0.0001)
+    assert gpu_check_within(1000.05, 1000.0, 0.01, 0.0001)
+    let got: Vec<f32> = []
+    got.push(1.0)
+    got.push(2.0)
+    let expect: Vec<f32> = []
+    expect.push(1.0)
+    expect.push(2.0)
+    assert max_abs_error(got, expect)? == 0.0
+    assert max_rel_error(got, expect)? == 0.0
+    assert gpu_check_case_ok(got, expect, 0.0001, 0.0001)?
+}
