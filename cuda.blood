@@ -1844,6 +1844,65 @@ pub fn launch_f32_f32_matvec(s: Session, func: u64, d_w: u64, d_x: u64, d_y: u64
     let _ = launched
 }
 
+priv fn free_softmax_f32_slots(p_x: u64, p_y: u64, p_rows: u64, p_cols: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_x)
+    free_ptr(p_y)
+    free_ptr(p_rows)
+    free_ptr(p_cols)
+}
+
+pub fn launch_softmax_f32(s: Session, func: u64, d_x: u64, d_y: u64, rows: u32, cols: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if rows == 0 {
+        return
+    }
+    if cols == 0 {
+        return
+    }
+    let elems = rows.to_u64() * cols.to_u64()
+    let limit: u64 = 4611686018427387903
+    if elems - 1 > limit {
+        return
+    }
+    let api = load_api(s.lib)?
+    let p_x: u64 = 0
+    let p_y: u64 = 0
+    let p_rows: u64 = 0
+    let p_cols: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_x = slot_u64()?
+        p_y = slot_u64()?
+        p_rows = slot_i32()?
+        p_cols = slot_i32()?
+        write_u64(p_x, d_x)
+        write_u64(p_y, d_y)
+        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
+        std.ffi.MutPtr.from_raw<u32>(p_cols).write(cols)
+        params = malloc_bytes(32)?
+        write_u64(params, p_x)
+        write_u64(params + 8, p_y)
+        write_u64(params + 16, p_rows)
+        write_u64(params + 24, p_cols)
+        let warps_per_block: u32 = 4
+        let block: u32 = 128
+        let grid = ((rows - 1) / warps_per_block) + 1
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_softmax_f32_slots(p_x, p_y, p_rows, p_cols, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_softmax_f32_slots(p_x, p_y, p_rows, p_cols, params)
+    let _ = launched
+}
+
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?
