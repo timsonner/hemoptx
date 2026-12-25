@@ -1656,6 +1656,130 @@ pub fn launch_mul_row_f32(s: Session, func: u64, d_x: u64, d_w: u64, d_y: u64, r
     let _ = launched
 }
 
+priv fn free_copy_strided_f32_slots(p_src: u64, p_dst: u64, p_d0: u64, p_d1: u64, p_d2: u64, p_s1: u64, p_s2: u64, p_src_offset: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_src)
+    free_ptr(p_dst)
+    free_ptr(p_d0)
+    free_ptr(p_d1)
+    free_ptr(p_d2)
+    free_ptr(p_s1)
+    free_ptr(p_s2)
+    free_ptr(p_src_offset)
+}
+
+pub fn launch_copy_strided_f32(s: Session, func: u64, d_src: u64, d_dst: u64, d0: u32, d1: u32, d2: u32, s1: u32, s2: u32, src_offset: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if d0 == 0 {
+        return
+    }
+    if d1 == 0 {
+        return
+    }
+    if d2 == 0 {
+        return
+    }
+    let t01 = d0.to_u64() * d1.to_u64()
+    if t01 > 4294967295 / d2.to_u64() {
+        return
+    }
+    let total64 = t01 * d2.to_u64()
+    if total64 > 4294967295 {
+        return
+    }
+    let umax: u64 = 18446744073709551615
+    let limit: u64 = 4611686018427387903
+    let off = src_offset.to_u64()
+    let d0m1 = d0.to_u64() - 1
+    let d1m1 = d1.to_u64() - 1
+    let d2m1 = d2.to_u64() - 1
+    let s1_64 = s1.to_u64()
+    let s2_64 = s2.to_u64()
+    if s1_64 != 0 {
+        if d1m1 > umax / s1_64 {
+            return
+        }
+    }
+    if s2_64 != 0 {
+        if d2m1 > umax / s2_64 {
+            return
+        }
+    }
+    let p1 = d1m1 * s1_64
+    let p2 = d2m1 * s2_64
+    if off > umax - d0m1 {
+        return
+    }
+    let a1 = off + d0m1
+    if a1 > umax - p1 {
+        return
+    }
+    let a2 = a1 + p1
+    if a2 > umax - p2 {
+        return
+    }
+    let a3 = a2 + p2
+    if a3 > umax - 1 {
+        return
+    }
+    let src_span = a3 + 1
+    if src_span > limit {
+        return
+    }
+    let api = load_api(s.lib)?
+    let p_src: u64 = 0
+    let p_dst: u64 = 0
+    let p_d0: u64 = 0
+    let p_d1: u64 = 0
+    let p_d2: u64 = 0
+    let p_s1: u64 = 0
+    let p_s2: u64 = 0
+    let p_src_offset: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_src = slot_u64()?
+        p_dst = slot_u64()?
+        p_d0 = slot_i32()?
+        p_d1 = slot_i32()?
+        p_d2 = slot_i32()?
+        p_s1 = slot_i32()?
+        p_s2 = slot_i32()?
+        p_src_offset = slot_i32()?
+        write_u64(p_src, d_src)
+        write_u64(p_dst, d_dst)
+        std.ffi.MutPtr.from_raw<u32>(p_d0).write(d0)
+        std.ffi.MutPtr.from_raw<u32>(p_d1).write(d1)
+        std.ffi.MutPtr.from_raw<u32>(p_d2).write(d2)
+        std.ffi.MutPtr.from_raw<u32>(p_s1).write(s1)
+        std.ffi.MutPtr.from_raw<u32>(p_s2).write(s2)
+        std.ffi.MutPtr.from_raw<u32>(p_src_offset).write(src_offset)
+        params = malloc_bytes(64)?
+        write_u64(params, p_src)
+        write_u64(params + 8, p_dst)
+        write_u64(params + 16, p_d0)
+        write_u64(params + 24, p_d1)
+        write_u64(params + 32, p_d2)
+        write_u64(params + 40, p_s1)
+        write_u64(params + 48, p_s2)
+        write_u64(params + 56, p_src_offset)
+        let total: u32 = total64.to_u32()
+        let block: u32 = 256
+        let grid = ((total - 1) / block) + 1
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_copy_strided_f32_slots(p_src, p_dst, p_d0, p_d1, p_d2, p_s1, p_s2, p_src_offset, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_copy_strided_f32_slots(p_src, p_dst, p_d0, p_d1, p_d2, p_s1, p_s2, p_src_offset, params)
+    let _ = launched
+}
+
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?
