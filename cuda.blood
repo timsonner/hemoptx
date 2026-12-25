@@ -2047,6 +2047,85 @@ pub fn launch_swiglu_f32(s: Session, func: u64, d_gate: u64, d_up: u64, d_y: u64
     let _ = launched
 }
 
+priv fn free_moe_weighted_sum_f32_slots(p_experts: u64, p_weights: u64, p_out: u64, p_rows: u64, p_k: u64, p_dim: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_experts)
+    free_ptr(p_weights)
+    free_ptr(p_out)
+    free_ptr(p_rows)
+    free_ptr(p_k)
+    free_ptr(p_dim)
+}
+
+pub fn launch_moe_weighted_sum_f32(s: Session, func: u64, d_experts: u64, d_weights: u64, d_out: u64, rows: u32, k: u32, dim: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if rows == 0 {
+        return
+    }
+    if k == 0 {
+        return
+    }
+    if dim == 0 {
+        return
+    }
+    let out_elems = rows.to_u64() * dim.to_u64()
+    if out_elems > 4294967295 {
+        return
+    }
+    let rk = rows.to_u64() * k.to_u64()
+    if rk > 18446744073709551615 / dim.to_u64() {
+        return
+    }
+    let ex_elems = rk * dim.to_u64()
+    if ex_elems - 1 > 4611686018427387903 {
+        return
+    }
+    let api = load_api(s.lib)?
+    let p_experts: u64 = 0
+    let p_weights: u64 = 0
+    let p_out: u64 = 0
+    let p_rows: u64 = 0
+    let p_k: u64 = 0
+    let p_dim: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_experts = slot_u64()?
+        p_weights = slot_u64()?
+        p_out = slot_u64()?
+        p_rows = slot_i32()?
+        p_k = slot_i32()?
+        p_dim = slot_i32()?
+        write_u64(p_experts, d_experts)
+        write_u64(p_weights, d_weights)
+        write_u64(p_out, d_out)
+        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
+        std.ffi.MutPtr.from_raw<u32>(p_k).write(k)
+        std.ffi.MutPtr.from_raw<u32>(p_dim).write(dim)
+        params = malloc_bytes(48)?
+        write_u64(params, p_experts)
+        write_u64(params + 8, p_weights)
+        write_u64(params + 16, p_out)
+        write_u64(params + 24, p_rows)
+        write_u64(params + 32, p_k)
+        write_u64(params + 40, p_dim)
+        let total: u32 = out_elems.to_u32()
+        let block: u32 = 256
+        let grid = ((total - 1) / block) + 1
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_moe_weighted_sum_f32_slots(p_experts, p_weights, p_out, p_rows, p_k, p_dim, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_moe_weighted_sum_f32_slots(p_experts, p_weights, p_out, p_rows, p_k, p_dim, params)
+    let _ = launched
+}
+
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?
