@@ -1,0 +1,150 @@
+namespace hemoptx
+
+pub const QK_K: u64 = 256
+pub const Q4_K_BYTES: u64 = 144
+pub const Q8_1_ELEMS: u64 = 32
+pub const Q8_1_BYTES: u64 = 36
+
+@derive(Copy, Eq, Show)
+pub enum CpuError {
+    BadLength
+}
+
+pub fn unit_q4_k_block() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0x3c00)
+    w.push_u16_le(0)
+    for _ in 0..4 {
+        w.push_u8(1)
+    }
+    for _ in 0..4 {
+        w.push_u8(0)
+    }
+    for _ in 0..4 {
+        w.push_u8(1)
+    }
+    for _ in 0..128 {
+        w.push_u8(0x11)
+    }
+    w.into_vec()
+}
+
+pub fn unit_q8_1_act() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    for _ in 0..8 {
+        w.push_u16_le(0x3c00)
+        w.push_u16_le(0)
+        for _ in 0..32 {
+            w.push_u8(1)
+        }
+    }
+    w.into_vec()
+}
+
+pub fn f16_le_to_f32(bytes: [u8], at: u64) -> f32 fails { CpuError } {
+    if at + 2 > bytes.len() {
+        fail .BadLength
+    }
+    std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(bytes, at)))
+}
+
+priv fn q4k_scale_min(scales: [u8], j: u64) -> (u8, u8) fails { CpuError } {
+    if scales.len() < 12 || j >= 8 {
+        fail .BadLength
+    }
+    if j < 4 {
+        (scales[j] & 63, scales[j + 4] & 63)
+    } else {
+        let d = (scales[j + 4] & 15) | ((scales[j - 4] >> 6) << 4)
+        let m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4)
+        (d, m)
+    }
+}
+
+pub fn dequant_q4_k(block: [u8], mut out: Vec<f32>) fails { CpuError } {
+    if block.len() < Q4_K_BYTES {
+        fail .BadLength
+    }
+    let d = f16_le_to_f32(block, 0)?
+    let dmin = f16_le_to_f32(block, 2)?
+    let scales = block[4..16]
+    let qs = block[16..144]
+    let group: u64 = 0
+    let qoff: u64 = 0
+    for g in 0..4 {
+        let (sc1, m1) = q4k_scale_min(scales, group)?
+        let (sc2, m2) = q4k_scale_min(scales, group + 1)?
+        let d1 = d * sc1.to_f32()
+        let min1 = dmin * m1.to_f32()
+        let d2 = d * sc2.to_f32()
+        let min2 = dmin * m2.to_f32()
+        for l in 0..32 {
+            out.push(d1 * (qs[qoff + l] & 15).to_f32() - min1)
+        }
+        for l in 0..32 {
+            out.push(d2 * (qs[qoff + l] >> 4).to_f32() - min2)
+        }
+        group += 2
+        qoff += 32
+        let _ = g
+    }
+}
+
+priv fn i8_from_u8(b: u8) -> f32 {
+    if b < 128 {
+        b.to_f32()
+    } else {
+        b.to_f32() - 256.0
+    }
+}
+
+pub fn dequant_q8_1(block: [u8], mut out: Vec<f32>) fails { CpuError } {
+    if block.len() < Q8_1_BYTES {
+        fail .BadLength
+    }
+    let d = f16_le_to_f32(block, 0)?
+    for i in 0..32 {
+        out.push(d * i8_from_u8(block[4 + i]))
+    }
+}
+
+pub fn matvec_q4_k_f32(weights: [u8], act: [f32], rows: u64, cols: u64) -> Vec<f32> fails { CpuError } {
+    if cols == 0 || cols % QK_K != 0 || act.len() != cols {
+        fail .BadLength
+    }
+    let blocks_per_row = cols / QK_K
+    let row_bytes = blocks_per_row * Q4_K_BYTES
+    if weights.len() < rows * row_bytes {
+        fail .BadLength
+    }
+    let y: Vec<f32> = []
+    for r in 0..rows {
+        let decoded: Vec<f32> = []
+        for b in 0..blocks_per_row {
+            let at = r * row_bytes + b * Q4_K_BYTES
+            dequant_q4_k(weights[at..at + Q4_K_BYTES], mut decoded)?
+        }
+        let acc: f32 = 0.0
+        for c in 0..cols {
+            acc += decoded[c] * act[c]
+        }
+        y.push(acc)
+    }
+    y
+}
+
+pub fn matvec_q4_k_q8_1(weights: [u8], act_q8: [u8], rows: u64, cols: u64) -> Vec<f32> fails { CpuError } {
+    if cols == 0 || cols % Q8_1_ELEMS != 0 {
+        fail .BadLength
+    }
+    let nblocks = cols / Q8_1_ELEMS
+    if act_q8.len() < nblocks * Q8_1_BYTES {
+        fail .BadLength
+    }
+    let act: Vec<f32> = []
+    for b in 0..nblocks {
+        let at = b * Q8_1_BYTES
+        dequant_q8_1(act_q8[at..at + Q8_1_BYTES], mut act)?
+    }
+    matvec_q4_k_f32(weights, act, rows, cols)?
+}

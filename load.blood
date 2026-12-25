@@ -1,0 +1,79 @@
+namespace hemoptx
+
+@derive(Eq, Show)
+pub enum LoadError {
+    Io
+    BadGguf { status: gguf.Status }
+    RejectedQuant { ggml_type: u32, message: str }
+    MissingTensor
+}
+
+@derive(Eq, Show)
+pub struct LoadedTensor {
+    pub name: str
+    pub ggml_type: u32
+    pub dims: [u64; 4]
+    pub n_dims: u32
+    pub bytes: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct LoadedModel {
+    pub version: u32
+    pub tensor_count: u64
+    pub alignment: u64
+    pub tensors: Vec<LoadedTensor>
+}
+
+priv fn tensor_name(buf: [u8], t: gguf.TensorInfo) -> str fails { LoadError } {
+    let .Some(name) = t.name.to_str(buf) else {
+        fail .BadGguf { status: .BadTensor }
+    }
+    name
+}
+
+pub fn load_gguf(buf: [u8]) -> LoadedModel fails { LoadError } {
+    let info = gguf.inspect(buf, buf.len())
+    if info.status != .Ok {
+        fail .BadGguf { status: info.status }
+    }
+    let tensors: Vec<LoadedTensor> = []
+    let it = gguf.TensorIter.new(info)
+    while it.next(buf) is .Some(t) {
+        if !allow_ggml_type(t.elem_type) {
+            fail .RejectedQuant { ggml_type: t.elem_type, message: reject_message(t.elem_type) }
+        }
+        let .Some(span) = gguf.tensor_data_span(info, t) else {
+            fail .BadGguf { status: .TruncatedFile }
+        }
+        let .Some(payload) = span.slice(buf) else {
+            fail .BadGguf { status: .TruncatedFile }
+        }
+        let bytes: Vec<u8> = []
+        for b in payload {
+            bytes.push(b)
+        }
+        tensors.push(LoadedTensor {
+            name: tensor_name(buf, t)?,
+            ggml_type: t.elem_type,
+            dims: t.dims,
+            n_dims: t.n_dims,
+            bytes: move bytes,
+        })
+    }
+    LoadedModel {
+        version: info.version,
+        tensor_count: info.tensor_count,
+        alignment: info.alignment,
+        tensors: move tensors,
+    }
+}
+
+pub fn find_loaded(model: LoadedModel, name: str) -> Option<LoadedTensor> {
+    for t in model.tensors {
+        if t.name == name {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
