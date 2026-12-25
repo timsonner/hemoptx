@@ -10,6 +10,7 @@ test "emitted PTX targets sm_86 and names the reference kernels" {
     assert ptx.contains(".visible .entry q8_1_quantize")
     assert ptx.contains(".visible .entry q4k_q8_1_dp4a_matvec")
     assert ptx.contains(".visible .entry q4k_q8_1_dp4a_vec4_matvec")
+    assert ptx.contains(".visible .entry rms_norm_f32")
     assert !ptx_has_comment_line(ptx)
     assert !ptx.contains("//")
 }
@@ -27,6 +28,7 @@ test "emitted PTX golden header and entries" {
     assert KERNEL_Q8_1_QUANTIZE == "q8_1_quantize"
     assert KERNEL_Q4K_Q8_1_DP4A_MATVEC == "q4k_q8_1_dp4a_matvec"
     assert KERNEL_Q4K_Q8_1_DP4A_VEC4_MATVEC == "q4k_q8_1_dp4a_vec4_matvec"
+    assert KERNEL_RMS_NORM_F32 == "rms_norm_f32"
 }
 
 test "emitted PTX has no mixed add.u64 u32 offsets" {
@@ -105,7 +107,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 5
+    assert opens == 6
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -180,6 +182,50 @@ test "emitted q4k_q8_1_dp4a_vec4_matvec PTX uses vector loads" {
         }
     }
     assert !in_vec4
+}
+
+test "emitted rms_norm_f32 PTX is warp-per-row" {
+    let ptx = emit_module()
+    assert ptx.contains(".visible .entry rms_norm_f32")
+    assert ptx.contains(".param .u64 p_x,")
+    assert ptx.contains(".param .u64 p_w,")
+    assert ptx.contains(".param .u64 p_y,")
+    assert ptx.contains(".param .u32 p_rows,")
+    assert ptx.contains(".param .u32 p_n,")
+    assert ptx.contains(".param .f32 p_eps")
+    assert ptx.contains("ld.global.v4.f32")
+    assert ptx.contains("st.global.v4.f32")
+    assert ptx.contains("shfl.sync.bfly.b32")
+    assert ptx.contains("0xffffffff")
+    assert ptx.contains("sqrt.rn.f32")
+    assert ptx.contains("div.rn.f32")
+    assert ptx.contains("fma.rn.f32")
+    assert ptx.contains("cvt.rn.f32.u32")
+    assert ptx.contains("RMS_SQ:")
+    assert ptx.contains("RMS_REDUCE:")
+    assert ptx.contains("RMS_STORE:")
+    assert ptx.contains(".visible .entry q4k_f32_matvec")
+    assert ptx.contains(".visible .entry q8_1_dequant")
+    assert ptx.contains(".visible .entry q8_1_quantize")
+    assert ptx.contains(".visible .entry q4k_q8_1_dp4a_matvec")
+    assert ptx.contains(".visible .entry q4k_q8_1_dp4a_vec4_matvec")
+    assert !ptx.contains("rsqrt.approx")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_rms = false
+    for line in ptx.lines() {
+        if line.contains(".visible .entry rms_norm_f32") {
+            in_rms = true
+        }
+        if in_rms {
+            assert !line.contains("rsqrt.approx")
+            if line.trim() == "}" {
+                in_rms = false
+            }
+        }
+    }
+    assert !in_rms
 }
 
 test "KernelArtifact Ptx image is null terminated" {
