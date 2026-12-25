@@ -20,6 +20,7 @@ test "emitted PTX targets sm_86 and names the reference kernels" {
     assert ptx.contains(".visible .entry q6k_f32_matvec")
     assert ptx.contains(".visible .entry q6k_q8_1_dp4a_matvec")
     assert ptx.contains(".visible .entry ssm_conv1d_f32")
+    assert ptx.contains(".visible .entry l2_norm_f32")
     assert !ptx_has_comment_line(ptx)
     assert !ptx.contains("//")
 }
@@ -47,6 +48,7 @@ test "emitted PTX golden header and entries" {
     assert KERNEL_Q6K_F32_MATVEC == "q6k_f32_matvec"
     assert KERNEL_Q6K_Q8_1_DP4A_MATVEC == "q6k_q8_1_dp4a_matvec"
     assert KERNEL_SSM_CONV1D_F32 == "ssm_conv1d_f32"
+    assert KERNEL_L2_NORM_F32 == "l2_norm_f32"
 }
 
 test "emitted PTX has no mixed add.u64 u32 offsets" {
@@ -125,7 +127,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 15
+    assert opens == 16
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -1291,6 +1293,152 @@ test "emitted ssm_conv1d_f32 PTX is causal depthwise conv kernel 4" {
     assert n_st == 1
     assert n_mul == 4
     assert n_add == 4
+}
+
+test "emitted l2_norm_f32 PTX is warp-per-row GDN L2 norm" {
+    let ptx = emit_module()
+    assert ptx.contains(".visible .entry l2_norm_f32")
+    assert ptx.contains(".visible .entry rms_norm_f32")
+    assert ptx.contains(".visible .entry ssm_conv1d_f32")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_l2n = false
+    let saw_px = false
+    let saw_py = false
+    let saw_pn = false
+    let saw_pheads = false
+    let saw_ptokens = false
+    let saw_pstride_head = false
+    let saw_pstride_token = false
+    let saw_peps = false
+    let saw_sq = false
+    let saw_reduce = false
+    let saw_store = false
+    let saw_done = false
+    let saw_ld = false
+    let saw_st = false
+    let saw_fma = false
+    let saw_sqrt = false
+    let saw_div = false
+    let saw_div_u32 = false
+    let saw_wide = false
+    let saw_bounds = false
+    let n_shfl: u64 = 0
+    for line in ptx.lines() {
+        if line.contains(".visible .entry l2_norm_f32") {
+            in_l2n = true
+        }
+        if in_l2n {
+            if line.contains(".param .u64 p_x,") {
+                assert !saw_py
+                saw_px = true
+            }
+            if line.contains(".param .u64 p_y,") {
+                assert saw_px
+                assert !saw_pn
+                saw_py = true
+            }
+            if line.contains(".param .u32 p_n,") {
+                assert saw_py
+                assert !saw_pheads
+                saw_pn = true
+            }
+            if line.contains(".param .u32 p_n_heads,") {
+                assert saw_pn
+                assert !saw_ptokens
+                saw_pheads = true
+            }
+            if line.contains(".param .u32 p_n_tokens,") {
+                assert saw_pheads
+                assert !saw_pstride_head
+                saw_ptokens = true
+            }
+            if line.contains(".param .u32 p_stride_head,") {
+                assert saw_ptokens
+                assert !saw_pstride_token
+                saw_pstride_head = true
+            }
+            if line.contains(".param .u32 p_stride_token,") {
+                assert saw_pstride_head
+                assert !saw_peps
+                saw_pstride_token = true
+            }
+            if line.contains(".param .f32 p_eps") {
+                assert saw_pstride_token
+                saw_peps = true
+            }
+            if line.contains("L2N_SQ:") {
+                saw_sq = true
+            }
+            if line.contains("L2N_REDUCE:") {
+                saw_reduce = true
+            }
+            if line.contains("L2N_STORE:") {
+                saw_store = true
+            }
+            if line.contains("L2N_DONE:") {
+                saw_done = true
+            }
+            if line.contains("ld.global.v4.f32") {
+                saw_ld = true
+            }
+            if line.contains("st.global.v4.f32") {
+                saw_st = true
+            }
+            if line.contains("fma.rn.f32") {
+                saw_fma = true
+            }
+            if line.contains("sqrt.rn.f32") {
+                saw_sqrt = true
+            }
+            if line.contains("div.rn.f32") {
+                saw_div = true
+            }
+            if line.contains("div.u32") {
+                saw_div_u32 = true
+            }
+            if line.contains("mul.wide.u32") {
+                saw_wide = true
+            }
+            if line.contains("shfl.sync.bfly.b32") {
+                n_shfl += 1
+            }
+            if line.contains("setp.ge.u32 %p0, %r7, %r17;") {
+                saw_bounds = true
+            }
+            assert !line.contains("rsqrt.approx")
+            assert !line.contains(".shared")
+            assert !line.contains("bar.")
+            assert !line.contains("atom")
+            assert !line.contains("p_w")
+            if line.trim() == "}" {
+                in_l2n = false
+            }
+        }
+    }
+    assert !in_l2n
+    assert saw_px
+    assert saw_py
+    assert saw_pn
+    assert saw_pheads
+    assert saw_ptokens
+    assert saw_pstride_head
+    assert saw_pstride_token
+    assert saw_peps
+    assert saw_sq
+    assert saw_reduce
+    assert saw_store
+    assert saw_done
+    assert saw_ld
+    assert saw_st
+    assert saw_fma
+    assert saw_sqrt
+    assert saw_div
+    assert saw_div_u32
+    assert saw_wide
+    assert saw_bounds
+    assert n_shfl == 5
 }
 
 test "KernelArtifact Ptx image is null terminated" {
