@@ -25,6 +25,27 @@ pub struct LoadedModel {
     pub tensors: Vec<LoadedTensor>
 }
 
+@derive(Eq, Show)
+pub struct TensorMeta {
+    pub name: str
+    pub ggml_type: u32
+    pub dims: [u64; 4]
+    pub n_dims: u32
+    pub offset: u64
+    pub byte_len: u64
+}
+
+@derive(Eq, Show)
+pub struct ModelHeader {
+    pub version: u32
+    pub tensor_count: u64
+    pub alignment: u64
+    pub tensors: Vec<TensorMeta>
+}
+
+priv const HEADER_READ_START: u64 = 65536
+priv const HEADER_READ_CAP: u64 = 268435456
+
 priv fn tensor_name(buf: [u8], t: gguf.TensorInfo) -> str fails { LoadError } {
     let .Some(name) = t.name.to_str(buf) else {
         fail .BadGguf { status: .BadTensor }
@@ -32,7 +53,17 @@ priv fn tensor_name(buf: [u8], t: gguf.TensorInfo) -> str fails { LoadError } {
     name
 }
 
-pub fn load_gguf(buf: [u8]) -> LoadedModel fails { LoadError } {
+priv fn span_fits_file(span: gguf.Span, file_size: u64) -> bool {
+    if file_size == 0 {
+        return true
+    }
+    if span.offset > file_size {
+        return false
+    }
+    span.len <= file_size - span.offset
+}
+
+priv fn load_gguf(buf: [u8]) -> LoadedModel fails { LoadError } {
     let info = gguf.inspect(buf, buf.len())
     if info.status != .Ok {
         fail .BadGguf { status: info.status }
@@ -66,6 +97,107 @@ pub fn load_gguf(buf: [u8]) -> LoadedModel fails { LoadError } {
         tensor_count: info.tensor_count,
         alignment: info.alignment,
         tensors: move tensors,
+    }
+}
+
+pub fn inspect_gguf_header(buf: [u8], file_size: u64) -> ModelHeader fails { LoadError } {
+    let info = gguf.inspect(buf, file_size)
+    if info.status != .Ok {
+        fail .BadGguf { status: info.status }
+    }
+    let tensors: Vec<TensorMeta> = []
+    let it = gguf.TensorIter.new(info)
+    while it.next(buf) is .Some(t) {
+        let .Some(span) = gguf.tensor_data_span(info, t) else {
+            fail .BadGguf { status: .TruncatedFile }
+        }
+        if !span_fits_file(span, file_size) {
+            fail .BadGguf { status: .TruncatedFile }
+        }
+        tensors.push(TensorMeta {
+            name: tensor_name(buf, t)?,
+            ggml_type: t.elem_type,
+            dims: t.dims,
+            n_dims: t.n_dims,
+            offset: t.offset,
+            byte_len: t.byte_len,
+        })
+    }
+    if tensors.len() != info.tensor_count {
+        fail .BadGguf { status: .BadTensor }
+    }
+    ModelHeader {
+        version: info.version,
+        tensor_count: info.tensor_count,
+        alignment: info.alignment,
+        tensors: move tensors,
+    }
+}
+
+priv fn read_prefix(fd: std.os.Fd, want: u64, move buf: std.bytes.Bytes) -> std.bytes.Bytes needs { std.sys.Fs } fails { LoadError } {
+    while buf.len() < want {
+        let before = buf.len()
+        let n = std.sys.Fs.read_at(fd, before, want - before, mut buf) catch {
+            std.sys.IoError { .. } => fail .Io
+        }
+        if n == 0 {
+            break
+        }
+    }
+    buf
+}
+
+priv fn next_header_want(have: u64, file_size: u64) -> u64 {
+    let doubled = if have > HEADER_READ_CAP / 2 {
+        HEADER_READ_CAP
+    } else {
+        have * 2
+    }
+    let capped = if doubled > HEADER_READ_CAP {
+        HEADER_READ_CAP
+    } else {
+        doubled
+    }
+    if capped > file_size {
+        file_size
+    } else {
+        capped
+    }
+}
+
+pub fn read_gguf_header(path: str) -> ModelHeader needs { std.sys.Fs } fails { LoadError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { .. } => fail .Io
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let file_size = std.sys.Fs.size(fd) catch {
+        std.sys.IoError { .. } => fail .Io
+    }
+    let start = if file_size < HEADER_READ_START {
+        file_size
+    } else {
+        HEADER_READ_START
+    }
+    let buf = read_prefix(fd, start, std.bytes.Bytes.new())?
+    loop {
+        let info = gguf.inspect(buf.view_of(), file_size)
+        if info.status == .Ok {
+            return inspect_gguf_header(buf.view_of(), file_size)?
+        }
+        if info.status != .NeedMoreBytes {
+            fail .BadGguf { status: info.status }
+        }
+        if buf.len() >= file_size || buf.len() >= HEADER_READ_CAP {
+            fail .BadGguf { status: .TruncatedFile }
+        }
+        let want = next_header_want(buf.len(), file_size)
+        if want <= buf.len() {
+            fail .BadGguf { status: .TruncatedFile }
+        }
+        buf = read_prefix(fd, want, move buf)?
+        if buf.len() < want && buf.len() < file_size {
+            fail .Io
+        }
     }
 }
 

@@ -1,0 +1,131 @@
+namespace hemoptx
+
+pub fn encode_f32_le(values: [f32]) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    for v in values {
+        w.push_u32_le(std.f32.to_bits(v))
+    }
+    w.into_vec()
+}
+
+pub fn decode_f32_le(bytes: [u8]) -> Vec<f32> fails { CpuError } {
+    if bytes.len() % 4 != 0 {
+        fail .BadLength
+    }
+    let out: Vec<f32> = []
+    let n = bytes.len() / 4
+    for i in 0..n {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)))
+    }
+    out
+}
+
+pub fn gpu_check_unit_act() -> Vec<f32> {
+    let act: Vec<f32> = []
+    for _ in 0..256 {
+        act.push(1.0)
+    }
+    act
+}
+
+priv fn push_varied_q4k_block(mut w: std.bytes.Writer, seed: u64) {
+    let d = if seed % 2 == 0 {
+        1.0
+    } else {
+        -0.5
+    }
+    let dmin = if seed % 3 == 0 {
+        0.25
+    } else {
+        -0.125
+    }
+    w.push_u16_le(std.f16.to_bits(std.f32.to_f16(d)))
+    w.push_u16_le(std.f16.to_bits(std.f32.to_f16(dmin)))
+    for j in 0..12 {
+        let lo = ((seed + j) % 16).to_u8()
+        let hi = ((seed + j * 3) % 4).to_u8()
+        w.push_u8(lo | (hi << 6))
+    }
+    for i in 0..128 {
+        let lo = ((seed + i) % 16).to_u8()
+        let hi = ((seed + i + 7) % 16).to_u8()
+        w.push_u8(lo | (hi << 4))
+    }
+}
+
+pub fn gpu_check_varied_weights(rows: u64, cols: u64) -> Vec<u8> fails { CpuError } {
+    if rows == 0 || cols == 0 || cols % QK_K != 0 {
+        fail .BadLength
+    }
+    let blocks_per_row = cols / QK_K
+    let w = std.bytes.Writer.new()
+    for r in 0..rows {
+        for b in 0..blocks_per_row {
+            push_varied_q4k_block(mut w, r * 17 + b * 9 + 1)
+        }
+    }
+    w.into_vec()
+}
+
+pub fn gpu_check_varied_act(cols: u64) -> Vec<f32> fails { CpuError } {
+    if cols == 0 || cols % QK_K != 0 {
+        fail .BadLength
+    }
+    let act: Vec<f32> = []
+    for i in 0..cols {
+        let centered = (i % 7).to_f32() - 3.0
+        act.push(centered * 0.25)
+    }
+    act
+}
+
+pub fn max_abs_error(got: [f32], expect: [f32]) -> f32 fails { CpuError } {
+    if got.len() != expect.len() || got.len() == 0 {
+        fail .BadLength
+    }
+    let worst: f32 = 0.0
+    for i in 0..got.len() {
+        let err = std.f32.abs(got[i] - expect[i])
+        if err > worst {
+            worst = err
+        }
+    }
+    worst
+}
+
+pub fn max_rel_error(got: [f32], expect: [f32]) -> f32 fails { CpuError } {
+    if got.len() != expect.len() || got.len() == 0 {
+        fail .BadLength
+    }
+    let worst: f32 = 0.0
+    for i in 0..got.len() {
+        let abs_err = std.f32.abs(got[i] - expect[i])
+        let denom = std.f32.max(std.f32.abs(expect[i]), 0.000001)
+        let rel = abs_err / denom
+        if rel > worst {
+            worst = rel
+        }
+    }
+    worst
+}
+
+pub fn gpu_check_within(got: f32, expect: f32, abs_tol: f32, rel_tol: f32) -> bool {
+    let abs_err = std.f32.abs(got - expect)
+    if abs_err <= abs_tol {
+        return true
+    }
+    let denom = std.f32.max(std.f32.abs(expect), 0.000001)
+    abs_err / denom <= rel_tol
+}
+
+pub fn gpu_check_case_ok(got: [f32], expect: [f32], abs_tol: f32, rel_tol: f32) -> bool fails { CpuError } {
+    if got.len() != expect.len() || got.len() == 0 {
+        fail .BadLength
+    }
+    for i in 0..got.len() {
+        if !gpu_check_within(got[i], expect[i], abs_tol, rel_tol) {
+            return false
+        }
+    }
+    true
+}

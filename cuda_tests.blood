@@ -6,6 +6,9 @@ test "probe reports no CUDA driver when libcuda is absent" {
             let p = probe()
             if p is .NoDriver {
                 assert p.message() == "no CUDA driver"
+            } else if p is .Failed { code } {
+                assert code == 100
+                assert p.message() == "CUDA driver error 100"
             } else {
                 assert p is .Ready
                 let .Ready { driver_version } = p else {
@@ -32,6 +35,21 @@ test "open_session fails cleanly without a driver" {
                     CudaError.MissingSymbol => false,
                     CudaError.Alloc => false,
                     CudaError.Driver { code: _ } => false,
+                }
+                assert !opened
+            } else if p is .Failed { code } {
+                assert code == 100
+                let opened = try {
+                    open_session()?
+                    true
+                } catch {
+                    CudaError.NoDriver => false,
+                    CudaError.MissingSymbol => false,
+                    CudaError.Alloc => false,
+                    CudaError.Driver { code: err } => {
+                        assert err == 100
+                        false
+                    },
                 }
                 assert !opened
             } else {
