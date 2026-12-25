@@ -1,7 +1,7 @@
 namespace hemoptx
 
 priv fn usage() -> str {
-    "usage: hemoptx inspect <file.gguf> | emit-ptx | probe | ref-op\n"
+    "usage: hemoptx inspect <file.gguf> | emit-ptx | probe | ref-op | gpu-check\n"
 }
 
 priv fn write_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -135,6 +135,290 @@ priv fn cmd_ref_op() -> u8 needs { std.sys.Stdio } {
     }
 }
 
+priv fn say_cuda_error(e: CudaError) -> u8 needs { std.sys.Stdio } {
+    match e {
+        .NoDriver => say("no CUDA driver\n"),
+        .MissingSymbol => say("CUDA driver is missing a required symbol\n"),
+        .Alloc => say("CUDA host alloc failed\n"),
+        .Driver { code } => say("CUDA driver error $code\n"),
+    }
+}
+
+priv fn free_gpu_bufs(session: Session, d_w: u64, d_x: u64, d_y: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } {
+    if d_w != 0 {
+        let _ = try {
+            mem_free(session, d_w)?
+            true
+        } catch {
+            CudaError.NoDriver => false,
+            CudaError.MissingSymbol => false,
+            CudaError.Alloc => false,
+            CudaError.Driver { code: _ } => false,
+        }
+    }
+    if d_x != 0 {
+        let _ = try {
+            mem_free(session, d_x)?
+            true
+        } catch {
+            CudaError.NoDriver => false,
+            CudaError.MissingSymbol => false,
+            CudaError.Alloc => false,
+            CudaError.Driver { code: _ } => false,
+        }
+    }
+    if d_y != 0 {
+        let _ = try {
+            mem_free(session, d_y)?
+            true
+        } catch {
+            CudaError.NoDriver => false,
+            CudaError.MissingSymbol => false,
+            CudaError.Alloc => false,
+            CudaError.Driver { code: _ } => false,
+        }
+    }
+}
+
+priv fn close_gpu(session: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } {
+    if module != 0 {
+        let _ = try {
+            unload_module(session, module)?
+            true
+        } catch {
+            CudaError.NoDriver => false,
+            CudaError.MissingSymbol => false,
+            CudaError.Alloc => false,
+            CudaError.Driver { code: _ } => false,
+        }
+    }
+    let _ = try {
+        close_session(session)?
+        true
+    } catch {
+        CudaError.NoDriver => false,
+        CudaError.MissingSymbol => false,
+        CudaError.Alloc => false,
+        CudaError.Driver { code: _ } => false,
+    }
+}
+
+priv fn run_gpu_matvec(session: Session, func: u64, weights: [u8], act: [f32], rows: u32, cols: u32) -> Vec<u8> needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    let d_w: u64 = 0
+    let d_x: u64 = 0
+    let d_y: u64 = 0
+    let x_bytes = encode_f32_le(act)
+    let y_nbytes = rows.to_u64() * 4
+    let launched = try {
+        d_w = mem_alloc(session, weights.len())?
+        d_x = mem_alloc(session, x_bytes.len())?
+        d_y = mem_alloc(session, y_nbytes)?
+        memcpy_htod(session, d_w, weights)?
+        memcpy_htod(session, d_x, x_bytes)?
+        launch_q4k_f32_matvec(session, func, d_w, d_x, d_y, rows, cols)?
+        memcpy_dtoh(session, y_nbytes, d_y)?
+    } catch {
+        e => {
+            free_gpu_bufs(session, d_w, d_x, d_y)
+            rethrow_cuda(e)?
+            []
+        }
+    }
+    free_gpu_bufs(session, d_w, d_x, d_y)
+    launched
+}
+
+priv fn rethrow_cuda(e: CudaError) fails { CudaError } {
+    match e {
+        .NoDriver => fail .NoDriver,
+        .MissingSymbol => fail .MissingSymbol,
+        .Alloc => fail .Alloc,
+        .Driver { code } => fail .Driver { code },
+    }
+}
+
+priv fn report_case(name: str, got: [f32], expect: [f32], abs_tol: f32, rel_tol: f32) -> bool needs { std.sys.Stdio } {
+    let abs_err = max_abs_error(got, expect) catch {
+        CpuError.BadLength => {
+            let _ = say("case $name FAIL\n")
+            return false
+        }
+    }
+    let rel_err = max_rel_error(got, expect) catch {
+        CpuError.BadLength => {
+            let _ = say("case $name FAIL\n")
+            return false
+        }
+    }
+    let ok = gpu_check_case_ok(got, expect, abs_tol, rel_tol) catch {
+        CpuError.BadLength => false
+    }
+    if ok {
+        let _ = say("case $name max_abs=$abs_err max_rel=$rel_err PASS\n")
+        true
+    } else {
+        let _ = say("case $name max_abs=$abs_err max_rel=$rel_err FAIL\n")
+        false
+    }
+}
+
+priv fn cmd_gpu_check() -> u8 needs { std.mem.Arena, std.sys.Stdio, std.sys.Clock, Dyn, std.Unsafe, Driver } {
+    let p = probe()
+    if p is .NoDriver {
+        return say("no CUDA driver\n")
+    }
+    if p is .Failed { code } {
+        if code == 100 {
+            return say("no CUDA device (code 100)\n")
+        }
+        let _ = say("CUDA driver error $code\n")
+        return 1
+    }
+    let session = try {
+        open_session()?
+    } catch {
+        e => {
+            let _ = say_cuda_error(e)
+            return 1
+        }
+    }
+    let first_timer = std.time.Timer.start()
+    let first_module = try {
+        load_module(session, .Ptx(emit_module()))?
+    } catch {
+        e => {
+            close_gpu(session, 0)
+            let _ = say_cuda_error(e)
+            return 1
+        }
+    }
+    let first_ns = first_timer.elapsed_ns()
+    let unloaded = try {
+        unload_module(session, first_module)?
+        true
+    } catch {
+        e => {
+            close_gpu(session, first_module)
+            let _ = say_cuda_error(e)
+            false
+        }
+    }
+    if !unloaded {
+        return 1
+    }
+    let second_timer = std.time.Timer.start()
+    let module = try {
+        load_module(session, .Ptx(emit_module()))?
+    } catch {
+        e => {
+            close_gpu(session, 0)
+            let _ = say_cuda_error(e)
+            return 1
+        }
+    }
+    let second_ns = second_timer.elapsed_ns()
+    if say("first load $first_ns ns\n") != 0 {
+        close_gpu(session, module)
+        return 1
+    }
+    if say("second load $second_ns ns\n") != 0 {
+        close_gpu(session, module)
+        return 1
+    }
+    let func = try {
+        module_function(session, module, KERNEL_Q4K_F32_MATVEC)?
+    } catch {
+        e => {
+            close_gpu(session, module)
+            let _ = say_cuda_error(e)
+            return 1
+        }
+    }
+    let unit_w = unit_q4_k_block()
+    let unit_x = gpu_check_unit_act()
+    let unit_cpu = try {
+        matvec_q4_k_f32(unit_w, unit_x, 1, 256)?
+    } catch {
+        CpuError.BadLength => {
+            close_gpu(session, module)
+            let _ = say("cpu reference op failed\n")
+            return 1
+        }
+    }
+    let unit_gpu_bytes = try {
+        run_gpu_matvec(session, func, unit_w, unit_x, 1, 256)?
+    } catch {
+        e => {
+            close_gpu(session, module)
+            let _ = say_cuda_error(e)
+            return 1
+        }
+    }
+    let unit_gpu = try {
+        decode_f32_le(unit_gpu_bytes)?
+    } catch {
+        CpuError.BadLength => {
+            close_gpu(session, module)
+            let _ = say("gpu-check FAIL\n")
+            return 1
+        }
+    }
+    let unit_ok = report_case("1x256", unit_gpu, unit_cpu, 0.0001, 0.0001)
+    let varied_w = try {
+        gpu_check_varied_weights(16, 512)?
+    } catch {
+        CpuError.BadLength => {
+            close_gpu(session, module)
+            let _ = say("cpu reference op failed\n")
+            return 1
+        }
+    }
+    let varied_x = try {
+        gpu_check_varied_act(512)?
+    } catch {
+        CpuError.BadLength => {
+            close_gpu(session, module)
+            let _ = say("cpu reference op failed\n")
+            return 1
+        }
+    }
+    let varied_cpu = try {
+        matvec_q4_k_f32(varied_w, varied_x, 16, 512)?
+    } catch {
+        CpuError.BadLength => {
+            close_gpu(session, module)
+            let _ = say("cpu reference op failed\n")
+            return 1
+        }
+    }
+    let varied_gpu_bytes = try {
+        run_gpu_matvec(session, func, varied_w, varied_x, 16, 512)?
+    } catch {
+        e => {
+            close_gpu(session, module)
+            let _ = say_cuda_error(e)
+            return 1
+        }
+    }
+    let varied_gpu = try {
+        decode_f32_le(varied_gpu_bytes)?
+    } catch {
+        CpuError.BadLength => {
+            close_gpu(session, module)
+            let _ = say("gpu-check FAIL\n")
+            return 1
+        }
+    }
+    let varied_ok = report_case("16x512", varied_gpu, varied_cpu, 0.01, 0.0001)
+    close_gpu(session, module)
+    if unit_ok && varied_ok {
+        say("gpu-check PASS\n")
+    } else {
+        let _ = say("gpu-check FAIL\n")
+        1
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Host, std.sys.Env } {
     provide { std.mem.Arena, Dyn, std.Unsafe } {
         provide { Driver } {
@@ -158,6 +442,9 @@ pub fn main() -> u8 needs { std.sys.Host, std.sys.Env } {
             }
             if cmd == "ref-op" {
                 return cmd_ref_op()
+            }
+            if cmd == "gpu-check" {
+                return cmd_gpu_check()
             }
             let _ = say(usage())
             1
