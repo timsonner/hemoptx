@@ -2197,6 +2197,146 @@ pub fn launch_shared_gate_add_f32(s: Session, func: u64, d_moe: u64, d_shared: u
     let _ = launched
 }
 
+priv fn free_imrope_f32_slots(p_x: u64, p_pos: u64, p_out: u64, p_tokens: u64, p_heads: u64, p_head_dim: u64, p_n_rot: u64, p_theta_scale: u64, p_sec0: u64, p_sec1: u64, p_sec2: u64, p_sec3: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_x)
+    free_ptr(p_pos)
+    free_ptr(p_out)
+    free_ptr(p_tokens)
+    free_ptr(p_heads)
+    free_ptr(p_head_dim)
+    free_ptr(p_n_rot)
+    free_ptr(p_theta_scale)
+    free_ptr(p_sec0)
+    free_ptr(p_sec1)
+    free_ptr(p_sec2)
+    free_ptr(p_sec3)
+}
+
+pub fn launch_imrope_f32(s: Session, func: u64, d_x: u64, d_pos: u64, d_out: u64, tokens: u32, heads: u32, head_dim: u32, n_rot: u32, theta_scale: f32, sec0: u32, sec1: u32, sec2: u32, sec3: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if tokens == 0 {
+        return
+    }
+    if heads == 0 {
+        return
+    }
+    if head_dim == 0 {
+        return
+    }
+    if n_rot == 0 {
+        return
+    }
+    if head_dim % 2 != 0 {
+        return
+    }
+    if n_rot % 2 != 0 {
+        return
+    }
+    if n_rot > head_dim {
+        return
+    }
+    if sec0.to_u64() > 2147483647 {
+        return
+    }
+    if sec1.to_u64() > 2147483647 {
+        return
+    }
+    if sec2.to_u64() > 2147483647 {
+        return
+    }
+    if sec3.to_u64() > 2147483647 {
+        return
+    }
+    let sect_dims = sec0.to_u64() + sec1.to_u64() + sec2.to_u64() + sec3.to_u64()
+    if sect_dims == 0 {
+        return
+    }
+    if sect_dims > head_dim.to_u64() {
+        return
+    }
+    let rows = tokens.to_u64() * heads.to_u64()
+    if rows > 4294967295 {
+        return
+    }
+    let elems = rows * head_dim.to_u64()
+    if elems > 4294967295 {
+        return
+    }
+    if elems - 1 > 4611686018427387903 {
+        return
+    }
+    let api = load_api(s.lib)?
+    let p_x: u64 = 0
+    let p_pos: u64 = 0
+    let p_out: u64 = 0
+    let p_tokens: u64 = 0
+    let p_heads: u64 = 0
+    let p_head_dim: u64 = 0
+    let p_n_rot: u64 = 0
+    let p_theta_scale: u64 = 0
+    let p_sec0: u64 = 0
+    let p_sec1: u64 = 0
+    let p_sec2: u64 = 0
+    let p_sec3: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_x = slot_u64()?
+        p_pos = slot_u64()?
+        p_out = slot_u64()?
+        p_tokens = slot_i32()?
+        p_heads = slot_i32()?
+        p_head_dim = slot_i32()?
+        p_n_rot = slot_i32()?
+        p_theta_scale = slot_f32()?
+        p_sec0 = slot_i32()?
+        p_sec1 = slot_i32()?
+        p_sec2 = slot_i32()?
+        p_sec3 = slot_i32()?
+        write_u64(p_x, d_x)
+        write_u64(p_pos, d_pos)
+        write_u64(p_out, d_out)
+        std.ffi.MutPtr.from_raw<u32>(p_tokens).write(tokens)
+        std.ffi.MutPtr.from_raw<u32>(p_heads).write(heads)
+        std.ffi.MutPtr.from_raw<u32>(p_head_dim).write(head_dim)
+        std.ffi.MutPtr.from_raw<u32>(p_n_rot).write(n_rot)
+        std.ffi.MutPtr.from_raw<f32>(p_theta_scale).write(theta_scale)
+        std.ffi.MutPtr.from_raw<u32>(p_sec0).write(sec0)
+        std.ffi.MutPtr.from_raw<u32>(p_sec1).write(sec1)
+        std.ffi.MutPtr.from_raw<u32>(p_sec2).write(sec2)
+        std.ffi.MutPtr.from_raw<u32>(p_sec3).write(sec3)
+        params = malloc_bytes(96)?
+        write_u64(params, p_x)
+        write_u64(params + 8, p_pos)
+        write_u64(params + 16, p_out)
+        write_u64(params + 24, p_tokens)
+        write_u64(params + 32, p_heads)
+        write_u64(params + 40, p_head_dim)
+        write_u64(params + 48, p_n_rot)
+        write_u64(params + 56, p_theta_scale)
+        write_u64(params + 64, p_sec0)
+        write_u64(params + 72, p_sec1)
+        write_u64(params + 80, p_sec2)
+        write_u64(params + 88, p_sec3)
+        let total_pairs = elems / 2
+        let total: u32 = total_pairs.to_u32()
+        let block: u32 = 256
+        let grid = ((total - 1) / block) + 1
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_imrope_f32_slots(p_x, p_pos, p_out, p_tokens, p_heads, p_head_dim, p_n_rot, p_theta_scale, p_sec0, p_sec1, p_sec2, p_sec3, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_imrope_f32_slots(p_x, p_pos, p_out, p_tokens, p_heads, p_head_dim, p_n_rot, p_theta_scale, p_sec0, p_sec1, p_sec2, p_sec3, params)
+    let _ = launched
+}
+
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?
