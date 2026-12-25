@@ -249,6 +249,8 @@ test "emitted bf16_f32_matvec PTX is warp-per-row" {
     assert ptx.contains("BF16_LOOP:")
     assert ptx.contains("BF16_REDUCE:")
     assert ptx.contains("BF16_STORE:")
+    assert ptx.contains("setp.ge.u64 %p1, %rd13, %rd16;")
+    assert ptx.contains("shl.b64 %rd14, %rd13, 8;")
     assert ptx.contains(".visible .entry q4k_f32_matvec")
     assert ptx.contains(".visible .entry q8_1_dequant")
     assert ptx.contains(".visible .entry q8_1_quantize")
@@ -293,6 +295,7 @@ test "emitted bf16_f32_matvec PTX is warp-per-row" {
                 saw_pcols = true
             }
             assert !line.contains("cvt.f32.bf16")
+            assert !line.contains("setp.ge.u32 %p1, %r12, %r1;")
             if line.trim() == "}" {
                 in_bf16 = false
             }
