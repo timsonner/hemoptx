@@ -129,7 +129,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 22
+    assert opens == 23
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -2626,6 +2626,147 @@ test "emitted topk_norm_f32 PTX is warp-per-row top-k with renormalization" {
     assert saw_reduce
     assert saw_norm
     assert saw_write
+    assert saw_done
+}
+
+test "emitted swiglu_f32 PTX is one thread per element fused silu times up" {
+    let ptx = emit_module()
+    assert KERNEL_SWIGLU_F32 == "swiglu_f32"
+    assert ptx.contains(".visible .entry swiglu_f32")
+    assert ptx.contains(".visible .entry topk_norm_f32")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_swiglu = false
+    let saw_pgate = false
+    let saw_pup = false
+    let saw_py = false
+    let saw_pn = false
+    let saw_zero_n = false
+    let saw_cvt = false
+    let saw_span = false
+    let saw_mad = false
+    let saw_setp = false
+    let saw_wide = false
+    let saw_ld = false
+    let saw_neg = false
+    let saw_log2e = false
+    let saw_ex2 = false
+    let saw_div = false
+    let saw_mul = false
+    let saw_st = false
+    let saw_done = false
+    let n_ld: u64 = 0
+    let n_st: u64 = 0
+    let n_mul: u64 = 0
+    let n_param: u64 = 0
+    for line in ptx.lines() {
+        if line.contains(".visible .entry swiglu_f32") {
+            in_swiglu = true
+        }
+        if in_swiglu {
+            if line.contains(".param ") {
+                n_param += 1
+            }
+            if line.contains(".param .u64 p_gate,") {
+                assert !saw_pup
+                saw_pgate = true
+            }
+            if line.contains(".param .u64 p_up,") {
+                assert saw_pgate
+                assert !saw_py
+                saw_pup = true
+            }
+            if line.contains(".param .u64 p_y,") {
+                assert saw_pup
+                assert !saw_pn
+                saw_py = true
+            }
+            if line.contains(".param .u32 p_n") {
+                assert saw_py
+                saw_pn = true
+            }
+            if line.contains("setp.eq.u32 %p0, %r0, 0;") {
+                saw_zero_n = true
+            }
+            if line.contains("cvt.u64.u32") {
+                saw_cvt = true
+            }
+            if line.contains("setp.gt.u64 %p1, %rd3, 4611686018427387903;") {
+                saw_span = true
+            }
+            if line.contains("mad.lo.u32") {
+                saw_mad = true
+            }
+            if line.contains("setp.ge.u32") {
+                saw_setp = true
+            }
+            if line.contains("mul.wide.u32") {
+                saw_wide = true
+            }
+            if line.contains("ld.global.f32") {
+                saw_ld = true
+                n_ld += 1
+            }
+            if line.contains("neg.f32") {
+                saw_neg = true
+            }
+            if line.contains("0f3FB8AA3B") {
+                saw_log2e = true
+            }
+            if line.contains("ex2.approx.f32") {
+                saw_ex2 = true
+            }
+            if line.contains("div.rn.f32") {
+                saw_div = true
+            }
+            if line.contains("mul.rn.f32") {
+                saw_mul = true
+                n_mul += 1
+            }
+            if line.contains("st.global.f32") {
+                saw_st = true
+                n_st += 1
+            }
+            if line.contains("SWIGLU_DONE:") {
+                saw_done = true
+            }
+            assert !line.contains(".ftz")
+            assert !line.contains("rcp")
+            assert !line.contains("div.approx")
+            assert !line.contains("div.full")
+            assert !line.contains("shfl")
+            assert !line.contains("bar.")
+            assert !line.contains(".shared")
+            assert !line.contains("ld.global.v4")
+            assert !line.contains("st.global.v4")
+            if line.trim() == "}" {
+                in_swiglu = false
+            }
+        }
+    }
+    assert !in_swiglu
+    assert saw_pgate
+    assert saw_pup
+    assert saw_py
+    assert saw_pn
+    assert n_param == 4
+    assert saw_zero_n
+    assert saw_cvt
+    assert saw_span
+    assert saw_mad
+    assert saw_setp
+    assert saw_wide
+    assert saw_ld
+    assert n_ld == 2
+    assert saw_neg
+    assert saw_log2e
+    assert saw_ex2
+    assert saw_div
+    assert saw_mul
+    assert n_mul == 1
+    assert saw_st
+    assert n_st == 1
     assert saw_done
 }
 
