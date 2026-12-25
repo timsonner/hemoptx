@@ -89,6 +89,22 @@ test "load_module seam reports no CUDA driver without a session" {
                     CudaError.Driver { code: _ } => false,
                 }
                 assert !loaded
+            } else if p is .Failed { code } {
+                assert code == 100
+                let loaded = try {
+                    let session = open_session()?
+                    load_module(session, .Ptx(emit_module()))?
+                    true
+                } catch {
+                    CudaError.NoDriver => false,
+                    CudaError.MissingSymbol => false,
+                    CudaError.Alloc => false,
+                    CudaError.Driver { code: err } => {
+                        assert err == 100
+                        false
+                    },
+                }
+                assert !loaded
             } else {
                 assert p is .Ready
             }

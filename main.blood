@@ -18,19 +18,11 @@ priv fn say(s: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn cmd_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let buf = try {
-        std.sys.Fs.read(path)?
-    } catch {
-        std.sys.IoError { .. } => {
-            let _ = say("failed to read $path\n")
-            return 1
-        }
-    }
-    let model = try {
-        load_gguf(buf)?
+    let header = try {
+        read_gguf_header(path)?
     } catch {
         LoadError.Io => {
-            let _ = say("gguf io error\n")
+            let _ = say("failed to read $path\n")
             return 1
         },
         LoadError.BadGguf { status } => {
@@ -46,11 +38,17 @@ priv fn cmd_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             return 1
         },
     }
-    if say("GGUF v${model.version} tensors=${model.tensor_count} alignment=${model.alignment}\n") != 0 {
+    for t in header.tensors {
+        if !allow_ggml_type(t.ggml_type) {
+            let _ = say("${reject_message(t.ggml_type)}\n")
+            return 1
+        }
+    }
+    if say("GGUF v${header.version} tensors=${header.tensor_count} alignment=${header.alignment}\n") != 0 {
         return 1
     }
-    for t in model.tensors {
-        if say("${t.name} type=${ggml_type_name(t.ggml_type)} bytes=${t.bytes.len()}\n") != 0 {
+    for t in header.tensors {
+        if say("${t.name} type=${ggml_type_name(t.ggml_type)} bytes=${t.byte_len}\n") != 0 {
             return 1
         }
     }
