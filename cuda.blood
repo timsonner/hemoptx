@@ -1170,6 +1170,78 @@ pub fn launch_q6k_q8_1_dp4a_matvec(s: Session, func: u64, d_w: u64, d_q8: u64, d
     let _ = launched
 }
 
+priv fn free_ssm_conv1d_f32_slots(p_sx: u64, p_c: u64, p_y: u64, p_conv_dim: u64, p_n_tokens: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_sx)
+    free_ptr(p_c)
+    free_ptr(p_y)
+    free_ptr(p_conv_dim)
+    free_ptr(p_n_tokens)
+}
+
+pub fn launch_ssm_conv1d_f32(s: Session, func: u64, d_sx: u64, d_c: u64, d_y: u64, conv_dim: u32, d_conv: u32, n_tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if conv_dim == 0 {
+        return
+    }
+    if n_tokens == 0 {
+        return
+    }
+    if d_conv != 4 {
+        return
+    }
+    if n_tokens > 4294967292 {
+        return
+    }
+    let ncs: u32 = n_tokens + 3
+    if conv_dim > 4294967295 / ncs {
+        return
+    }
+    if conv_dim > 4294967295 / n_tokens {
+        return
+    }
+    let api = load_api(s.lib)?
+    let p_sx: u64 = 0
+    let p_c: u64 = 0
+    let p_y: u64 = 0
+    let p_conv_dim: u64 = 0
+    let p_n_tokens: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_sx = slot_u64()?
+        p_c = slot_u64()?
+        p_y = slot_u64()?
+        p_conv_dim = slot_i32()?
+        p_n_tokens = slot_i32()?
+        write_u64(p_sx, d_sx)
+        write_u64(p_c, d_c)
+        write_u64(p_y, d_y)
+        std.ffi.MutPtr.from_raw<u32>(p_conv_dim).write(conv_dim)
+        std.ffi.MutPtr.from_raw<u32>(p_n_tokens).write(n_tokens)
+        params = malloc_bytes(40)?
+        write_u64(params, p_sx)
+        write_u64(params + 8, p_c)
+        write_u64(params + 16, p_y)
+        write_u64(params + 24, p_conv_dim)
+        write_u64(params + 32, p_n_tokens)
+        let count: u32 = conv_dim * n_tokens
+        let block: u32 = 256
+        let grid = ((count - 1) / block) + 1
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_ssm_conv1d_f32_slots(p_sx, p_c, p_y, p_conv_dim, p_n_tokens, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_ssm_conv1d_f32_slots(p_sx, p_c, p_y, p_conv_dim, p_n_tokens, params)
+    let _ = launched
+}
+
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?
