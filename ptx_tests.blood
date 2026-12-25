@@ -66,6 +66,44 @@ test "emitted PTX uses Q4_K scales[j-4] for j and j+1" {
     assert out[224] == -31.0
 }
 
+test "emitted q4k_f32_matvec PTX is warp-per-row" {
+    let ptx = emit_module()
+    assert ptx.contains("shfl.sync.bfly.b32")
+    assert ptx.contains("0xffffffff")
+    assert ptx.contains("and.b32 %r26, %r4, 31;")
+    assert ptx.contains("shr.u32 %r32, %r3, 5;")
+    assert ptx.contains("shr.u32 %r33, %r4, 5;")
+    assert ptx.contains("mad.lo.u32 %r5, %r2, %r32, %r33;")
+    assert !ptx.contains("LANE_LO")
+    assert !ptx.contains("LANE_HI")
+    assert ptx.contains("fma.rn.f32 %f0, %f13, %f14, %f0;")
+    assert ptx.contains(".visible .entry q8_1_dequant")
+    assert ptx.contains("Q8_LANE:")
+    assert ptx.contains("ld.global.s8 %sr0, [%rd4];")
+    assert ptx.contains(".param .u64 p_w,")
+    assert ptx.contains(".param .u64 p_x,")
+    assert ptx.contains(".param .u64 p_y,")
+    assert ptx.contains(".param .u32 p_rows,")
+    assert ptx.contains(".param .u32 p_cols")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    let opens: u64 = 0
+    let closes: u64 = 0
+    let i: u64 = 0
+    while i < ptx.len() {
+        let c = ptx.byte(i)
+        if c == 123 {
+            opens += 1
+        }
+        if c == 125 {
+            closes += 1
+        }
+        i += 1
+    }
+    assert opens == closes
+    assert opens == 2
+}
+
 test "KernelArtifact Ptx image is null terminated" {
     let artifact = KernelArtifact.Ptx(emit_module())
     let img = KernelArtifact.image_bytes(artifact)
