@@ -93,3 +93,100 @@ test "gguf loader rejects a Q3_K tensor" {
     }
     assert rejected
 }
+
+priv fn build_empty_v3_fixture() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3)
+    w.push_u64_le(0)
+    w.push_u64_le(0)
+    pad32(mut w)
+    w.into_vec()
+}
+
+priv fn header_only_prefix(buf: [u8]) -> Vec<u8> {
+    let info = gguf.inspect(buf, buf.len())
+    let prefix: Vec<u8> = []
+    for i in 0..info.data_offset {
+        prefix.push(buf[i])
+    }
+    prefix
+}
+
+test "header-only inspect matches Q4_K payload length" {
+    let buf = build_q4k_fixture()
+    let loaded = load_gguf(buf)?
+    assert loaded.tensors[0].bytes.len() == 144
+    let prefix = header_only_prefix(buf)
+    assert prefix.len() < buf.len()
+    let header = inspect_gguf_header(prefix, buf.len())?
+    assert header.version == 3
+    assert header.tensor_count == 1
+    assert header.tensors.len() == 1
+    assert header.tensors[0].name == "blk.0.weight"
+    assert header.tensors[0].ggml_type == 12
+    assert header.tensors[0].byte_len == 144
+    assert header.tensors[0].byte_len == loaded.tensors[0].bytes.len()
+    let with_payload = inspect_gguf_header(buf, buf.len())?
+    assert with_payload.tensors[0].byte_len == 144
+}
+
+test "header-only inspect accepts a GGUF v3 shard with zero tensors" {
+    let buf = build_empty_v3_fixture()
+    let header = inspect_gguf_header(buf, buf.len())?
+    assert header.version == 3
+    assert header.tensor_count == 0
+    assert header.alignment == 32
+    assert header.tensors.len() == 0
+}
+
+test "header-only inspect uses file size for trailing bytes and truncated spans" {
+    let buf = build_q4k_fixture()
+    let padded: Vec<u8> = []
+    for b in buf {
+        padded.push(b)
+    }
+    for _ in 0..4096 {
+        padded.push(0)
+    }
+    let header = inspect_gguf_header(padded, padded.len())?
+    assert header.tensors.len() == 1
+    assert header.tensors[0].byte_len == 144
+    let info = gguf.inspect(buf, buf.len())
+    let too_small = info.data_offset + 16
+    let rejected = try {
+        inspect_gguf_header(buf, too_small)?
+        false
+    } catch {
+        LoadError.BadGguf { status } => {
+            assert status == .TruncatedFile
+            true
+        },
+        LoadError.Io => false,
+        LoadError.RejectedQuant { ggml_type: _, message: _ } => false,
+        LoadError.MissingTensor => false,
+    }
+    assert rejected
+}
+
+test "read_gguf_header loads only the GGUF prefix from disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemoptx-inspect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tiny.gguf")?
+        let buf = build_q4k_fixture()
+        let padded: Vec<u8> = []
+        for b in buf {
+            padded.push(b)
+        }
+        for _ in 0..8192 {
+            padded.push(0)
+        }
+        std.sys.Fs.write(path, padded)?
+        let header = read_gguf_header(path)?
+        assert header.version == 3
+        assert header.tensor_count == 1
+        assert header.tensors[0].name == "blk.0.weight"
+        assert header.tensors[0].byte_len == 144
+    }
+}
