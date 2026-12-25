@@ -476,8 +476,9 @@ pub fn launch_q4k_f32_matvec(s: Session, func: u64, d_w: u64, d_x: u64, d_y: u64
         write_u64(params + 16, p_y)
         write_u64(params + 24, p_rows)
         write_u64(params + 32, p_cols)
+        let warps_per_block: u32 = 4
         let block: u32 = 128
-        let grid = (rows + block - 1) / block
+        let grid = (rows + warps_per_block - 1) / warps_per_block
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
         let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
