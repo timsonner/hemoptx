@@ -524,12 +524,7 @@ pub fn launch_q8_1_quantize(s: Session, func: u64, d_x: u64, d_q8: u64, blocks: 
         write_u64(params + 16, p_blocks)
         let warps_per_block: u32 = 4
         let block: u32 = 128
-        let q = blocks / warps_per_block
-        let grid = if blocks % warps_per_block != 0 {
-            q + 1
-        } else {
-            q
-        }
+        let grid = ((blocks - 1) / warps_per_block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
         let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
@@ -576,12 +571,7 @@ pub fn launch_q4k_q8_1_dp4a_matvec(s: Session, func: u64, d_w: u64, d_q8: u64, d
         write_u64(params + 32, p_cols)
         let warps_per_block: u32 = 4
         let block: u32 = 128
-        let q = rows / warps_per_block
-        let grid = if rows % warps_per_block != 0 {
-            q + 1
-        } else {
-            q
-        }
+        let grid = ((rows - 1) / warps_per_block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
         let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
