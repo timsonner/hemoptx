@@ -90,6 +90,7 @@ test "gguf loader rejects a Q3_K tensor" {
         LoadError.Io => false,
         LoadError.BadGguf { status: _ } => false,
         LoadError.MissingTensor => false,
+        LoadError.OutOfBounds => false,
     }
     assert rejected
 }
@@ -165,6 +166,7 @@ test "header-only inspect uses file size for trailing bytes and truncated spans"
         LoadError.Io => false,
         LoadError.RejectedQuant { ggml_type: _, message: _ } => false,
         LoadError.MissingTensor => false,
+        LoadError.OutOfBounds => false,
     }
     assert rejected
 }
@@ -188,5 +190,353 @@ test "read_gguf_header loads only the GGUF prefix from disk" {
         assert header.tensor_count == 1
         assert header.tensors[0].name == "blk.0.weight"
         assert header.tensors[0].byte_len == 144
+    }
+}
+
+priv fn bytes_eq(got: [u8], expect: [u8]) -> bool {
+    if got.len() != expect.len() {
+        return false
+    }
+    for i in 0..got.len() {
+        if got[i] != expect[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_of(buf: [u8], start: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..len {
+        out.push(buf[start + i])
+    }
+    out
+}
+
+priv fn alt_q4_k_block() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0x3c00)
+    w.push_u16_le(0)
+    for _ in 0..4 {
+        w.push_u8(2)
+    }
+    for _ in 0..4 {
+        w.push_u8(0)
+    }
+    for _ in 0..4 {
+        w.push_u8(2)
+    }
+    for _ in 0..128 {
+        w.push_u8(0x22)
+    }
+    w.into_vec()
+}
+
+priv fn build_two_q4k_fixture() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3)
+    w.push_u64_le(2)
+    w.push_u64_le(1)
+    push_str(mut w, "general.architecture")
+    w.push_u32_le(gguf.ValueType.String.to_u32())
+    push_str(mut w, "hemoptx")
+    push_str(mut w, "blk.0.weight")
+    w.push_u32_le(2)
+    w.push_u64_le(256)
+    w.push_u64_le(1)
+    w.push_u32_le(12)
+    w.push_u64_le(0)
+    push_str(mut w, "blk.1.weight")
+    w.push_u32_le(2)
+    w.push_u64_le(256)
+    w.push_u64_le(1)
+    w.push_u32_le(12)
+    w.push_u64_le(160)
+    pad32(mut w)
+    w.push_bytes(unit_q4_k_block())
+    pad32(mut w)
+    w.push_bytes(alt_q4_k_block())
+    pad32(mut w)
+    w.into_vec()
+}
+
+priv fn sample_header(data_offset: u64, file_size: u64) -> ModelHeader {
+    ModelHeader {
+        version: 3,
+        tensor_count: 1,
+        alignment: 32,
+        tensors: [],
+        data_offset: data_offset,
+        file_size: file_size,
+    }
+}
+
+priv fn sample_tensor(offset: u64, byte_len: u64, ggml_type: u32) -> TensorMeta {
+    TensorMeta {
+        name: "blk.0.weight",
+        ggml_type: ggml_type,
+        dims: [256, 1, 1, 1],
+        n_dims: 2,
+        offset: offset,
+        byte_len: byte_len,
+    }
+}
+
+test "inspect and read_gguf_header expose data_offset and file_size" {
+    let buf = build_q4k_fixture()
+    let header = inspect_gguf_header(buf, buf.len())?
+    assert header.data_offset != 0
+    assert header.data_offset % header.alignment == 0
+    assert header.file_size == buf.len()
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemoptx-slice-header")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tiny.gguf")?
+        std.sys.Fs.write(path, buf)?
+        let from_disk = read_gguf_header(path)?
+        assert from_disk.data_offset == header.data_offset
+        assert from_disk.data_offset % from_disk.alignment == 0
+        assert from_disk.file_size == buf.len()
+        assert from_disk.file_size == header.file_size
+    }
+}
+
+test "find_tensor returns Some for a present name and None for a missing name" {
+    let buf = build_q4k_fixture()
+    let header = inspect_gguf_header(buf, buf.len())?
+    let .Some(found) = find_tensor(header, "blk.0.weight") else {
+        assert false
+        return
+    }
+    assert found.name == "blk.0.weight"
+    assert found.ggml_type == 12
+    assert found.byte_len == 144
+    assert find_tensor(header, "missing.weight") is .None
+}
+
+test "read_tensor_bytes and read_named_tensor_bytes match the Q4_K payload" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemoptx-slice-bytes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tiny.gguf")?
+        let buf = build_q4k_fixture()
+        std.sys.Fs.write(path, buf)?
+        let header = read_gguf_header(path)?
+        let tensor = header.tensors[0]
+        let payload = read_tensor_bytes(path, header, tensor)?
+        assert bytes_eq(payload, unit_q4_k_block())
+        let named = read_named_tensor_bytes(path, header, "blk.0.weight")?
+        assert bytes_eq(named, unit_q4_k_block())
+    }
+}
+
+test "read_tensor_slice reads prefix interior suffix and zero-length ranges" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemoptx-slice-ranges")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("two.gguf")?
+        let buf = build_two_q4k_fixture()
+        std.sys.Fs.write(path, buf)?
+        let header = read_gguf_header(path)?
+        assert header.tensors.len() == 2
+        let first = header.tensors[0]
+        let second = header.tensors[1]
+        assert first.offset == 0
+        assert second.offset != 0
+        assert tensor_file_offset(header, first)? == header.data_offset + first.offset
+        assert tensor_file_offset(header, second)? == header.data_offset + second.offset
+        let first_abs = header.data_offset + first.offset
+        let second_abs = header.data_offset + second.offset
+        let prefix = read_tensor_slice(path, header, first, 0, 16)?
+        assert bytes_eq(prefix, slice_of(buf, first_abs, 16))
+        let interior = read_tensor_slice(path, header, first, 16, 32)?
+        assert bytes_eq(interior, slice_of(buf, first_abs + 16, 32))
+        let suffix = read_tensor_slice(path, header, first, first.byte_len - 16, 16)?
+        assert bytes_eq(suffix, slice_of(buf, first_abs + first.byte_len - 16, 16))
+        let empty_start = read_tensor_slice(path, header, first, 0, 0)?
+        assert empty_start.len() == 0
+        let empty_end = read_tensor_slice(path, header, first, first.byte_len, 0)?
+        assert empty_end.len() == 0
+        let named_prefix = read_named_tensor_slice(path, header, "blk.1.weight", 0, 16)?
+        assert bytes_eq(named_prefix, slice_of(buf, second_abs, 16))
+        let named_interior = read_named_tensor_slice(path, header, "blk.1.weight", 16, 32)?
+        assert bytes_eq(named_interior, slice_of(buf, second_abs + 16, 32))
+        let named_suffix = read_named_tensor_slice(path, header, "blk.1.weight", second.byte_len - 16, 16)?
+        assert bytes_eq(named_suffix, slice_of(buf, second_abs + second.byte_len - 16, 16))
+        let named_empty_start = read_named_tensor_slice(path, header, "blk.1.weight", 0, 0)?
+        assert named_empty_start.len() == 0
+        let named_empty_end = read_named_tensor_slice(path, header, "blk.1.weight", second.byte_len, 0)?
+        assert named_empty_end.len() == 0
+        assert bytes_eq(slice_of(buf, second_abs, second.byte_len), alt_q4_k_block())
+    }
+}
+
+test "read_tensor_slice rejects a Q3_K tensor even for a zero-length slice" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemoptx-slice-q3k")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("q3k.gguf")?
+        let buf = build_q3k_fixture()
+        std.sys.Fs.write(path, buf)?
+        let header = read_gguf_header(path)?
+        let tensor = header.tensors[0]
+        assert tensor.ggml_type == 11
+        let rejected = try {
+            read_tensor_slice(path, header, tensor, 0, 0)?
+            false
+        } catch {
+            LoadError.RejectedQuant { ggml_type, message } => {
+                assert ggml_type == 11
+                assert message.contains("Q3_K")
+                true
+            },
+            LoadError.Io => false,
+            LoadError.BadGguf { status: _ } => false,
+            LoadError.MissingTensor => false,
+            LoadError.OutOfBounds => false,
+        }
+        assert rejected
+    }
+}
+
+test "read_tensor_slice rejects out-of-bounds and overflowing ranges" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemoptx-slice-oob")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tiny.gguf")?
+        let buf = build_q4k_fixture()
+        std.sys.Fs.write(path, buf)?
+        let header = read_gguf_header(path)?
+        let tensor = header.tensors[0]
+        let past_end = try {
+            read_tensor_slice(path, header, tensor, tensor.byte_len + 1, 0)?
+            false
+        } catch {
+            LoadError.OutOfBounds => true,
+            LoadError.Io => false,
+            LoadError.BadGguf { status: _ } => false,
+            LoadError.RejectedQuant { ggml_type: _, message: _ } => false,
+            LoadError.MissingTensor => false,
+        }
+        assert past_end
+        let overflow_len = try {
+            read_tensor_slice(path, header, tensor, 1, tensor.byte_len)?
+            false
+        } catch {
+            LoadError.OutOfBounds => true,
+            LoadError.Io => false,
+            LoadError.BadGguf { status: _ } => false,
+            LoadError.RejectedQuant { ggml_type: _, message: _ } => false,
+            LoadError.MissingTensor => false,
+        }
+        assert overflow_len
+        let max_offset = try {
+            read_tensor_slice(path, header, tensor, std.u64.MAX, 1)?
+            false
+        } catch {
+            LoadError.OutOfBounds => true,
+            LoadError.Io => false,
+            LoadError.BadGguf { status: _ } => false,
+            LoadError.RejectedQuant { ggml_type: _, message: _ } => false,
+            LoadError.MissingTensor => false,
+        }
+        assert max_offset
+        let max_len = try {
+            read_tensor_slice(path, header, tensor, 0, std.u64.MAX)?
+            false
+        } catch {
+            LoadError.OutOfBounds => true,
+            LoadError.Io => false,
+            LoadError.BadGguf { status: _ } => false,
+            LoadError.RejectedQuant { ggml_type: _, message: _ } => false,
+            LoadError.MissingTensor => false,
+        }
+        assert max_len
+    }
+}
+
+test "read_named_tensor_slice fails for an unknown tensor name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemoptx-slice-missing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tiny.gguf")?
+        let buf = build_q4k_fixture()
+        std.sys.Fs.write(path, buf)?
+        let header = read_gguf_header(path)?
+        let missing = try {
+            read_named_tensor_slice(path, header, "no.such.weight", 0, 16)?
+            false
+        } catch {
+            LoadError.MissingTensor => true,
+            LoadError.Io => false,
+            LoadError.BadGguf { status: _ } => false,
+            LoadError.RejectedQuant { ggml_type: _, message: _ } => false,
+            LoadError.OutOfBounds => false,
+        }
+        assert missing
+    }
+}
+
+test "tensor_file_offset rejects overflow and spans past file_size" {
+    let overflow_header = sample_header(std.u64.MAX, std.u64.MAX)
+    let overflow_tensor = sample_tensor(1, 144, 12)
+    let overflowed = try {
+        tensor_file_offset(overflow_header, overflow_tensor)?
+        false
+    } catch {
+        LoadError.BadGguf { status } => {
+            assert status == .TruncatedFile
+            true
+        },
+        LoadError.Io => false,
+        LoadError.RejectedQuant { ggml_type: _, message: _ } => false,
+        LoadError.MissingTensor => false,
+        LoadError.OutOfBounds => false,
+    }
+    assert overflowed
+    let short_header = sample_header(100, 120)
+    let short_tensor = sample_tensor(32, 144, 12)
+    let truncated = try {
+        tensor_file_offset(short_header, short_tensor)?
+        false
+    } catch {
+        LoadError.BadGguf { status } => {
+            assert status == .TruncatedFile
+            true
+        },
+        LoadError.Io => false,
+        LoadError.RejectedQuant { ggml_type: _, message: _ } => false,
+        LoadError.MissingTensor => false,
+        LoadError.OutOfBounds => false,
+    }
+    assert truncated
+}
+
+test "read_tensor_slice_from_fd fails with Io on premature EOF" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemoptx-slice-eof")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tiny.gguf")?
+        let buf = build_q4k_fixture()
+        std.sys.Fs.write(path, buf)?
+        let header = read_gguf_header(path)?
+        let tensor = header.tensors[0]
+        let wfd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move wfd)
+        std.sys.Fs.truncate(wfd, header.data_offset)?
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let eof = try {
+            read_tensor_slice_from_fd(fd, header, tensor, 0, tensor.byte_len)?
+            false
+        } catch {
+            LoadError.Io => true,
+            LoadError.BadGguf { status: _ } => false,
+            LoadError.RejectedQuant { ggml_type: _, message: _ } => false,
+            LoadError.MissingTensor => false,
+            LoadError.OutOfBounds => false,
+        }
+        assert eof
     }
 }
