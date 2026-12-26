@@ -1,0 +1,927 @@
+namespace hemoptx
+
+priv fn cfg_push_str(mut w: std.bytes.Writer, s: str) {
+    w.push_u64_le(s.len())
+    w.push_bytes(s)
+}
+
+priv fn cfg_pad32(mut w: std.bytes.Writer) {
+    while w.len() % 32 != 0 {
+        w.push_u8(0)
+    }
+}
+
+priv fn kv_begin(mut w: std.bytes.Writer, key: str, ty: u32) {
+    cfg_push_str(mut w, key)
+    w.push_u32_le(ty)
+}
+
+priv fn write_u32_kv(mut w: std.bytes.Writer, key: str, value: u32) {
+    kv_begin(mut w, key, gguf.ValueType.Uint32.to_u32())
+    w.push_u32_le(value)
+}
+
+priv fn write_f32_kv(mut w: std.bytes.Writer, key: str, value: f32) {
+    kv_begin(mut w, key, gguf.ValueType.Float32.to_u32())
+    w.push_u32_le(std.f32.to_bits(value))
+}
+
+priv fn write_str_kv(mut w: std.bytes.Writer, key: str, value: str) {
+    kv_begin(mut w, key, gguf.ValueType.String.to_u32())
+    cfg_push_str(mut w, value)
+}
+
+priv fn write_i32_array_kv(mut w: std.bytes.Writer, key: str, values: Vec<i32>) {
+    kv_begin(mut w, key, gguf.ValueType.Array.to_u32())
+    w.push_u32_le(gguf.ValueType.Int32.to_u32())
+    w.push_u64_le(values.len())
+    for v in values {
+        w.push_u32_le(v.to_u32())
+    }
+}
+
+priv fn write_u32_array_kv(mut w: std.bytes.Writer, key: str, values: Vec<u32>) {
+    kv_begin(mut w, key, gguf.ValueType.Array.to_u32())
+    w.push_u32_le(gguf.ValueType.Uint32.to_u32())
+    w.push_u64_le(values.len())
+    for v in values {
+        w.push_u32_le(v)
+    }
+}
+
+priv fn write_f32_array_kv(mut w: std.bytes.Writer, key: str, values: Vec<f32>) {
+    kv_begin(mut w, key, gguf.ValueType.Array.to_u32())
+    w.push_u32_le(gguf.ValueType.Float32.to_u32())
+    w.push_u64_le(values.len())
+    for v in values {
+        w.push_u32_le(std.f32.to_bits(v))
+    }
+}
+
+priv fn write_bool_array_kv(mut w: std.bytes.Writer, key: str, values: Vec<bool>) {
+    kv_begin(mut w, key, gguf.ValueType.Array.to_u32())
+    w.push_u32_le(gguf.ValueType.Bool.to_u32())
+    w.push_u64_le(values.len())
+    for v in values {
+        if v {
+            w.push_u8(1)
+        } else {
+            w.push_u8(0)
+        }
+    }
+}
+
+priv fn write_u64_array_kv(mut w: std.bytes.Writer, key: str, values: Vec<u64>) {
+    kv_begin(mut w, key, gguf.ValueType.Array.to_u32())
+    w.push_u32_le(gguf.ValueType.Uint64.to_u32())
+    w.push_u64_le(values.len())
+    for v in values {
+        w.push_u64_le(v)
+    }
+}
+
+priv fn measured_offsets() -> Vec<u64> {
+    [0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747]
+}
+
+priv fn measured_vocabs() -> Vec<u64> {
+    [10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339]
+}
+
+priv fn measured_multipliers() -> Vec<u64> {
+    [23703573157769, 20109073645365, 8052911324071]
+}
+
+priv fn measured_recurrent() -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..40 {
+        out.push((i + 1) % 4 != 0)
+    }
+    out
+}
+
+priv fn measured_compress() -> Vec<i32> {
+    let out: Vec<i32> = []
+    for i in 0..40 {
+        if (i + 1) % 4 == 0 {
+            out.push(4)
+        } else {
+            out.push(0)
+        }
+    }
+    out
+}
+
+priv fn fill_u32(value: u32, n: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _ in 0..n {
+        out.push(value)
+    }
+    out
+}
+
+priv fn finish_gguf(move w: std.bytes.Writer, n: u64) -> Vec<u8> {
+    w.put_u64_le(16, n)
+    cfg_pad32(mut w)
+    w.into_vec()
+}
+
+priv fn start_gguf() -> std.bytes.Writer {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3)
+    w.push_u64_le(0)
+    w.push_u64_le(0)
+    w
+}
+
+priv struct Fix {
+    skip: str
+    arch: str
+    arch_u32: bool
+    omit_arch: bool
+    omit_name: bool
+    name: str
+    block_count: u32
+    block_count_as_str: bool
+    context_length: u32
+    embedding_length: u32
+    head_count: u32
+    head_count_kv: u32
+    head_count_array_len: u64
+    head_count_kv_array_len: u64
+    expert_used_array: bool
+    expert_ff_array: bool
+    key_length: u32
+    value_length: u32
+    rms_epsilon: f32
+    rms_as_u32: bool
+    rope_dim: u32
+    rope_sections: Vec<i32>
+    rope_sections_f32: bool
+    omit_freq_base: bool
+    rope_freq_base: f32
+    expert_count: u32
+    expert_used: u32
+    expert_ff: u32
+    expert_shared_ff: u32
+    ssm_conv: u32
+    ssm_state: u32
+    ssm_group: u32
+    ssm_rank: u32
+    ssm_inner: u32
+    hc_count: u32
+    hc_low_rank: u32
+    indexer_heads: u32
+    indexer_key: u32
+    indexer_top_k: u32
+    omit_compress: bool
+    compress: Vec<i32>
+    omit_interval: bool
+    interval: u32
+    omit_recurrent: bool
+    recurrent: Vec<bool>
+    recurrent_as_i32: bool
+    omit_ple_layers: bool
+    ple_layers: Vec<i32>
+    ngram_size: u32
+    heads_per_ngram: u32
+    ple_conv: u32
+    eos_token_id: u32
+    omit_image: bool
+    image_token_id: u32
+    head_dim: u32
+    multipliers: Vec<u64>
+    multipliers_as_i32: bool
+    offsets: Vec<u64>
+    vocabs: Vec<u64>
+}
+
+priv fn measured_fix() -> Fix {
+    Fix {
+        skip: "",
+        arch: "qwen4exp",
+        arch_u32: false,
+        omit_arch: false,
+        omit_name: false,
+        name: "Qwen4-35B-A3B",
+        block_count: 40,
+        block_count_as_str: false,
+        context_length: 1048576,
+        embedding_length: 2048,
+        head_count: 16,
+        head_count_kv: 2,
+        head_count_array_len: 0,
+        head_count_kv_array_len: 0,
+        expert_used_array: false,
+        expert_ff_array: false,
+        key_length: 256,
+        value_length: 256,
+        rms_epsilon: 0.000001,
+        rms_as_u32: false,
+        rope_dim: 64,
+        rope_sections: [11, 11, 10, 0],
+        rope_sections_f32: false,
+        omit_freq_base: false,
+        rope_freq_base: 10000000.0,
+        expert_count: 256,
+        expert_used: 8,
+        expert_ff: 512,
+        expert_shared_ff: 512,
+        ssm_conv: 4,
+        ssm_state: 128,
+        ssm_group: 16,
+        ssm_rank: 32,
+        ssm_inner: 4096,
+        hc_count: 4,
+        hc_low_rank: 256,
+        indexer_heads: 4,
+        indexer_key: 128,
+        indexer_top_k: 2048,
+        omit_compress: false,
+        compress: measured_compress(),
+        omit_interval: false,
+        interval: 4,
+        omit_recurrent: false,
+        recurrent: measured_recurrent(),
+        recurrent_as_i32: false,
+        omit_ple_layers: false,
+        ple_layers: [1],
+        ngram_size: 3,
+        heads_per_ngram: 8,
+        ple_conv: 4,
+        eos_token_id: 248044,
+        omit_image: false,
+        image_token_id: 248056,
+        head_dim: 128,
+        multipliers: measured_multipliers(),
+        multipliers_as_i32: false,
+        offsets: measured_offsets(),
+        vocabs: measured_vocabs(),
+    }
+}
+
+priv fn skipped(fix: Fix, key: str) -> bool {
+    fix.skip == key
+}
+
+priv fn build_fix(fix: Fix) -> Vec<u8> {
+    let w = start_gguf()
+    let n: u64 = 0
+    if !fix.omit_arch {
+        if fix.arch_u32 {
+            write_u32_kv(mut w, "general.architecture", 1)
+            n += 1
+        } else {
+            write_str_kv(mut w, "general.architecture", fix.arch)
+            n += 1
+        }
+    }
+    if !fix.omit_name {
+        write_str_kv(mut w, "general.name", fix.name)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.block_count") {
+        if fix.block_count_as_str {
+            write_str_kv(mut w, "qwen4exp.block_count", "40")
+            n += 1
+        } else {
+            write_u32_kv(mut w, "qwen4exp.block_count", fix.block_count)
+            n += 1
+        }
+    }
+    if !skipped(fix, "qwen4exp.context_length") {
+        write_u32_kv(mut w, "qwen4exp.context_length", fix.context_length)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.embedding_length") {
+        write_u32_kv(mut w, "qwen4exp.embedding_length", fix.embedding_length)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.attention.head_count") {
+        if fix.head_count_array_len > 0 {
+            write_u32_array_kv(mut w, "qwen4exp.attention.head_count", fill_u32(fix.head_count, fix.head_count_array_len))
+            n += 1
+        } else {
+            write_u32_kv(mut w, "qwen4exp.attention.head_count", fix.head_count)
+            n += 1
+        }
+    }
+    if !skipped(fix, "qwen4exp.attention.head_count_kv") {
+        if fix.head_count_kv_array_len > 0 {
+            write_u32_array_kv(mut w, "qwen4exp.attention.head_count_kv", fill_u32(fix.head_count_kv, fix.head_count_kv_array_len))
+            n += 1
+        } else {
+            write_u32_kv(mut w, "qwen4exp.attention.head_count_kv", fix.head_count_kv)
+            n += 1
+        }
+    }
+    if !skipped(fix, "qwen4exp.attention.key_length") {
+        write_u32_kv(mut w, "qwen4exp.attention.key_length", fix.key_length)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.attention.value_length") {
+        write_u32_kv(mut w, "qwen4exp.attention.value_length", fix.value_length)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.attention.layer_norm_rms_epsilon") {
+        if fix.rms_as_u32 {
+            write_u32_kv(mut w, "qwen4exp.attention.layer_norm_rms_epsilon", 1)
+            n += 1
+        } else {
+            write_f32_kv(mut w, "qwen4exp.attention.layer_norm_rms_epsilon", fix.rms_epsilon)
+            n += 1
+        }
+    }
+    if !skipped(fix, "qwen4exp.rope.dimension_count") {
+        write_u32_kv(mut w, "qwen4exp.rope.dimension_count", fix.rope_dim)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.rope.dimension_sections") {
+        if fix.rope_sections_f32 {
+            write_f32_array_kv(mut w, "qwen4exp.rope.dimension_sections", [11.0, 11.0, 10.0, 0.0])
+            n += 1
+        } else {
+            write_i32_array_kv(mut w, "qwen4exp.rope.dimension_sections", fix.rope_sections)
+            n += 1
+        }
+    }
+    if !fix.omit_freq_base {
+        write_f32_kv(mut w, "qwen4exp.rope.freq_base", fix.rope_freq_base)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.expert_count") {
+        write_u32_kv(mut w, "qwen4exp.expert_count", fix.expert_count)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.expert_used_count") {
+        if fix.expert_used_array {
+            write_u32_array_kv(mut w, "qwen4exp.expert_used_count", fill_u32(fix.expert_used, 40))
+            n += 1
+        } else {
+            write_u32_kv(mut w, "qwen4exp.expert_used_count", fix.expert_used)
+            n += 1
+        }
+    }
+    if !skipped(fix, "qwen4exp.expert_feed_forward_length") {
+        if fix.expert_ff_array {
+            write_u32_array_kv(mut w, "qwen4exp.expert_feed_forward_length", fill_u32(fix.expert_ff, 40))
+            n += 1
+        } else {
+            write_u32_kv(mut w, "qwen4exp.expert_feed_forward_length", fix.expert_ff)
+            n += 1
+        }
+    }
+    if !skipped(fix, "qwen4exp.expert_shared_feed_forward_length") {
+        write_u32_kv(mut w, "qwen4exp.expert_shared_feed_forward_length", fix.expert_shared_ff)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.ssm.conv_kernel") {
+        write_u32_kv(mut w, "qwen4exp.ssm.conv_kernel", fix.ssm_conv)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.ssm.state_size") {
+        write_u32_kv(mut w, "qwen4exp.ssm.state_size", fix.ssm_state)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.ssm.group_count") {
+        write_u32_kv(mut w, "qwen4exp.ssm.group_count", fix.ssm_group)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.ssm.time_step_rank") {
+        write_u32_kv(mut w, "qwen4exp.ssm.time_step_rank", fix.ssm_rank)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.ssm.inner_size") {
+        write_u32_kv(mut w, "qwen4exp.ssm.inner_size", fix.ssm_inner)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.hyper_connection.count") {
+        write_u32_kv(mut w, "qwen4exp.hyper_connection.count", fix.hc_count)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.hyper_connection.low_rank") {
+        write_u32_kv(mut w, "qwen4exp.hyper_connection.low_rank", fix.hc_low_rank)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.attention.indexer.head_count") {
+        write_u32_kv(mut w, "qwen4exp.attention.indexer.head_count", fix.indexer_heads)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.attention.indexer.key_length") {
+        write_u32_kv(mut w, "qwen4exp.attention.indexer.key_length", fix.indexer_key)
+        n += 1
+    }
+    if !skipped(fix, "qwen4exp.attention.indexer.top_k") {
+        write_u32_kv(mut w, "qwen4exp.attention.indexer.top_k", fix.indexer_top_k)
+        n += 1
+    }
+    if !fix.omit_compress {
+        write_i32_array_kv(mut w, "qwen4exp.attention.compress_ratios", fix.compress)
+        n += 1
+    }
+    if !fix.omit_interval {
+        write_u32_kv(mut w, "qwen4exp.full_attention_interval", fix.interval)
+        n += 1
+    }
+    if !fix.omit_recurrent {
+        if fix.recurrent_as_i32 {
+            let as_i32: Vec<i32> = []
+            for v in fix.recurrent {
+                if v {
+                    as_i32.push(1)
+                } else {
+                    as_i32.push(0)
+                }
+            }
+            write_i32_array_kv(mut w, "qwen4exp.attention.recurrent_layers", as_i32)
+            n += 1
+        } else {
+            write_bool_array_kv(mut w, "qwen4exp.attention.recurrent_layers", fix.recurrent)
+            n += 1
+        }
+    }
+    if !fix.omit_ple_layers {
+        write_i32_array_kv(mut w, "qwen4exp.ple.layers", fix.ple_layers)
+        n += 1
+        write_u32_kv(mut w, "qwen4exp.ple.ngram_size", fix.ngram_size)
+        n += 1
+        write_u32_kv(mut w, "qwen4exp.ple.heads_per_ngram", fix.heads_per_ngram)
+        n += 1
+        write_u32_kv(mut w, "qwen4exp.ple.conv_kernel", fix.ple_conv)
+        n += 1
+        write_u32_kv(mut w, "qwen4exp.ple.eos_token_id", fix.eos_token_id)
+        n += 1
+        if !fix.omit_image {
+            write_u32_kv(mut w, "qwen4exp.ple.image_token_id", fix.image_token_id)
+            n += 1
+        }
+        write_u32_kv(mut w, "qwen4exp.embedding_length_per_layer_input", fix.head_dim)
+        n += 1
+        if fix.multipliers_as_i32 {
+            let as_i32: Vec<i32> = [1, 2, 3]
+            write_i32_array_kv(mut w, "qwen4exp.ple.layer_multipliers", as_i32)
+            n += 1
+        } else {
+            write_u64_array_kv(mut w, "qwen4exp.ple.layer_multipliers", fix.multipliers)
+            n += 1
+        }
+        write_u64_array_kv(mut w, "qwen4exp.ple.head_offsets", fix.offsets)
+        n += 1
+        write_u64_array_kv(mut w, "qwen4exp.ple.head_vocab_sizes", fix.vocabs)
+        n += 1
+    }
+    finish_gguf(move w, n)
+}
+
+priv fn measured_bytes() -> Vec<u8> {
+    build_fix(measured_fix())
+}
+
+priv fn parse_ok(buf: [u8]) -> Qwen4ExpConfig fails { ConfigError } {
+    let cfg = parse_model_config(buf, buf.len())?
+    match cfg {
+        .Qwen4Exp { config } => config,
+    }
+}
+
+priv fn expect_error(buf: [u8]) -> ConfigError {
+    try {
+        parse_model_config(buf, buf.len())?
+        ConfigError.Io
+    } catch {
+        e => e
+    }
+}
+
+priv fn prefix_of(buf: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n {
+        out.push(buf[i])
+    }
+    out
+}
+
+priv fn required_keys() -> Vec<str> {
+    [
+        "qwen4exp.block_count",
+        "qwen4exp.context_length",
+        "qwen4exp.embedding_length",
+        "qwen4exp.attention.head_count",
+        "qwen4exp.attention.head_count_kv",
+        "qwen4exp.attention.key_length",
+        "qwen4exp.attention.value_length",
+        "qwen4exp.attention.layer_norm_rms_epsilon",
+        "qwen4exp.rope.dimension_count",
+        "qwen4exp.rope.dimension_sections",
+        "qwen4exp.expert_count",
+        "qwen4exp.expert_used_count",
+        "qwen4exp.ssm.conv_kernel",
+        "qwen4exp.ssm.state_size",
+        "qwen4exp.ssm.group_count",
+        "qwen4exp.ssm.time_step_rank",
+        "qwen4exp.ssm.inner_size",
+        "qwen4exp.hyper_connection.count",
+        "qwen4exp.hyper_connection.low_rank",
+        "qwen4exp.attention.indexer.head_count",
+        "qwen4exp.attention.indexer.key_length",
+        "qwen4exp.attention.indexer.top_k",
+    ]
+}
+
+test "full measured qwen4exp fixture parses every hparam" {
+    assert Architecture.name(.Qwen4Exp) == "qwen4exp"
+    let buf = measured_bytes()
+    let info = gguf.inspect(buf, buf.len())
+    assert info.status == .Ok
+    let cfg = parse_ok(buf)?
+    assert cfg.name is .Some(name) && name == "Qwen4-35B-A3B"
+    assert cfg.block_count == 40
+    assert cfg.context_length == 1048576
+    assert cfg.embedding_length == 2048
+    assert cfg.head_count.len() == 40
+    assert cfg.head_count_kv.len() == 40
+    for i in 0..40 {
+        assert cfg.head_count[i] == 16
+        assert cfg.head_count_kv[i] == 2
+        assert cfg.expert_used_count[i] == 8
+        assert cfg.expert_feed_forward_length[i] == 512
+        if (i + 1) % 4 == 0 {
+            assert !cfg.recurrent_layers[i]
+            assert cfg.compress_ratios[i] == 4
+        } else {
+            assert cfg.recurrent_layers[i]
+            assert cfg.compress_ratios[i] == 0
+        }
+    }
+    assert cfg.key_length == 256
+    assert cfg.value_length == 256
+    assert cfg.rms_epsilon == 0.000001
+    assert cfg.rope_dimension_count == 64
+    assert cfg.rope_sections[0] == 11
+    assert cfg.rope_sections[1] == 11
+    assert cfg.rope_sections[2] == 10
+    assert cfg.rope_sections[3] == 0
+    assert cfg.rope_freq_base == 10000000.0
+    assert cfg.expert_count == 256
+    assert cfg.expert_shared_feed_forward_length == 512
+    assert cfg.ssm_conv_kernel == 4
+    assert cfg.ssm_state_size == 128
+    assert cfg.ssm_group_count == 16
+    assert cfg.ssm_time_step_rank == 32
+    assert cfg.ssm_inner_size == 4096
+    assert cfg.hc_count == 4
+    assert cfg.hc_low_rank == 256
+    assert cfg.hc_dim == 8192
+    assert cfg.indexer_head_count == 4
+    assert cfg.indexer_key_length == 128
+    assert cfg.indexer_top_k == 2048
+    assert cfg.indexer_compress_ratio == 4
+    assert cfg.full_attention_interval == 4
+    assert cfg.ple.enabled
+    assert cfg.ple.layer == 1
+    assert cfg.ple.ngram_size == 3
+    assert cfg.ple.heads_per_ngram == 8
+    assert cfg.ple.n_heads == 16
+    assert cfg.ple.conv_kernel == 4
+    assert cfg.ple.eos_token_id == 248044
+    assert cfg.ple.image_token_id is .Some(id) && id == 248056
+    assert cfg.ple.embd_token == 248056
+    assert cfg.ple.head_dim == 128
+    assert cfg.ple.layer_multipliers.len() == 3
+    assert cfg.ple.layer_multipliers[0] == 23703573157769
+    assert cfg.ple.layer_multipliers[1] == 20109073645365
+    assert cfg.ple.layer_multipliers[2] == 8052911324071
+    let offsets = measured_offsets()
+    let vocabs = measured_vocabs()
+    assert cfg.ple.head_offsets.len() == 16
+    assert cfg.ple.head_vocab_sizes.len() == 16
+    let table_rows: u64 = 0
+    for i in 0..16 {
+        assert cfg.ple.head_offsets[i] == offsets[i]
+        assert cfg.ple.head_vocab_sizes[i] == vocabs[i]
+        let end = offsets[i] + vocabs[i]
+        if end > table_rows {
+            table_rows = end
+        }
+    }
+    assert cfg.ple.table_rows == table_rows
+    assert cfg.ple.table_rows == 160003086
+}
+
+test "dispatch helpers report architecture layer kind and PLE layer" {
+    let buf = measured_bytes()
+    let parsed = parse_model_config(buf, buf.len())?
+    assert parsed is .Qwen4Exp { config: _ }
+    let cfg = parse_ok(buf)?
+    assert cfg.layer_kind(3) is .Some(.FullAttention)
+    assert cfg.layer_kind(0) is .Some(.Recurrent)
+    assert cfg.layer_kind(40) is .None
+    assert cfg.is_ple_layer(1)
+    assert !cfg.is_ple_layer(0)
+    assert !cfg.is_ple_layer(3)
+}
+
+test "missing general.architecture fails MissingArchitecture" {
+    let fix = measured_fix()
+    fix.omit_arch = true
+    let err = expect_error(build_fix(fix))
+    assert err is .MissingArchitecture
+}
+
+test "unsupported and mistyped architecture fail before qwen4exp keys" {
+    let llama = measured_fix()
+    llama.arch = "llama"
+    let err = expect_error(build_fix(llama))
+    assert err is .UnsupportedArchitecture { architecture } && architecture == "llama"
+    let typed = measured_fix()
+    typed.arch_u32 = true
+    let typed_err = expect_error(build_fix(typed))
+    assert typed_err is .WrongType { key, found } && key == "general.architecture" && found == .Uint32
+}
+
+test "each required key removed fails MissingKey" {
+    for key in required_keys() {
+        let fix = measured_fix()
+        fix.skip = key.clone()
+        let err = expect_error(build_fix(fix))
+        assert err is .MissingKey { key: found } && found == key
+    }
+}
+
+test "wrong KV types fail WrongType" {
+    let block = measured_fix()
+    block.block_count_as_str = true
+    let block_err = expect_error(build_fix(block))
+    assert block_err is .WrongType { key, found } && key == "qwen4exp.block_count" && found == .String
+    let rms = measured_fix()
+    rms.rms_as_u32 = true
+    let rms_err = expect_error(build_fix(rms))
+    assert rms_err is .WrongType { key, found: _ } && key == "qwen4exp.attention.layer_norm_rms_epsilon"
+    let recurrent = measured_fix()
+    recurrent.recurrent_as_i32 = true
+    let recurrent_err = expect_error(build_fix(recurrent))
+    assert recurrent_err is .WrongType { key, found } && key == "qwen4exp.attention.recurrent_layers" && found == .Int32
+    let multipliers = measured_fix()
+    multipliers.multipliers_as_i32 = true
+    let multipliers_err = expect_error(build_fix(multipliers))
+    assert multipliers_err is .WrongType { key, found } && key == "qwen4exp.ple.layer_multipliers" && found == .Int32
+    let rope = measured_fix()
+    rope.rope_sections_f32 = true
+    let rope_err = expect_error(build_fix(rope))
+    assert rope_err is .WrongType { key, found } && key == "qwen4exp.rope.dimension_sections" && found == .Float32
+}
+
+test "wrong array lengths fail WrongArrayLength" {
+    let recurrent = measured_fix()
+    recurrent.recurrent = prefix_bool(measured_recurrent(), 39)
+    let recurrent_err = expect_error(build_fix(recurrent))
+    assert recurrent_err is .WrongArrayLength { key, expected, found } && key == "qwen4exp.attention.recurrent_layers" && expected == 40 && found == 39
+    let compress = measured_fix()
+    let long_compress = measured_compress()
+    long_compress.push(0)
+    compress.compress = long_compress
+    let compress_err = expect_error(build_fix(compress))
+    assert compress_err is .WrongArrayLength { key, expected, found } && key == "qwen4exp.attention.compress_ratios" && expected == 40 && found == 41
+    let rope = measured_fix()
+    rope.rope_sections = [11, 11, 10]
+    let rope_err = expect_error(build_fix(rope))
+    assert rope_err is .WrongArrayLength { key, expected, found } && key == "qwen4exp.rope.dimension_sections" && expected == 4 && found == 3
+    let heads = measured_fix()
+    heads.head_count_array_len = 39
+    let heads_err = expect_error(build_fix(heads))
+    assert heads_err is .WrongArrayLength { key, expected, found } && key == "qwen4exp.attention.head_count" && expected == 40 && found == 39
+}
+
+priv fn prefix_bool(values: Vec<bool>, n: u64) -> Vec<bool> {
+    values.slice(0, n)
+}
+
+test "per-layer arrays broadcast to the same vectors as scalars" {
+    let scalar = parse_ok(measured_bytes())?
+    let fix = measured_fix()
+    fix.head_count_array_len = 40
+    fix.head_count_kv_array_len = 40
+    fix.expert_used_array = true
+    fix.expert_ff_array = true
+    let array_cfg = parse_ok(build_fix(fix))?
+    assert array_cfg.head_count == scalar.head_count
+    assert array_cfg.head_count_kv == scalar.head_count_kv
+    assert array_cfg.expert_used_count == scalar.expert_used_count
+    assert array_cfg.expert_feed_forward_length == scalar.expert_feed_forward_length
+}
+
+test "optional keys use llama.cpp defaults" {
+    let no_freq = measured_fix()
+    no_freq.omit_freq_base = true
+    let freq_cfg = parse_ok(build_fix(no_freq))?
+    assert freq_cfg.rope_freq_base == 10000.0
+    let no_recurrent = measured_fix()
+    no_recurrent.omit_recurrent = true
+    let derived = parse_ok(build_fix(no_recurrent))?
+    for i in 0..40 {
+        assert derived.recurrent_layers[i] == ((i + 1) % 4 != 0)
+    }
+    let no_interval = measured_fix()
+    no_interval.omit_recurrent = true
+    no_interval.omit_interval = true
+    let default_interval = parse_ok(build_fix(no_interval))?
+    assert default_interval.full_attention_interval == 4
+    for i in 0..40 {
+        assert default_interval.recurrent_layers[i] == ((i + 1) % 4 != 0)
+    }
+    let no_compress = measured_fix()
+    no_compress.omit_compress = true
+    let compress_cfg = parse_ok(build_fix(no_compress))?
+    assert compress_cfg.indexer_compress_ratio == 0
+    for i in 0..40 {
+        assert compress_cfg.compress_ratios[i] == 0
+    }
+    let no_ple = measured_fix()
+    no_ple.omit_ple_layers = true
+    let ple_cfg = parse_ok(build_fix(no_ple))?
+    assert !ple_cfg.ple.enabled
+    assert ple_cfg.ple.layer == 0
+    assert ple_cfg.ple.n_heads == 0
+    assert ple_cfg.ple.layer_multipliers.len() == 0
+    let no_image = measured_fix()
+    no_image.omit_image = true
+    let image_cfg = parse_ok(build_fix(no_image))?
+    assert image_cfg.ple.image_token_id is .None
+    assert image_cfg.ple.embd_token == image_cfg.ple.eos_token_id
+    let no_name = measured_fix()
+    no_name.omit_name = true
+    let name_cfg = parse_ok(build_fix(no_name))?
+    assert name_cfg.name is .None
+}
+
+test "out of range hparams fail OutOfRange" {
+    let block = measured_fix()
+    block.block_count = 0
+    let block_err = expect_error(build_fix(block))
+    assert block_err is .OutOfRange { key } && key == "qwen4exp.block_count"
+    let kv = measured_fix()
+    kv.head_count_kv = 0
+    let kv_err = expect_error(build_fix(kv))
+    assert kv_err is .OutOfRange { key } && key == "qwen4exp.attention.head_count_kv"
+    let used = measured_fix()
+    used.expert_used = 257
+    let used_err = expect_error(build_fix(used))
+    assert used_err is .OutOfRange { key } && key == "qwen4exp.expert_used_count"
+    let state = measured_fix()
+    state.ssm_state = 0
+    let state_err = expect_error(build_fix(state))
+    assert state_err is .OutOfRange { key } && key == "qwen4exp.ssm.state_size"
+    let hc = measured_fix()
+    hc.hc_count = 1
+    let hc_err = expect_error(build_fix(hc))
+    assert hc_err is .OutOfRange { key } && key == "qwen4exp.hyper_connection.count"
+    let topk = measured_fix()
+    topk.indexer_top_k = 0
+    let topk_err = expect_error(build_fix(topk))
+    assert topk_err is .OutOfRange { key } && key == "qwen4exp.attention.indexer.top_k"
+    let interval = measured_fix()
+    interval.interval = 0
+    interval.omit_recurrent = true
+    let interval_err = expect_error(build_fix(interval))
+    assert interval_err is .OutOfRange { key } && key == "qwen4exp.full_attention_interval"
+    let rms = measured_fix()
+    rms.rms_epsilon = 0.0
+    let rms_err = expect_error(build_fix(rms))
+    assert rms_err is .OutOfRange { key } && key == "qwen4exp.attention.layer_norm_rms_epsilon"
+    let compress = measured_fix()
+    let neg = measured_compress()
+    neg[3] = -1
+    compress.compress = neg
+    let compress_err = expect_error(build_fix(compress))
+    assert compress_err is .OutOfRange { key } && key == "qwen4exp.attention.compress_ratios"
+}
+
+test "cross-field invariants fail Invariant with the breaking key" {
+    let heads = measured_fix()
+    heads.head_count_kv = 3
+    let heads_err = expect_error(build_fix(heads))
+    assert heads_err is .Invariant { key } && key == "qwen4exp.attention.head_count_kv"
+    let inner = measured_fix()
+    inner.ssm_inner = 4095
+    let inner_err = expect_error(build_fix(inner))
+    assert inner_err is .Invariant { key } && key == "qwen4exp.ssm.inner_size"
+    let rope = measured_fix()
+    rope.rope_sections = [11, 11, 10, 1]
+    let rope_err = expect_error(build_fix(rope))
+    assert rope_err is .Invariant { key } && key == "qwen4exp.rope.dimension_sections"
+    let mixed = measured_fix()
+    let mixed_ratios = measured_compress()
+    mixed_ratios[7] = 8
+    mixed.compress = mixed_ratios
+    let mixed_err = expect_error(build_fix(mixed))
+    assert mixed_err is .Invariant { key } && key == "qwen4exp.attention.compress_ratios"
+    let ratio1 = measured_fix()
+    let ones = measured_compress()
+    for i in 0..40 {
+        if ones[i] != 0 {
+            ones[i] = 1
+        }
+    }
+    ratio1.compress = ones
+    let ratio1_err = expect_error(build_fix(ratio1))
+    assert ratio1_err is .Invariant { key } && key == "qwen4exp.attention.compress_ratios"
+    let topk = measured_fix()
+    let threes = measured_compress()
+    for i in 0..40 {
+        if threes[i] != 0 {
+            threes[i] = 3
+        }
+    }
+    topk.compress = threes
+    let topk_err = expect_error(build_fix(topk))
+    assert topk_err is .Invariant { key } && key == "qwen4exp.attention.compress_ratios"
+    let two_ple = measured_fix()
+    two_ple.ple_layers = [1, 2]
+    let two_ple_err = expect_error(build_fix(two_ple))
+    assert two_ple_err is .Invariant { key } && key == "qwen4exp.ple.layers"
+    let full_ple = measured_fix()
+    full_ple.ple_layers = [3]
+    let full_ple_err = expect_error(build_fix(full_ple))
+    assert full_ple_err is .Invariant { key } && key == "qwen4exp.ple.layers"
+    let oob_ple = measured_fix()
+    oob_ple.ple_layers = [40]
+    let oob_ple_err = expect_error(build_fix(oob_ple))
+    assert oob_ple_err is .Invariant { key } && key == "qwen4exp.ple.layers"
+    let ngram1 = measured_fix()
+    ngram1.ngram_size = 1
+    let ngram1_err = expect_error(build_fix(ngram1))
+    assert ngram1_err is .Invariant { key } && key == "qwen4exp.ple.ngram_size"
+    let ngram9 = measured_fix()
+    ngram9.ngram_size = 9
+    let ngram9_err = expect_error(build_fix(ngram9))
+    assert ngram9_err is .Invariant { key } && key == "qwen4exp.ple.ngram_size"
+    let heads0 = measured_fix()
+    heads0.heads_per_ngram = 0
+    let heads0_err = expect_error(build_fix(heads0))
+    assert heads0_err is .Invariant { key } && key == "qwen4exp.ple.heads_per_ngram"
+    let zero_vocab = measured_fix()
+    let vocabs = measured_vocabs()
+    vocabs[0] = 0
+    zero_vocab.vocabs = vocabs
+    let zero_vocab_err = expect_error(build_fix(zero_vocab))
+    assert zero_vocab_err is .Invariant { key } && key == "qwen4exp.ple.head_vocab_sizes"
+    let overlap = measured_fix()
+    let offsets = measured_offsets()
+    offsets[1] = 1
+    overlap.offsets = offsets
+    let overlap_err = expect_error(build_fix(overlap))
+    assert overlap_err is .Invariant { key } && key == "qwen4exp.ple.head_offsets"
+    let wide = measured_fix()
+    let wide_off = measured_offsets()
+    wide_off[0] = 2147483647
+    wide.offsets = wide_off
+    let wide_err = expect_error(build_fix(wide))
+    assert wide_err is .Invariant { key } && key == "qwen4exp.ple.head_offsets"
+    let short_mult = measured_fix()
+    short_mult.multipliers = [23703573157769, 20109073645365]
+    let short_mult_err = expect_error(build_fix(short_mult))
+    assert short_mult_err is .Invariant { key } && key == "qwen4exp.ple.layer_multipliers"
+}
+
+test "truncated KV fixture fails BadGguf" {
+    let buf = measured_bytes()
+    let cut = prefix_of(buf, 64)
+    let err = expect_error(cut)
+    assert err is .BadGguf { status: _ }
+}
+
+test "read_model_config matches parse_model_config and missing path fails Io" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemoptx-config")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("qwen4exp.gguf")?
+        let buf = measured_bytes()
+        std.sys.Fs.write(path, buf)?
+        let from_disk = read_model_config(path)?
+        let from_buf = parse_model_config(buf, buf.len())?
+        assert from_disk == from_buf
+        let missing = dir.join("missing.gguf")?
+        let io = try {
+            read_model_config(missing)?
+            false
+        } catch {
+            ConfigError.Io => true,
+            ConfigError.BadGguf { status: _ } => false,
+            ConfigError.MissingArchitecture => false,
+            ConfigError.UnsupportedArchitecture { architecture: _ } => false,
+            ConfigError.MissingKey { key: _ } => false,
+            ConfigError.WrongType { key: _, found: _ } => false,
+            ConfigError.WrongArrayLength { key: _, expected: _, found: _ } => false,
+            ConfigError.OutOfRange { key: _ } => false,
+            ConfigError.Invariant { key: _ } => false,
+            ConfigError.HeaderTooLarge { header_bytes: _ } => false,
+        }
+        assert io
+        let hb = read_gguf_header_bytes(path)?
+        let header = read_gguf_header(path)?
+        assert hb.header == header
+        let inspected = gguf.inspect(hb.bytes, hb.header.file_size)
+        assert inspected.status == .Ok
+    }
+}

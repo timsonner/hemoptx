@@ -1,0 +1,834 @@
+namespace hemoptx
+
+@derive(Copy, Eq, Show)
+pub enum Architecture {
+    Qwen4Exp
+}
+
+@derive(Copy, Eq, Show)
+pub enum LayerKind {
+    Recurrent
+    FullAttention
+}
+
+@derive(Eq, Show)
+pub struct PleConfig {
+    pub enabled: bool
+    pub layer: u32
+    pub ngram_size: u32
+    pub heads_per_ngram: u32
+    pub n_heads: u32
+    pub conv_kernel: u32
+    pub eos_token_id: u32
+    pub image_token_id: Option<u32>
+    pub embd_token: u32
+    pub head_dim: u32
+    pub layer_multipliers: Vec<u64>
+    pub head_offsets: Vec<u64>
+    pub head_vocab_sizes: Vec<u64>
+    pub table_rows: u64
+}
+
+@derive(Eq, Show)
+pub struct Qwen4ExpConfig {
+    pub name: Option<str>
+    pub block_count: u32
+    pub context_length: u32
+    pub embedding_length: u32
+    pub head_count: Vec<u32>
+    pub head_count_kv: Vec<u32>
+    pub key_length: u32
+    pub value_length: u32
+    pub rms_epsilon: f32
+    pub rope_dimension_count: u32
+    pub rope_sections: [u32; 4]
+    pub rope_freq_base: f32
+    pub expert_count: u32
+    pub expert_used_count: Vec<u32>
+    pub expert_feed_forward_length: Vec<u32>
+    pub expert_shared_feed_forward_length: u32
+    pub ssm_conv_kernel: u32
+    pub ssm_state_size: u32
+    pub ssm_group_count: u32
+    pub ssm_time_step_rank: u32
+    pub ssm_inner_size: u32
+    pub hc_count: u32
+    pub hc_low_rank: u32
+    pub hc_dim: u32
+    pub indexer_head_count: u32
+    pub indexer_key_length: u32
+    pub indexer_top_k: u32
+    pub compress_ratios: Vec<u32>
+    pub indexer_compress_ratio: u32
+    pub full_attention_interval: u32
+    pub recurrent_layers: Vec<bool>
+    pub ple: PleConfig
+}
+
+@derive(Eq, Show)
+pub enum ModelConfig {
+    Qwen4Exp { config: Qwen4ExpConfig }
+}
+
+@derive(Eq, Show)
+pub enum ConfigError {
+    Io
+    BadGguf { status: gguf.Status }
+    MissingArchitecture
+    UnsupportedArchitecture { architecture: str }
+    MissingKey { key: str }
+    WrongType { key: str, found: gguf.ValueType }
+    WrongArrayLength { key: str, expected: u64, found: u64 }
+    OutOfRange { key: str }
+    Invariant { key: str }
+    HeaderTooLarge { header_bytes: u64 }
+}
+
+priv const MAX_LAYERS: u32 = 1024
+priv const MAX_EXPERTS: u32 = 1024
+priv const MAX_PLE_NGRAM: u32 = 8
+priv const MAX_PLE_HEADS: u32 = 64
+priv const I32_MAX_U64: u64 = 2147483647
+priv const DEFAULT_ROPE_FREQ_BASE: f32 = 10000.0
+priv const DEFAULT_FULL_ATTENTION_INTERVAL: u32 = 4
+
+pub fn Architecture.name(arch: Architecture) -> str {
+    match arch {
+        .Qwen4Exp => "qwen4exp",
+    }
+}
+
+pub fn Qwen4ExpConfig.layer_kind(cfg: Qwen4ExpConfig, layer: u32) -> Option<LayerKind> {
+    if layer >= cfg.block_count {
+        return .None
+    }
+    if cfg.recurrent_layers[layer.to_u64()] {
+        .Some(.Recurrent)
+    } else {
+        .Some(.FullAttention)
+    }
+}
+
+pub fn Qwen4ExpConfig.is_ple_layer(cfg: Qwen4ExpConfig, layer: u32) -> bool {
+    cfg.ple.enabled && cfg.ple.layer == layer
+}
+
+priv fn empty_ple() -> PleConfig {
+    PleConfig {
+        enabled: false,
+        layer: 0,
+        ngram_size: 0,
+        heads_per_ngram: 0,
+        n_heads: 0,
+        conv_kernel: 0,
+        eos_token_id: 0,
+        image_token_id: .None,
+        embd_token: 0,
+        head_dim: 0,
+        layer_multipliers: [],
+        head_offsets: [],
+        head_vocab_sizes: [],
+        table_rows: 0,
+    }
+}
+
+priv fn arch_key(arch: str, suffix: str) -> str {
+    "${arch}.${suffix}"
+}
+
+priv fn fail_truncated() -> ConfigError {
+    ConfigError.BadGguf { status: .TruncatedFile }
+}
+
+priv fn need_bytes(buf: [u8], at: u64, width: u64) fails { ConfigError } {
+    if at > buf.len() || width > buf.len() - at {
+        fail fail_truncated()
+    }
+}
+
+priv fn kv_entry(buf: [u8], key: str) -> gguf.KvEntry fails { ConfigError } {
+    let .Some(entry) = gguf.find_kv(buf, key) else {
+        fail .MissingKey { key: key.clone() }
+    }
+    entry
+}
+
+priv fn kv_present(buf: [u8], key: str) -> bool {
+    gguf.find_kv(buf, key) is .Some(_)
+}
+
+priv fn read_u32_entry(buf: [u8], key: str, entry: gguf.KvEntry) -> u32 fails { ConfigError } {
+    match entry.value_type {
+        .Uint32 => {
+            need_bytes(buf, entry.value_offset, 4)?
+            std.bytes.load_u32_le(buf, entry.value_offset)
+        },
+        .Int32 => {
+            need_bytes(buf, entry.value_offset, 4)?
+            let raw = std.bytes.load_i32_le(buf, entry.value_offset)
+            if raw < 0 {
+                fail .OutOfRange { key: key.clone() }
+            }
+            raw.to_u32()
+        },
+        .Uint64 => {
+            need_bytes(buf, entry.value_offset, 8)?
+            let raw = std.bytes.load_u64_le(buf, entry.value_offset)
+            if raw > std.u32.MAX.to_u64() {
+                fail .OutOfRange { key: key.clone() }
+            }
+            raw.to_u32()
+        },
+        .Int64 => {
+            need_bytes(buf, entry.value_offset, 8)?
+            let raw = std.bytes.load_i64_le(buf, entry.value_offset)
+            if raw < 0 || raw.to_u64() > std.u32.MAX.to_u64() {
+                fail .OutOfRange { key: key.clone() }
+            }
+            raw.to_u32()
+        },
+        _ => fail .WrongType { key: key.clone(), found: entry.value_type },
+    }
+}
+
+priv fn read_u32(buf: [u8], key: str) -> u32 fails { ConfigError } {
+    read_u32_entry(buf, key, kv_entry(buf, key)?)?
+}
+
+priv fn read_u32_opt(buf: [u8], key: str, default: u32) -> u32 fails { ConfigError } {
+    let .Some(entry) = gguf.find_kv(buf, key) else {
+        return default
+    }
+    read_u32_entry(buf, key, entry)?
+}
+
+priv fn read_i32_entry(buf: [u8], key: str, entry: gguf.KvEntry) -> i32 fails { ConfigError } {
+    match entry.value_type {
+        .Int32 => {
+            need_bytes(buf, entry.value_offset, 4)?
+            std.bytes.load_i32_le(buf, entry.value_offset)
+        },
+        .Uint32 => {
+            need_bytes(buf, entry.value_offset, 4)?
+            let raw = std.bytes.load_u32_le(buf, entry.value_offset)
+            if raw > std.i32.MAX.to_u32() {
+                fail .OutOfRange { key: key.clone() }
+            }
+            raw.to_i32()
+        },
+        .Uint64 => {
+            need_bytes(buf, entry.value_offset, 8)?
+            let raw = std.bytes.load_u64_le(buf, entry.value_offset)
+            if raw > std.i32.MAX.to_u32().to_u64() {
+                fail .OutOfRange { key: key.clone() }
+            }
+            raw.to_i32()
+        },
+        .Int64 => {
+            need_bytes(buf, entry.value_offset, 8)?
+            let raw = std.bytes.load_i64_le(buf, entry.value_offset)
+            if raw < std.i32.MIN.to_i64() || raw > std.i32.MAX.to_i64() {
+                fail .OutOfRange { key: key.clone() }
+            }
+            raw.to_i32()
+        },
+        _ => fail .WrongType { key: key.clone(), found: entry.value_type },
+    }
+}
+
+priv fn read_f32(buf: [u8], key: str) -> f32 fails { ConfigError } {
+    let entry = kv_entry(buf, key)?
+    if entry.value_type != .Float32 {
+        fail .WrongType { key: key.clone(), found: entry.value_type }
+    }
+    need_bytes(buf, entry.value_offset, 4)?
+    std.f32.from_bits(std.bytes.load_u32_le(buf, entry.value_offset))
+}
+
+priv fn read_f32_opt(buf: [u8], key: str, default: f32) -> f32 fails { ConfigError } {
+    let .Some(entry) = gguf.find_kv(buf, key) else {
+        return default
+    }
+    if entry.value_type != .Float32 {
+        fail .WrongType { key: key.clone(), found: entry.value_type }
+    }
+    need_bytes(buf, entry.value_offset, 4)?
+    std.f32.from_bits(std.bytes.load_u32_le(buf, entry.value_offset))
+}
+
+priv fn read_str(buf: [u8], key: str) -> str fails { ConfigError } {
+    let entry = kv_entry(buf, key)?
+    if entry.value_type != .String {
+        fail .WrongType { key: key.clone(), found: entry.value_type }
+    }
+    let .Some(text) = entry.to_str(buf) else {
+        fail fail_truncated()
+    }
+    text
+}
+
+priv fn array_info(buf: [u8], key: str, entry: gguf.KvEntry) -> gguf.ArrayInfo fails { ConfigError } {
+    if entry.value_type != .Array {
+        fail .WrongType { key: key.clone(), found: entry.value_type }
+    }
+    let .Some(info) = entry.as_array_info(buf) else {
+        fail fail_truncated()
+    }
+    info
+}
+
+priv fn array_payload_ok(buf: [u8], info: gguf.ArrayInfo, width: u64) fails { ConfigError } {
+    if info.count == 0 {
+        return
+    }
+    if width == 0 || info.count > std.u64.MAX / width {
+        fail fail_truncated()
+    }
+    need_bytes(buf, info.data_offset, info.count * width)?
+}
+
+priv fn read_u32_array(buf: [u8], key: str) -> Vec<u32> fails { ConfigError } {
+    let entry = kv_entry(buf, key)?
+    let info = array_info(buf, key, entry)?
+    if info.elem_type != .Uint32 && info.elem_type != .Int32 {
+        fail .WrongType { key: key.clone(), found: info.elem_type }
+    }
+    array_payload_ok(buf, info, 4)?
+    let out: Vec<u32> = []
+    for i in 0..info.count {
+        let at = info.data_offset + i * 4
+        if info.elem_type == .Uint32 {
+            out.push(std.bytes.load_u32_le(buf, at))
+        } else {
+            let raw = std.bytes.load_i32_le(buf, at)
+            if raw < 0 {
+                fail .OutOfRange { key: key.clone() }
+            }
+            out.push(raw.to_u32())
+        }
+    }
+    out
+}
+
+priv fn read_i32_array(buf: [u8], key: str) -> Vec<i32> fails { ConfigError } {
+    let entry = kv_entry(buf, key)?
+    let info = array_info(buf, key, entry)?
+    if info.elem_type != .Int32 && info.elem_type != .Uint32 {
+        fail .WrongType { key: key.clone(), found: info.elem_type }
+    }
+    array_payload_ok(buf, info, 4)?
+    let out: Vec<i32> = []
+    for i in 0..info.count {
+        let at = info.data_offset + i * 4
+        if info.elem_type == .Int32 {
+            out.push(std.bytes.load_i32_le(buf, at))
+        } else {
+            let raw = std.bytes.load_u32_le(buf, at)
+            if raw > std.i32.MAX.to_u32() {
+                fail .OutOfRange { key: key.clone() }
+            }
+            out.push(raw.to_i32())
+        }
+    }
+    out
+}
+
+priv fn read_u64_array(buf: [u8], key: str) -> Vec<u64> fails { ConfigError } {
+    let entry = kv_entry(buf, key)?
+    let info = array_info(buf, key, entry)?
+    if info.elem_type != .Uint64 && info.elem_type != .Int64 {
+        fail .WrongType { key: key.clone(), found: info.elem_type }
+    }
+    array_payload_ok(buf, info, 8)?
+    let out: Vec<u64> = []
+    for i in 0..info.count {
+        let at = info.data_offset + i * 8
+        if info.elem_type == .Uint64 {
+            out.push(std.bytes.load_u64_le(buf, at))
+        } else {
+            let raw = std.bytes.load_i64_le(buf, at)
+            if raw < 0 {
+                fail .OutOfRange { key: key.clone() }
+            }
+            out.push(raw.to_u64())
+        }
+    }
+    out
+}
+
+priv fn read_bool_array(buf: [u8], key: str) -> Vec<bool> fails { ConfigError } {
+    let entry = kv_entry(buf, key)?
+    let info = array_info(buf, key, entry)?
+    if info.elem_type != .Bool {
+        fail .WrongType { key: key.clone(), found: info.elem_type }
+    }
+    array_payload_ok(buf, info, 1)?
+    let out: Vec<bool> = []
+    for i in 0..info.count {
+        let b = buf[info.data_offset + i]
+        if b > 1 {
+            fail .WrongType { key: key.clone(), found: .Bool }
+        }
+        out.push(b == 1)
+    }
+    out
+}
+
+priv fn broadcast_u32(value: u32, n: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _ in 0..n.to_u64() {
+        out.push(value)
+    }
+    out
+}
+
+priv fn read_u32_scalar_or_array(buf: [u8], key: str, block_count: u32) -> Vec<u32> fails { ConfigError } {
+    let entry = kv_entry(buf, key)?
+    if entry.value_type == .Array {
+        let values = read_u32_array(buf, key)?
+        if values.len() != block_count.to_u64() {
+            fail .WrongArrayLength { key: key.clone(), expected: block_count.to_u64(), found: values.len() }
+        }
+        values
+    } else {
+        broadcast_u32(read_u32_entry(buf, key, entry)?, block_count)
+    }
+}
+
+priv fn read_u32_scalar_or_array_opt(buf: [u8], key: str, block_count: u32, default: u32) -> Vec<u32> fails { ConfigError } {
+    if !kv_present(buf, key) {
+        return broadcast_u32(default, block_count)
+    }
+    read_u32_scalar_or_array(buf, key, block_count)?
+}
+
+priv fn i32s_to_u32s(key: str, values: Vec<i32>) -> Vec<u32> fails { ConfigError } {
+    let out: Vec<u32> = []
+    for v in values {
+        if v < 0 {
+            fail .OutOfRange { key: key.clone() }
+        }
+        out.push(v.to_u32())
+    }
+    out
+}
+
+priv fn read_i32_scalar_or_array(buf: [u8], key: str, block_count: u32) -> Vec<i32> fails { ConfigError } {
+    let entry = kv_entry(buf, key)?
+    if entry.value_type == .Array {
+        let values = read_i32_array(buf, key)?
+        if values.len() != block_count.to_u64() {
+            fail .WrongArrayLength { key: key.clone(), expected: block_count.to_u64(), found: values.len() }
+        }
+        values
+    } else {
+        let value = read_i32_entry(buf, key, entry)?
+        let out: Vec<i32> = []
+        for _ in 0..block_count.to_u64() {
+            out.push(value)
+        }
+        out
+    }
+}
+
+priv fn prefix_u64(values: Vec<u64>, n: u32) -> Vec<u64> {
+    values.slice(0, n.to_u64())
+}
+
+priv fn derive_recurrent_layers(block_count: u32, interval: u32) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..block_count.to_u64() {
+        out.push((i + 1) % interval.to_u64() != 0)
+    }
+    out
+}
+
+priv fn read_architecture(buf: [u8]) -> str fails { ConfigError } {
+    let .Some(entry) = gguf.find_kv(buf, "general.architecture") else {
+        fail .MissingArchitecture
+    }
+    if entry.value_type != .String {
+        fail .WrongType { key: "general.architecture", found: entry.value_type }
+    }
+    let .Some(text) = entry.to_str(buf) else {
+        fail fail_truncated()
+    }
+    text
+}
+
+priv fn parse_ple(buf: [u8], arch: str, block_count: u32, recurrent_layers: Vec<bool>) -> PleConfig fails { ConfigError } {
+    let layers_key = arch_key(arch, "ple.layers")
+    if !kv_present(buf, layers_key) {
+        return empty_ple()
+    }
+    let layers = read_i32_array(buf, layers_key)?
+    if layers.len() == 0 {
+        return empty_ple()
+    }
+    let ngram_size = read_u32(buf, arch_key(arch, "ple.ngram_size"))?
+    let heads_per_ngram = read_u32(buf, arch_key(arch, "ple.heads_per_ngram"))?
+    let conv_kernel = read_u32(buf, arch_key(arch, "ple.conv_kernel"))?
+    let eos_token_id = read_u32(buf, arch_key(arch, "ple.eos_token_id"))?
+    let image_key = arch_key(arch, "ple.image_token_id")
+    let image_token_id: Option<u32> = if kv_present(buf, image_key) {
+        .Some(read_u32(buf, image_key)?)
+    } else {
+        .None
+    }
+    let head_dim = read_u32(buf, arch_key(arch, "embedding_length_per_layer_input"))?
+    let multipliers_key = arch_key(arch, "ple.layer_multipliers")
+    let offsets_key = arch_key(arch, "ple.head_offsets")
+    let vocab_key = arch_key(arch, "ple.head_vocab_sizes")
+    let layer_multipliers = read_u64_array(buf, multipliers_key)?
+    let head_offsets = read_u64_array(buf, offsets_key)?
+    let head_vocab_sizes = read_u64_array(buf, vocab_key)?
+    if layers.len() != 1 {
+        fail .Invariant { key: layers_key.clone() }
+    }
+    let layer_i = layers[0]
+    if layer_i < 0 || layer_i.to_u32() >= block_count {
+        fail .Invariant { key: layers_key.clone() }
+    }
+    let layer = layer_i.to_u32()
+    if !recurrent_layers[layer.to_u64()] {
+        fail .Invariant { key: layers_key.clone() }
+    }
+    if ngram_size < 2 || ngram_size > MAX_PLE_NGRAM {
+        fail .Invariant { key: arch_key(arch, "ple.ngram_size") }
+    }
+    let n_heads64 = (ngram_size - 1).to_u64() * heads_per_ngram.to_u64()
+    if n_heads64 == 0 || n_heads64 > MAX_PLE_HEADS.to_u64() {
+        fail .Invariant { key: arch_key(arch, "ple.heads_per_ngram") }
+    }
+    let n_heads = n_heads64.to_u32()
+    if conv_kernel == 0 {
+        fail .Invariant { key: arch_key(arch, "ple.conv_kernel") }
+    }
+    if head_dim == 0 {
+        fail .Invariant { key: arch_key(arch, "embedding_length_per_layer_input") }
+    }
+    if layer_multipliers.len() < ngram_size.to_u64() {
+        fail .Invariant { key: multipliers_key.clone() }
+    }
+    if head_offsets.len() < n_heads.to_u64() {
+        fail .Invariant { key: offsets_key.clone() }
+    }
+    if head_vocab_sizes.len() < n_heads.to_u64() {
+        fail .Invariant { key: vocab_key.clone() }
+    }
+    let used_multipliers = prefix_u64(layer_multipliers, ngram_size)
+    let used_offsets = prefix_u64(head_offsets, n_heads)
+    let used_vocabs = prefix_u64(head_vocab_sizes, n_heads)
+    let table_rows: u64 = 0
+    for h in 0..n_heads.to_u64() {
+        let vocab = used_vocabs[h]
+        let offset = used_offsets[h]
+        if vocab == 0 {
+            fail .Invariant { key: vocab_key.clone() }
+        }
+        if offset > I32_MAX_U64 || vocab > I32_MAX_U64 || offset > I32_MAX_U64 - vocab {
+            fail .Invariant { key: offsets_key.clone() }
+        }
+        let end = offset + vocab
+        if end > table_rows {
+            table_rows = end
+        }
+    }
+    for a in 0..n_heads.to_u64() {
+        for b in (a + 1)..n_heads.to_u64() {
+            let a_end = used_offsets[a] + used_vocabs[a]
+            let b_end = used_offsets[b] + used_vocabs[b]
+            if used_offsets[a] < b_end && used_offsets[b] < a_end {
+                fail .Invariant { key: offsets_key.clone() }
+            }
+        }
+    }
+    let embd_token = match image_token_id {
+        .Some(id) if id != 0 => id,
+        _ => eos_token_id,
+    }
+    PleConfig {
+        enabled: true,
+        layer: layer,
+        ngram_size: ngram_size,
+        heads_per_ngram: heads_per_ngram,
+        n_heads: n_heads,
+        conv_kernel: conv_kernel,
+        eos_token_id: eos_token_id,
+        image_token_id: image_token_id,
+        embd_token: embd_token,
+        head_dim: head_dim,
+        layer_multipliers: used_multipliers,
+        head_offsets: used_offsets,
+        head_vocab_sizes: used_vocabs,
+        table_rows: table_rows,
+    }
+}
+
+priv fn parse_qwen4exp(buf: [u8], arch: str) -> Qwen4ExpConfig fails { ConfigError } {
+    let name: Option<str> = if kv_present(buf, "general.name") {
+        .Some(read_str(buf, "general.name")?)
+    } else {
+        .None
+    }
+    let block_count = read_u32(buf, arch_key(arch, "block_count"))?
+    if block_count < 1 || block_count > MAX_LAYERS {
+        fail .OutOfRange { key: arch_key(arch, "block_count") }
+    }
+    let context_length = read_u32(buf, arch_key(arch, "context_length"))?
+    let embedding_length = read_u32(buf, arch_key(arch, "embedding_length"))?
+    let head_count = read_u32_scalar_or_array(buf, arch_key(arch, "attention.head_count"), block_count)?
+    let head_count_kv = read_u32_scalar_or_array(buf, arch_key(arch, "attention.head_count_kv"), block_count)?
+    let key_length = read_u32(buf, arch_key(arch, "attention.key_length"))?
+    let value_length = read_u32(buf, arch_key(arch, "attention.value_length"))?
+    let rms_epsilon = read_f32(buf, arch_key(arch, "attention.layer_norm_rms_epsilon"))?
+    let rope_dimension_count = read_u32(buf, arch_key(arch, "rope.dimension_count"))?
+    let rope_sections_key = arch_key(arch, "rope.dimension_sections")
+    let rope_sections_i = read_i32_array(buf, rope_sections_key)?
+    if rope_sections_i.len() != 4 {
+        fail .WrongArrayLength { key: rope_sections_key.clone(), expected: 4, found: rope_sections_i.len() }
+    }
+    let rope_freq_base = read_f32_opt(buf, arch_key(arch, "rope.freq_base"), DEFAULT_ROPE_FREQ_BASE)?
+    let expert_count = read_u32(buf, arch_key(arch, "expert_count"))?
+    let expert_used_count = read_u32_scalar_or_array(buf, arch_key(arch, "expert_used_count"), block_count)?
+    let expert_feed_forward_length = read_u32_scalar_or_array_opt(buf, arch_key(arch, "expert_feed_forward_length"), block_count, 0)?
+    let expert_shared_feed_forward_length = read_u32_opt(buf, arch_key(arch, "expert_shared_feed_forward_length"), 0)?
+    let ssm_conv_kernel = read_u32(buf, arch_key(arch, "ssm.conv_kernel"))?
+    let ssm_state_size = read_u32(buf, arch_key(arch, "ssm.state_size"))?
+    let ssm_group_count = read_u32(buf, arch_key(arch, "ssm.group_count"))?
+    let ssm_time_step_rank = read_u32(buf, arch_key(arch, "ssm.time_step_rank"))?
+    let ssm_inner_size = read_u32(buf, arch_key(arch, "ssm.inner_size"))?
+    let hc_count = read_u32(buf, arch_key(arch, "hyper_connection.count"))?
+    let hc_low_rank = read_u32(buf, arch_key(arch, "hyper_connection.low_rank"))?
+    let indexer_head_count = read_u32(buf, arch_key(arch, "attention.indexer.head_count"))?
+    let indexer_key_length = read_u32(buf, arch_key(arch, "attention.indexer.key_length"))?
+    let indexer_top_k = read_u32(buf, arch_key(arch, "attention.indexer.top_k"))?
+    let compress_key = arch_key(arch, "attention.compress_ratios")
+    let compress_i = if kv_present(buf, compress_key) {
+        read_i32_scalar_or_array(buf, compress_key, block_count)?
+    } else {
+        let zeros: Vec<i32> = []
+        for _ in 0..block_count.to_u64() {
+            zeros.push(0)
+        }
+        zeros
+    }
+    let interval_key = arch_key(arch, "full_attention_interval")
+    let full_attention_interval = read_u32_opt(buf, interval_key, DEFAULT_FULL_ATTENTION_INTERVAL)?
+    let recurrent_key = arch_key(arch, "attention.recurrent_layers")
+    let recurrent_present = kv_present(buf, recurrent_key)
+    let recurrent_raw = if recurrent_present {
+        read_bool_array(buf, recurrent_key)?
+    } else {
+        []
+    }
+    if recurrent_present && recurrent_raw.len() != block_count.to_u64() {
+        fail .WrongArrayLength { key: recurrent_key.clone(), expected: block_count.to_u64(), found: recurrent_raw.len() }
+    }
+    if context_length == 0 {
+        fail .OutOfRange { key: arch_key(arch, "context_length") }
+    }
+    if embedding_length == 0 {
+        fail .OutOfRange { key: arch_key(arch, "embedding_length") }
+    }
+    for i in 0..block_count.to_u64() {
+        if head_count[i] == 0 {
+            fail .OutOfRange { key: arch_key(arch, "attention.head_count") }
+        }
+        if head_count_kv[i] == 0 {
+            fail .OutOfRange { key: arch_key(arch, "attention.head_count_kv") }
+        }
+    }
+    if key_length == 0 {
+        fail .OutOfRange { key: arch_key(arch, "attention.key_length") }
+    }
+    if value_length == 0 {
+        fail .OutOfRange { key: arch_key(arch, "attention.value_length") }
+    }
+    if rope_dimension_count == 0 || rope_dimension_count > key_length || rope_dimension_count % 2 != 0 {
+        fail .OutOfRange { key: arch_key(arch, "rope.dimension_count") }
+    }
+    if !std.f32.is_finite(rms_epsilon) || !(rms_epsilon > 0.0) {
+        fail .OutOfRange { key: arch_key(arch, "attention.layer_norm_rms_epsilon") }
+    }
+    if !std.f32.is_finite(rope_freq_base) || !(rope_freq_base > 0.0) {
+        fail .OutOfRange { key: arch_key(arch, "rope.freq_base") }
+    }
+    if expert_count > MAX_EXPERTS {
+        fail .OutOfRange { key: arch_key(arch, "expert_count") }
+    }
+    for i in 0..block_count.to_u64() {
+        if expert_used_count[i] > expert_count {
+            fail .OutOfRange { key: arch_key(arch, "expert_used_count") }
+        }
+        if expert_count > 0 && expert_used_count[i] == 0 {
+            fail .OutOfRange { key: arch_key(arch, "expert_used_count") }
+        }
+    }
+    if ssm_conv_kernel == 0 {
+        fail .OutOfRange { key: arch_key(arch, "ssm.conv_kernel") }
+    }
+    if ssm_state_size == 0 {
+        fail .OutOfRange { key: arch_key(arch, "ssm.state_size") }
+    }
+    if ssm_group_count == 0 {
+        fail .OutOfRange { key: arch_key(arch, "ssm.group_count") }
+    }
+    if ssm_time_step_rank == 0 {
+        fail .OutOfRange { key: arch_key(arch, "ssm.time_step_rank") }
+    }
+    if ssm_inner_size == 0 {
+        fail .OutOfRange { key: arch_key(arch, "ssm.inner_size") }
+    }
+    if hc_count <= 1 {
+        fail .OutOfRange { key: arch_key(arch, "hyper_connection.count") }
+    }
+    if hc_low_rank == 0 {
+        fail .OutOfRange { key: arch_key(arch, "hyper_connection.low_rank") }
+    }
+    if indexer_head_count == 0 {
+        fail .OutOfRange { key: arch_key(arch, "attention.indexer.head_count") }
+    }
+    if indexer_key_length == 0 {
+        fail .OutOfRange { key: arch_key(arch, "attention.indexer.key_length") }
+    }
+    if indexer_top_k == 0 {
+        fail .OutOfRange { key: arch_key(arch, "attention.indexer.top_k") }
+    }
+    if full_attention_interval == 0 {
+        fail .OutOfRange { key: interval_key.clone() }
+    }
+    for v in rope_sections_i {
+        if v < 0 {
+            fail .OutOfRange { key: rope_sections_key.clone() }
+        }
+    }
+    let compress_ratios = i32s_to_u32s(compress_key, compress_i)?
+    let recurrent_layers = if recurrent_present {
+        recurrent_raw
+    } else {
+        derive_recurrent_layers(block_count, full_attention_interval)
+    }
+    let rope_sections: [u32; 4] = [
+        rope_sections_i[0].to_u32(),
+        rope_sections_i[1].to_u32(),
+        rope_sections_i[2].to_u32(),
+        rope_sections_i[3].to_u32(),
+    ]
+    for i in 0..block_count.to_u64() {
+        if head_count_kv[i] == 0 || head_count[i] % head_count_kv[i] != 0 {
+            fail .Invariant { key: arch_key(arch, "attention.head_count_kv") }
+        }
+    }
+    if ssm_inner_size.to_u64() != ssm_state_size.to_u64() * ssm_time_step_rank.to_u64() {
+        fail .Invariant { key: arch_key(arch, "ssm.inner_size") }
+    }
+    if ssm_time_step_rank % ssm_group_count != 0 {
+        fail .Invariant { key: arch_key(arch, "ssm.time_step_rank") }
+    }
+    let rope_sum = rope_sections[0].to_u64() + rope_sections[1].to_u64() + rope_sections[2].to_u64() + rope_sections[3].to_u64()
+    if 2 * rope_sum != rope_dimension_count.to_u64() {
+        fail .Invariant { key: rope_sections_key.clone() }
+    }
+    let hc_dim64 = hc_count.to_u64() * embedding_length.to_u64()
+    if hc_dim64 > std.u32.MAX.to_u64() {
+        fail .Invariant { key: arch_key(arch, "hyper_connection.count") }
+    }
+    let hc_dim = hc_dim64.to_u32()
+    let indexer_compress_ratio: u32 = 0
+    for r in compress_ratios {
+        if r == 0 {
+            continue
+        }
+        if indexer_compress_ratio != 0 && r != indexer_compress_ratio {
+            fail .Invariant { key: compress_key.clone() }
+        }
+        indexer_compress_ratio = r
+    }
+    if indexer_compress_ratio == 1 || (indexer_compress_ratio > 0 && indexer_top_k % indexer_compress_ratio != 0) {
+        fail .Invariant { key: compress_key.clone() }
+    }
+    if recurrent_layers.len() != block_count.to_u64() {
+        fail .Invariant { key: recurrent_key.clone() }
+    }
+    if compress_ratios.len() != block_count.to_u64() {
+        fail .Invariant { key: compress_key.clone() }
+    }
+    let ple = parse_ple(buf, arch, block_count, recurrent_layers)?
+    let cfg = Qwen4ExpConfig {
+        name: name,
+        block_count: block_count,
+        context_length: context_length,
+        embedding_length: embedding_length,
+        head_count: head_count,
+        head_count_kv: head_count_kv,
+        key_length: key_length,
+        value_length: value_length,
+        rms_epsilon: rms_epsilon,
+        rope_dimension_count: rope_dimension_count,
+        rope_sections: rope_sections,
+        rope_freq_base: rope_freq_base,
+        expert_count: expert_count,
+        expert_used_count: expert_used_count,
+        expert_feed_forward_length: expert_feed_forward_length,
+        expert_shared_feed_forward_length: expert_shared_feed_forward_length,
+        ssm_conv_kernel: ssm_conv_kernel,
+        ssm_state_size: ssm_state_size,
+        ssm_group_count: ssm_group_count,
+        ssm_time_step_rank: ssm_time_step_rank,
+        ssm_inner_size: ssm_inner_size,
+        hc_count: hc_count,
+        hc_low_rank: hc_low_rank,
+        hc_dim: hc_dim,
+        indexer_head_count: indexer_head_count,
+        indexer_key_length: indexer_key_length,
+        indexer_top_k: indexer_top_k,
+        compress_ratios: compress_ratios,
+        indexer_compress_ratio: indexer_compress_ratio,
+        full_attention_interval: full_attention_interval,
+        recurrent_layers: recurrent_layers,
+        ple: ple,
+    }
+    if cfg.ple.enabled {
+        if !cfg.is_ple_layer(cfg.ple.layer) {
+            fail .Invariant { key: arch_key(arch, "ple.layers") }
+        }
+        if cfg.layer_kind(cfg.ple.layer) != .Some(.Recurrent) {
+            fail .Invariant { key: arch_key(arch, "ple.layers") }
+        }
+    }
+    cfg
+}
+
+pub fn parse_model_config(buf: [u8], file_size: u64) -> ModelConfig fails { ConfigError } {
+    let info = gguf.inspect(buf, file_size)
+    if info.status != .Ok {
+        if gguf.find_kv(buf, "general.architecture") is .Some(entry) && entry.value_type != .String {
+            fail .WrongType { key: "general.architecture", found: entry.value_type }
+        }
+        fail .BadGguf { status: info.status }
+    }
+    let architecture = read_architecture(buf)?
+    if architecture == Architecture.name(.Qwen4Exp) {
+        let config = parse_qwen4exp(buf, architecture)?
+        return ModelConfig.Qwen4Exp { config: config }
+    }
+    fail .UnsupportedArchitecture { architecture: architecture }
+}
+
+priv fn map_load_error(e: LoadError) -> ConfigError {
+    match e {
+        .Io => .Io,
+        .BadGguf { status } => .BadGguf { status: status },
+        .RejectedQuant { ggml_type: _, message: _ } => .BadGguf { status: .BadTensor },
+        .MissingTensor => .BadGguf { status: .BadTensor },
+        .OutOfBounds => .BadGguf { status: .BadTensor },
+    }
+}
+
+pub fn read_model_config(path: str) -> ModelConfig needs { std.sys.Fs } fails { ConfigError } {
+    let hb = read_gguf_header_bytes(path) catch {
+        e => fail map_load_error(e)
+    }
+    parse_model_config(hb.bytes, hb.header.file_size)?
+}
