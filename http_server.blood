@@ -87,6 +87,7 @@ priv const CR: u8 = '\r'
 priv const LF: u8 = '\n'
 priv const SP: u8 = ' '
 priv const HTAB: u8 = '\t'
+priv const MAX_CHUNK_LINE_BYTES: u64 = 64
 
 priv fn default_http_limits() -> HttpLimits {
     HttpLimits {}
@@ -423,14 +424,10 @@ priv fn collect_content_length(headers: [HttpHeader]) -> Option<u64> fails { Htt
     let found: Option<u64> = .None
     for h in headers {
         if header_name_eq(h.name, "Content-Length") {
-            let n = parse_u64_digits(h.value.trim())?
-            if found is .Some(prev) {
-                if prev != n {
-                    fail .BadRequest
-                }
-            } else {
-                found = .Some(n)
+            if found is .Some(_) {
+                fail .BadRequest
             }
+            found = .Some(parse_u64_digits(h.value.trim())?)
         }
     }
     found
@@ -470,17 +467,39 @@ priv fn method_requires_length(method: str) -> bool {
     method == "POST" || method == "PUT" || method == "PATCH"
 }
 
+priv fn max_wire_body_bytes(limits: HttpLimits) -> u64 {
+    limits.max_body_bytes + limits.max_header_bytes
+}
+
+priv fn check_post_header_wire(buf: [u8], body_start: u64, limits: HttpLimits) fails { HttpParseError } {
+    if buf.len() > body_start && buf.len() - body_start > max_wire_body_bytes(limits) {
+        fail .PayloadTooLarge
+    }
+}
+
+priv fn chunk_line_end(buf: [u8], from: u64) -> u64 fails { HttpParseError } {
+    let line_end = find_crlf(buf, from)
+    if line_end == buf.len() {
+        if buf.len() > from && buf.len() - from > MAX_CHUNK_LINE_BYTES {
+            fail .MalformedChunked
+        }
+        fail .UnexpectedEof
+    }
+    if line_end - from > MAX_CHUNK_LINE_BYTES {
+        fail .MalformedChunked
+    }
+    line_end
+}
+
 priv fn parse_chunked_body(buf: [u8], start: u64, limits: HttpLimits) -> (Vec<u8>, u64) fails { HttpParseError } {
+    check_post_header_wire(buf, start, limits)?
     let body: Vec<u8> = []
     let at = start
     loop {
         if at >= buf.len() {
             fail .UnexpectedEof
         }
-        let line_end = find_crlf(buf, at)
-        if line_end == buf.len() {
-            fail .UnexpectedEof
-        }
+        let line_end = chunk_line_end(buf, at)?
         let line = bytes_to_str(buf, at, line_end)?
         let size = parse_chunk_size(line)?
         at = line_end + 2
@@ -489,15 +508,13 @@ priv fn parse_chunked_body(buf: [u8], start: u64, limits: HttpLimits) -> (Vec<u8
                 if at >= buf.len() {
                     fail .UnexpectedEof
                 }
-                let trailer_end = find_crlf(buf, at)
-                if trailer_end == buf.len() {
-                    fail .UnexpectedEof
-                }
+                let trailer_end = chunk_line_end(buf, at)?
                 if trailer_end == at {
                     at += 2
                     return (body, at)
                 }
                 at = trailer_end + 2
+                check_post_header_wire(buf, start, limits)?
                 continue
             }
         }
@@ -515,6 +532,7 @@ priv fn parse_chunked_body(buf: [u8], start: u64, limits: HttpLimits) -> (Vec<u8
             fail .MalformedChunked
         }
         at += 2
+        check_post_header_wire(buf, start, limits)?
         continue
     }
 }
@@ -633,6 +651,7 @@ priv fn request_complete(buf: [u8], limits: HttpLimits) -> bool fails { HttpPars
     }
     let body_start = header_at + 4
     if chunked {
+        check_post_header_wire(buf, body_start, limits)?
         let parsed = try {
             parse_chunked_body(buf, body_start, limits)?
         } catch {
@@ -703,9 +722,19 @@ priv fn read_some(conn: std.os.Fd, mut into: std.bytes.Bytes, limits: HttpLimits
     n
 }
 
+priv fn enforce_read_http_bounds(buf: [u8], limits: HttpLimits) fails { HttpParseError } {
+    let .Some(_) = find_header_end(buf) else {
+        if buf.len() > limits.max_header_bytes + limits.max_request_line_bytes + 4 {
+            fail .HeadersTooLarge
+        }
+        return
+    }
+}
+
 priv fn read_http_request(conn: std.os.Fd, limits: HttpLimits) -> HttpRequest needs { std.os.Libc } fails { HttpParseError, HttpIoError } {
     let buf = std.bytes.Bytes.with_capacity(READ_CHUNK)
     loop {
+        enforce_read_http_bounds(buf.view_of(), limits)?
         let done = request_complete(buf.view_of(), limits)?
         if done {
             return parse_http_request_bytes(buf.view_of(), limits)?

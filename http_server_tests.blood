@@ -114,9 +114,10 @@ test "duplicate conflicting Content-Length fails BadRequest" {
     assert err is .BadRequest
 }
 
-test "identical duplicate Content-Length is accepted" {
-    let req = parse_req("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx")?
-    assert body_text(req) == "x"
+test "identical duplicate Content-Length fails BadRequest" {
+    let err = parse_err("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello")
+    assert err is .BadRequest
+    assert http_parse_error_status(err) == 400
 }
 
 test "Content-Length plus Transfer-Encoding is rejected as smuggling" {
@@ -173,6 +174,15 @@ test "truncated headers and body fail UnexpectedEof" {
 test "malformed chunked encoding fails MalformedChunked" {
     assert parse_err("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n") is .MalformedChunked
     assert parse_err("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n") is .MalformedChunked
+}
+
+test "oversized chunk-size line without CRLF fails MalformedChunked" {
+    let raw = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let err = parse_err(raw)
+    assert err is .MalformedChunked
+    assert http_parse_error_status(err) == 400
+    let short = parse_err("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    assert short is .UnexpectedEof
 }
 
 test "POST without length or chunked fails LengthRequired" {
@@ -387,6 +397,73 @@ test "write_sse_data reports disconnect after the client closes" {
         let listener = bind_http_listener_with("127.0.0.1", 0, limits)?
         defer close_http_listener(move listener)
         assert sse_write_after_client_close(listener, limits)?
+    }
+}
+
+priv fn read_http_request_error(listener: HttpListener, limits: HttpLimits) -> HttpParseError needs { std.os.Libc } fails { HttpIoError } {
+    let conn = accept_one(listener)?
+    defer close_http_conn(move conn)
+    try {
+        read_http_request(conn, limits)?
+        HttpParseError.UnexpectedEof
+    } catch {
+        HttpParseError.BadRequest => HttpParseError.BadRequest,
+        HttpParseError.PayloadTooLarge => HttpParseError.PayloadTooLarge,
+        HttpParseError.HeadersTooLarge => HttpParseError.HeadersTooLarge,
+        HttpParseError.LengthRequired => HttpParseError.LengthRequired,
+        HttpParseError.UnsupportedVersion => HttpParseError.UnsupportedVersion,
+        HttpParseError.MalformedChunked => HttpParseError.MalformedChunked,
+        HttpParseError.UnexpectedEof => HttpParseError.UnexpectedEof,
+        HttpIoError.Bind => fail HttpIoError.Bind,
+        HttpIoError.Accept => fail HttpIoError.Accept,
+        HttpIoError.Read => fail HttpIoError.Read,
+        HttpIoError.Write => fail HttpIoError.Write,
+        HttpIoError.Timeout => fail HttpIoError.Timeout,
+        HttpIoError.Closed => fail HttpIoError.Closed,
+    }
+}
+
+priv fn chunked_wire_overflow_payload(limits: HttpLimits) -> str {
+    let payload = "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"
+    let cap = limits.max_body_bytes + limits.max_header_bytes
+    loop (n: u64 = 0) {
+        if payload.len() > 80 + cap {
+            break
+        }
+        payload.push("X-Pad: abcd\r\n")
+        continue(n + 1)
+    }
+    payload
+}
+
+test "loopback rejects oversized chunk-size line without CRLF" {
+    provide { std.os.Libc } {
+        let limits = default_http_limits()
+        limits.read_timeout_ms = 1000
+        let listener = bind_http_listener_with("127.0.0.1", 0, limits)?
+        defer close_http_listener(move listener)
+        let client = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        defer close_http_conn(move client)
+        std.os.send_all(client, "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")?
+        let err = read_http_request_error(listener, limits)?
+        assert err is .MalformedChunked
+    }
+}
+
+test "loopback rejects chunked stream exceeding post-header wire cap" {
+    provide { std.os.Libc } {
+        let limits = default_http_limits()
+        limits.max_body_bytes = 16
+        limits.max_header_bytes = 64
+        limits.read_timeout_ms = 1000
+        let listener = bind_http_listener_with("127.0.0.1", 0, limits)?
+        defer close_http_listener(move listener)
+        let client = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        defer close_http_conn(move client)
+        std.os.send_all(client, chunked_wire_overflow_payload(limits))?
+        let err = read_http_request_error(listener, limits)?
+        assert err is .PayloadTooLarge
+        assert http_parse_error_status(err) == 413
     }
 }
 
