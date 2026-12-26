@@ -1,7 +1,7 @@
 namespace hemoptx
 
 priv fn usage() -> str {
-    "usage: hemoptx inspect <file.gguf> | emit-ptx | probe | ref-op | gpu-check | forward <file.gguf> --tokens <id,...> [--max-ctx <N>] [--top-k <K>] [--logit-rows <R>] | generate <file.gguf> (--prompt <text> | --tokens <id,...>) [options] | chat <file.gguf> [options]\n"
+    "usage: hemoptx inspect <file.gguf> | emit-ptx | probe | ref-op | gpu-check | forward <file.gguf> --tokens <id,...> [--max-ctx <N>] [--top-k <K>] [--logit-rows <R>] | generate <file.gguf> (--prompt <text> | --tokens <id,...>) [options] | chat <file.gguf> [options] | serve <file.gguf> [--host 127.0.0.1] [--port 8081] [--max-ctx 4096] [--model-id NAME] [--thinking LEVEL]\n"
 }
 
 @derive(Eq, Show)
@@ -2228,7 +2228,7 @@ priv fn cmd_chat(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.mem.A
     exit_code
 }
 
-pub fn main() -> u8 needs { std.sys.Host, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Env, std.os.Libc } {
     provide { std.mem.Arena, Dyn, std.Unsafe } {
         provide { Driver } {
             let args = std.os.args()
@@ -2266,6 +2266,9 @@ pub fn main() -> u8 needs { std.sys.Host, std.sys.Env } {
             }
             if cmd == "chat" {
                 return cmd_chat(args)
+            }
+            if cmd == "serve" {
+                return cmd_serve(args)
             }
             let _ = say(usage())
             1

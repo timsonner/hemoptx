@@ -1,0 +1,152 @@
+namespace hemoptx
+
+priv fn serve_cli_of(args: [str]) -> ServeConfig {
+    parse_serve_cli(args) catch {
+        CliError.BadArgs { message: _ } => ServeConfig {
+            model_path: "",
+            model_id: "",
+            host: "",
+            port: 0,
+            max_ctx: 0,
+            default_thinking: .Off,
+            limits: default_http_limits(),
+        }
+    }
+}
+
+priv fn serve_req(method: str, path: str) -> HttpRequest {
+    HttpRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: "",
+        version: "HTTP/1.1",
+        headers: [],
+        body: [],
+    }
+}
+
+priv fn serve_body(resp: HttpResponse) -> str {
+    std.text.from_utf8_lossy(resp.body)
+}
+
+priv fn serve_header(resp: HttpResponse, name: str) -> Option<str> {
+    header_value_of(resp.headers, name)
+}
+
+test "serve defaults bind loopback 8081 with thinking medium" {
+    let cli = serve_cli_of(["serve", "model.gguf"])
+    assert cli.model_path == "model.gguf"
+    assert cli.model_id == "model"
+    assert cli.host == "127.0.0.1"
+    assert cli.port == 8081
+    assert cli.max_ctx == 4096
+    assert cli.default_thinking == .Medium
+    assert cli.limits.max_body_bytes == 4194304
+}
+
+test "serve accepts host port model-id max-ctx and thinking flags" {
+    let cli = serve_cli_of(["serve", "/models/Qwen.gguf", "--host", "127.0.0.1", "--port", "9090", "--max-ctx", "2048", "--model-id", "custom-id", "--thinking", "high"])
+    assert cli.model_path == "/models/Qwen.gguf"
+    assert cli.model_id == "custom-id"
+    assert cli.host == "127.0.0.1"
+    assert cli.port == 9090
+    assert cli.max_ctx == 2048
+    assert cli.default_thinking == .High
+}
+
+test "serve maps every thinking level" {
+    assert serve_cli_of(["serve", "model.gguf", "--thinking", "off"]).default_thinking == .Off
+    assert serve_cli_of(["serve", "model.gguf", "--thinking", "low"]).default_thinking == .Low
+    assert serve_cli_of(["serve", "model.gguf", "--thinking", "medium"]).default_thinking == .Medium
+    assert serve_cli_of(["serve", "model.gguf", "--thinking", "high"]).default_thinking == .High
+    assert serve_cli_of(["serve", "model.gguf", "--thinking", "xhigh"]).default_thinking == .XHigh
+}
+
+test "serve rejects missing model path" {
+    assert catch_parse_serve(["serve"])
+    assert catch_parse_serve(["serve", "--port", "8081"])
+}
+
+test "serve rejects invalid port and max-ctx" {
+    assert catch_parse_serve(["serve", "model.gguf", "--port", "0"])
+    assert catch_parse_serve(["serve", "model.gguf", "--port", "65536"])
+    assert catch_parse_serve(["serve", "model.gguf", "--port", "nope"])
+    assert catch_parse_serve(["serve", "model.gguf", "--max-ctx", "0"])
+    assert catch_parse_serve(["serve", "model.gguf", "--thinking", "ultra"])
+}
+
+test "serve model id uses gguf basename and general.name fallback" {
+    assert model_id_from_path("dir/Qwen4-35B-A3B-Q4_K_M.gguf") == "Qwen4-35B-A3B-Q4_K_M"
+    assert resolve_model_id("", ".gguf", .Some("Named Model")) == "Named Model"
+    assert resolve_model_id("override", "model.gguf", .Some("Named Model")) == "override"
+    assert resolve_model_id("", "/", .None) == "hemoptx"
+}
+
+test "GET /health returns ok status and model id" {
+    let resp = dispatch_serve_request(serve_req("GET", "/health"), "demo")
+    assert resp.status == 200
+    assert serve_header(resp, "Content-Type") is .Some(v) && v == "application/json"
+    assert serve_body(resp) == "{\"status\":\"ok\",\"model\":\"demo\"}"
+}
+
+test "GET /v1/models returns OpenAI list shape" {
+    let resp = dispatch_serve_request(serve_req("GET", "/v1/models"), "demo")
+    assert resp.status == 200
+    assert serve_header(resp, "Content-Type") is .Some(v) && v == "application/json"
+    assert serve_body(resp) == "{\"object\":\"list\",\"data\":[{\"id\":\"demo\",\"object\":\"model\",\"created\":0,\"owned_by\":\"hemoptx\"}]}"
+}
+
+test "POST /health returns 405 OpenAI error JSON" {
+    let resp = dispatch_serve_request(serve_req("POST", "/health"), "demo")
+    assert resp.status == 405
+    assert serve_header(resp, "Content-Type") is .Some(v) && v == "application/json"
+    assert serve_body(resp) == "{\"error\":{\"message\":\"method not allowed\",\"type\":\"invalid_request_error\",\"code\":405}}"
+}
+
+test "GET /unknown returns 404 OpenAI error JSON" {
+    let resp = dispatch_serve_request(serve_req("GET", "/unknown"), "demo")
+    assert resp.status == 404
+    assert serve_header(resp, "Content-Type") is .Some(v) && v == "application/json"
+    assert serve_body(resp) == "{\"error\":{\"message\":\"unknown path\",\"type\":\"invalid_request_error\",\"code\":404}}"
+}
+
+test "dispatch escapes special characters in model id" {
+    let health = dispatch_serve_request(serve_req("GET", "/health"), "a\"b\\c")
+    assert serve_body(health) == "{\"status\":\"ok\",\"model\":\"a\\\"b\\\\c\"}"
+    let models = dispatch_serve_request(serve_req("GET", "/v1/models"), "a\"b\\c")
+    assert serve_body(models) == "{\"object\":\"list\",\"data\":[{\"id\":\"a\\\"b\\\\c\",\"object\":\"model\",\"created\":0,\"owned_by\":\"hemoptx\"}]}"
+}
+
+test "loopback serves GET /health and GET /v1/models" {
+    provide { std.os.Libc } {
+        let limits = default_http_limits()
+        limits.read_timeout_ms = 2000
+        limits.write_timeout_ms = 2000
+        let listener = bind_http_listener_with("127.0.0.1", 0, limits)?
+        defer close_http_listener(move listener)
+        assert listener.port != 0
+        let client = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        defer close_http_conn(move client)
+        std.os.send_all(client, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        serve_one_dispatch(listener, "smoke-model")?
+        let reply = read_until_close(client)?
+        let text = bytes_text(reply)
+        assert text.starts_with("HTTP/1.1 200 OK\r\n")
+        assert text.contains("Content-Type: application/json\r\n")
+        assert text.ends_with("{\"status\":\"ok\",\"model\":\"smoke-model\"}")
+        let client2 = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        defer close_http_conn(move client2)
+        std.os.send_all(client2, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        serve_one_dispatch(listener, "smoke-model")?
+        let reply2 = read_until_close(client2)?
+        let text2 = bytes_text(reply2)
+        assert text2.starts_with("HTTP/1.1 200 OK\r\n")
+        assert text2.contains("Content-Type: application/json\r\n")
+        assert text2.ends_with("{\"object\":\"list\",\"data\":[{\"id\":\"smoke-model\",\"object\":\"model\",\"created\":0,\"owned_by\":\"hemoptx\"}]}")
+    }
+}
+
+test "usage lists serve" {
+    let text = usage()
+    assert text.contains("serve")
+}

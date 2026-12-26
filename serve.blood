@@ -1,0 +1,469 @@
+namespace hemoptx
+
+@derive(Eq, Show)
+priv struct ServeConfig {
+    model_path: str
+    model_id: str
+    host: str
+    port: u16
+    max_ctx: u32
+    default_thinking: ThinkingLevel
+    limits: HttpLimits
+}
+
+priv const SERVE_DEFAULT_HOST: str = "127.0.0.1"
+priv const SERVE_DEFAULT_PORT: u16 = 8081
+priv const SERVE_DEFAULT_MAX_CTX: u32 = 4096
+priv const SERVE_FALLBACK_MODEL_ID: str = "hemoptx"
+
+priv fn serve_substr(text: str, from: u64, to: u64) -> str {
+    if from >= to || from >= text.len() {
+        return ""
+    }
+    let end = if to > text.len() {
+        text.len()
+    } else {
+        to
+    }
+    let bytes = std.bytes.of_str(text)
+    std.text.from_utf8_lossy(bytes.slice(from, end))
+}
+
+priv fn serve_path_basename(path: str) -> str {
+    let last: u64 = 0
+    let found = false
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            last = i
+            found = true
+        }
+    }
+    if !found {
+        return path.clone()
+    }
+    if last + 1 >= path.len() {
+        return ""
+    }
+    serve_substr(path, last + 1, path.len())
+}
+
+priv fn model_id_from_path(path: str) -> str {
+    let base = serve_path_basename(path)
+    if base.ends_with(".gguf") {
+        if base.len() > 5 {
+            return serve_substr(base, 0, base.len() - 5)
+        }
+        return ""
+    }
+    base
+}
+
+priv fn resolve_model_id(cli_id: str, path: str, name: Option<str>) -> str {
+    if cli_id.len() > 0 {
+        return cli_id.clone()
+    }
+    let from_path = model_id_from_path(path)
+    if from_path.len() > 0 {
+        return from_path
+    }
+    if name is .Some(text) && text.len() > 0 {
+        return text.clone()
+    }
+    SERVE_FALLBACK_MODEL_ID
+}
+
+priv fn default_serve_config(path: str) -> ServeConfig {
+    ServeConfig {
+        model_path: path.clone(),
+        model_id: model_id_from_path(path),
+        host: SERVE_DEFAULT_HOST,
+        port: SERVE_DEFAULT_PORT,
+        max_ctx: SERVE_DEFAULT_MAX_CTX,
+        default_thinking: .Medium,
+        limits: default_http_limits(),
+    }
+}
+
+priv fn parse_port_flag(s: str) -> u16 fails { CliError } {
+    let v = parse_u32_flag(s)?
+    if v == 0 || v > 65535 {
+        fail .BadArgs { message: "invalid --port" }
+    }
+    v.to_u16()
+}
+
+priv fn parse_serve_cli(args: [str]) -> ServeConfig fails { CliError } {
+    if args.len() < 2 {
+        fail .BadArgs { message: "serve requires a model path" }
+    }
+    if args[0] != "serve" {
+        fail .BadArgs { message: "serve requires a model path" }
+    }
+    let path = args[1].clone()
+    if path.len() == 0 || path.starts_with("-") {
+        fail .BadArgs { message: "serve requires a model path" }
+    }
+    let cfg = default_serve_config(path)
+    let saw_host = false
+    let saw_port = false
+    let saw_ctx = false
+    let saw_model_id = false
+    let saw_thinking = false
+    let i: u64 = 2
+    while i < args.len() {
+        let flag = args[i].clone()
+        if i + 1 >= args.len() {
+            fail .BadArgs { message: "missing flag value" }
+        }
+        let val = args[i + 1].clone()
+        if flag == "--host" {
+            if saw_host {
+                fail .BadArgs { message: "duplicate --host" }
+            }
+            if val.len() == 0 {
+                fail .BadArgs { message: "empty --host" }
+            }
+            cfg.host = val
+            saw_host = true
+        } else if flag == "--port" {
+            if saw_port {
+                fail .BadArgs { message: "duplicate --port" }
+            }
+            cfg.port = parse_port_flag(val)?
+            saw_port = true
+        } else if flag == "--max-ctx" {
+            if saw_ctx {
+                fail .BadArgs { message: "duplicate --max-ctx" }
+            }
+            cfg.max_ctx = parse_u32_flag(val)?
+            require_positive_u32(cfg.max_ctx, "--max-ctx must be > 0")?
+            saw_ctx = true
+        } else if flag == "--model-id" {
+            if saw_model_id {
+                fail .BadArgs { message: "duplicate --model-id" }
+            }
+            if val.len() == 0 {
+                fail .BadArgs { message: "empty --model-id" }
+            }
+            cfg.model_id = val
+            saw_model_id = true
+        } else if flag == "--thinking" {
+            if saw_thinking {
+                fail .BadArgs { message: "duplicate --thinking" }
+            }
+            cfg.default_thinking = parse_thinking_level(val)?
+            saw_thinking = true
+        } else {
+            fail .BadArgs { message: "unknown flag" }
+        }
+        i = i + 2
+    }
+    cfg
+}
+
+priv fn catch_parse_serve(args: [str]) -> bool {
+    try {
+        let _ = parse_serve_cli(args)?
+        false
+    } catch {
+        CliError.BadArgs { message: _ } => true,
+    }
+}
+
+priv fn serve_json_text(move out: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn health_json(model_id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"ok\",\"model\":")
+    json_escape_into(mut out, model_id)
+    out.push_str("}")
+    serve_json_text(move out)
+}
+
+priv fn models_json(model_id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"object\":\"list\",\"data\":[{\"id\":")
+    json_escape_into(mut out, model_id)
+    out.push_str(",\"object\":\"model\",\"created\":0,\"owned_by\":\"hemoptx\"}]}")
+    serve_json_text(move out)
+}
+
+priv fn serve_routes() -> Vec<Route> {
+    let routes: Vec<Route> = []
+    routes.push(Route { method: "GET", path: "/health" })
+    routes.push(Route { method: "GET", path: "/v1/models" })
+    routes
+}
+
+priv fn dispatch_serve_request(req: HttpRequest, model_id: str) -> HttpResponse {
+    match route_request(serve_routes(), req) {
+        .Found { index } => {
+            if index == 0 {
+                response_json(200, health_json(model_id))
+            } else {
+                response_json(200, models_json(model_id))
+            }
+        },
+        .MethodNotAllowed => response_error(405, "invalid_request_error", "method not allowed"),
+        .NotFound => response_error(404, "invalid_request_error", "unknown path"),
+    }
+}
+
+priv fn write_serve_parse_error(conn: std.os.Fd, err: HttpParseError, limits: HttpLimits) needs { std.os.Libc } fails { HttpIoError } {
+    let status = http_parse_error_status(err)
+    write_http_response(conn, response_error(status, "invalid_request_error", "bad request"), limits)?
+}
+
+priv fn serve_one_dispatch(listener: HttpListener, model_id: str) needs { std.os.Libc } fails { HttpIoError } {
+    let conn = accept_one(listener)?
+    defer close_http_conn(move conn)
+    let req = try {
+        read_http_request(conn, listener.limits)?
+    } catch {
+        HttpParseError.UnexpectedEof => return,
+        HttpParseError.BadRequest => {
+            write_serve_parse_error(conn, .BadRequest, listener.limits)?
+            return
+        },
+        HttpParseError.PayloadTooLarge => {
+            write_serve_parse_error(conn, .PayloadTooLarge, listener.limits)?
+            return
+        },
+        HttpParseError.HeadersTooLarge => {
+            write_serve_parse_error(conn, .HeadersTooLarge, listener.limits)?
+            return
+        },
+        HttpParseError.LengthRequired => {
+            write_serve_parse_error(conn, .LengthRequired, listener.limits)?
+            return
+        },
+        HttpParseError.UnsupportedVersion => {
+            write_serve_parse_error(conn, .UnsupportedVersion, listener.limits)?
+            return
+        },
+        HttpParseError.MalformedChunked => {
+            write_serve_parse_error(conn, .MalformedChunked, listener.limits)?
+            return
+        },
+        HttpIoError.Timeout => return,
+        HttpIoError.Closed => return,
+        HttpIoError.Read => return,
+        HttpIoError.Write => fail .Write,
+        HttpIoError.Bind => fail .Bind,
+        HttpIoError.Accept => fail .Accept,
+    }
+    write_http_response(conn, dispatch_serve_request(req, model_id), listener.limits)?
+}
+
+priv fn serve_loop_continue(listener: HttpListener, model_id: str) -> bool needs { std.os.Libc } {
+    try {
+        serve_one_dispatch(listener, model_id)?
+        true
+    } catch {
+        HttpIoError.Timeout => true,
+        HttpIoError.Closed => true,
+        HttpIoError.Read => true,
+        HttpIoError.Write => true,
+        HttpIoError.Bind => false,
+        HttpIoError.Accept => false,
+    }
+}
+
+priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+    let cfg = try {
+        match read_model_config(cli.model_path)? {
+            .Qwen4Exp { config } => config,
+        }
+    } catch {
+        e => {
+            let _ = say_config_error(e)
+            return 1
+        }
+    }
+    if cli.max_ctx > cfg.context_length {
+        let _ = say("max_ctx ${cli.max_ctx} exceeds context_length ${cfg.context_length}\n")
+        return 1
+    }
+    let meta = try {
+        load_tokenizer_meta(cli.model_path)?
+    } catch {
+        e => {
+            let _ = say_tokenizer_error(e)
+            return 1
+        }
+    }
+    let index = build_tokenizer_index(meta)
+    if index.meta.tokens.len() == 0 {
+        let _ = say("empty tokenizer\n")
+        return 1
+    }
+    let model_id = resolve_model_id(cli.model_id, cli.model_path, cfg.name)
+    if require_cuda_ready() != 0 {
+        return 1
+    }
+    let session = try {
+        open_session()?
+    } catch {
+        e => {
+            let _ = say_cuda_error(e)
+            return 1
+        }
+    }
+    let k = try {
+        load_layer_kernels(session)?
+    } catch {
+        e => {
+            unload_forward(session, 0)
+            let _ = say_forward_error(e)
+            return 1
+        }
+    }
+    let pk = try {
+        load_ple_kernels(session, k.module)?
+    } catch {
+        e => {
+            unload_forward(session, k.module)
+            let _ = say_forward_error(e)
+            return 1
+        }
+    }
+    let ak = try {
+        load_attn_kernels(session, k.module)?
+    } catch {
+        e => {
+            unload_forward(session, k.module)
+            let _ = say_forward_error(e)
+            return 1
+        }
+    }
+    let weights = try {
+        load_qwen4_weights(session, cli.model_path, cfg)?
+    } catch {
+        e => {
+            unload_forward(session, k.module)
+            let _ = say_weights_error(e)
+            return 1
+        }
+    }
+    let fd = try {
+        std.sys.Fs.open(cli.model_path, .Read) catch {
+            std.sys.IoError { .. } => fail LoadError.Io
+        }
+    } catch {
+        LoadError.Io => {
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.model_path}\n")
+            return 1
+        },
+        LoadError.BadGguf { status: _ } => {
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.model_path}\n")
+            return 1
+        },
+        LoadError.RejectedQuant { ggml_type: _, message: _ } => {
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.model_path}\n")
+            return 1
+        },
+        LoadError.MissingTensor => {
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.model_path}\n")
+            return 1
+        },
+        LoadError.OutOfBounds => {
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.model_path}\n")
+            return 1
+        },
+    }
+    let listener = try {
+        bind_http_listener_with(cli.host, cli.port, cli.limits)?
+    } catch {
+        HttpIoError.Bind => {
+            std.sys.Fs.close_quiet(move fd)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to bind ${cli.host}:${cli.port}\n")
+            return 1
+        },
+        HttpIoError.Accept => {
+            std.sys.Fs.close_quiet(move fd)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to bind ${cli.host}:${cli.port}\n")
+            return 1
+        },
+        HttpIoError.Read => {
+            std.sys.Fs.close_quiet(move fd)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to bind ${cli.host}:${cli.port}\n")
+            return 1
+        },
+        HttpIoError.Write => {
+            std.sys.Fs.close_quiet(move fd)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to bind ${cli.host}:${cli.port}\n")
+            return 1
+        },
+        HttpIoError.Timeout => {
+            std.sys.Fs.close_quiet(move fd)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to bind ${cli.host}:${cli.port}\n")
+            return 1
+        },
+        HttpIoError.Closed => {
+            std.sys.Fs.close_quiet(move fd)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to bind ${cli.host}:${cli.port}\n")
+            return 1
+        },
+    }
+    if k.module == 0 || pk.bf16_matvec == 0 || ak.imrope == 0 {
+        close_http_listener(move listener)
+        std.sys.Fs.close_quiet(move fd)
+        free_qwen4_weights(session, mut weights)
+        unload_forward(session, k.module)
+        let _ = say("failed to load kernels\n")
+        return 1
+    }
+    if say("serving $model_id on ${listener.host}:${listener.port}\n") != 0 {
+        close_http_listener(move listener)
+        std.sys.Fs.close_quiet(move fd)
+        free_qwen4_weights(session, mut weights)
+        unload_forward(session, k.module)
+        return 1
+    }
+    let running = true
+    while running {
+        if !serve_loop_continue(listener, model_id) {
+            running = false
+        }
+    }
+    close_http_listener(move listener)
+    std.sys.Fs.close_quiet(move fd)
+    free_qwen4_weights(session, mut weights)
+    unload_forward(session, k.module)
+    1
+}
+
+priv fn cmd_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+    let cli = try {
+        parse_serve_cli(args)?
+    } catch {
+        e => {
+            return say_cli_error(e)
+        }
+    }
+    run_serve(cli)
+}
