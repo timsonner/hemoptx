@@ -129,7 +129,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 38
+    assert opens == 39
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -5418,6 +5418,173 @@ test "emitted ple_gate_f32 PTX is one warp per stream signed-sqrt gate with valu
     assert saw_ex2
     assert saw_log2e
     assert saw_divrn
+    assert saw_div
+    assert saw_rem
+    assert saw_wide
+    assert saw_st
+    assert saw_done
+}
+
+test "emitted ple_conv1d_bf16_f32 PTX is one thread per output dilated depthwise BF16 causal conv" {
+    let ptx = emit_module()
+    assert KERNEL_PLE_CONV1D_BF16_F32 == "ple_conv1d_bf16_f32"
+    assert ptx.contains(".visible .entry ple_conv1d_bf16_f32")
+    assert ptx.contains(".visible .entry ssm_conv1d_f32")
+    assert ptx.contains(".visible .entry bf16_f32_matvec")
+    assert ptx.contains(".visible .entry silu_f32")
+    assert ptx.contains(".visible .entry scale_f32")
+    assert ptx.contains(".visible .entry add_f32")
+    assert ptx.contains(".visible .entry ple_gate_f32")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_plec = false
+    let saw_px = false
+    let saw_pw = false
+    let saw_pout = false
+    let saw_pchannels = false
+    let saw_pseq_tokens = false
+    let saw_pseqs = false
+    let saw_pkern = false
+    let saw_pdil = false
+    let saw_phist = false
+    let saw_plen = false
+    let saw_ldu16 = false
+    let saw_shl16 = false
+    let saw_movb32 = false
+    let saw_ldf32 = false
+    let saw_mul = false
+    let saw_add = false
+    let saw_div = false
+    let saw_rem = false
+    let saw_wide = false
+    let saw_st = false
+    let saw_done = false
+    let n_param: u64 = 0
+    for line in ptx.lines() {
+        if line.contains(".visible .entry ple_conv1d_bf16_f32") {
+            in_plec = true
+        }
+        if in_plec {
+            if line.contains(".param ") {
+                n_param += 1
+            }
+            if line.contains(".param .u64 p_x,") {
+                assert !saw_pw
+                saw_px = true
+            }
+            if line.contains(".param .u64 p_w,") {
+                assert saw_px
+                assert !saw_pout
+                saw_pw = true
+            }
+            if line.contains(".param .u64 p_out,") {
+                assert saw_pw
+                assert !saw_pchannels
+                saw_pout = true
+            }
+            if line.contains(".param .u32 p_channels,") {
+                assert saw_pout
+                assert !saw_pseq_tokens
+                saw_pchannels = true
+            }
+            if line.contains(".param .u32 p_seq_tokens,") {
+                assert saw_pchannels
+                assert !saw_pseqs
+                saw_pseq_tokens = true
+            }
+            if line.contains(".param .u32 p_seqs,") {
+                assert saw_pseq_tokens
+                assert !saw_pkern
+                saw_pseqs = true
+            }
+            if line.contains(".param .u32 p_kern,") {
+                assert saw_pseqs
+                assert !saw_pdil
+                saw_pkern = true
+            }
+            if line.contains(".param .u32 p_dil,") {
+                assert saw_pkern
+                assert !saw_phist
+                saw_pdil = true
+            }
+            if line.contains(".param .u32 p_hist,") {
+                assert saw_pdil
+                assert !saw_plen
+                saw_phist = true
+            }
+            if line.contains(".param .u32 p_len") {
+                assert saw_phist
+                saw_plen = true
+            }
+            if line.contains("ld.global.u16") {
+                saw_ldu16 = true
+            }
+            if line.contains("shl.b32") {
+                if line.contains("16") {
+                    saw_shl16 = true
+                }
+            }
+            if line.contains("mov.b32") {
+                saw_movb32 = true
+            }
+            if line.contains("ld.global.f32") {
+                saw_ldf32 = true
+            }
+            if line.contains("mul.rn.f32") {
+                saw_mul = true
+            }
+            if line.contains("add.rn.f32") {
+                saw_add = true
+            }
+            if line.contains("div.u32") {
+                saw_div = true
+            }
+            if line.contains("rem.u32") {
+                saw_rem = true
+            }
+            if line.contains("mul.wide.u32") {
+                saw_wide = true
+            }
+            if line.contains("st.global.f32") {
+                saw_st = true
+            }
+            if line.contains("PLEC_DONE:") {
+                saw_done = true
+            }
+            assert !line.contains("cvt.f32.f16")
+            assert !line.contains("fma.rn.f32")
+            assert !line.contains("ex2.approx")
+            assert !line.contains(".ftz")
+            assert !line.contains("shfl")
+            assert !line.contains("bar.")
+            assert !line.contains(".shared")
+            assert !line.contains(".local")
+            assert !line.contains("ld.global.v4")
+            assert !line.contains("st.global.v4")
+            if line.trim() == "}" {
+                in_plec = false
+            }
+        }
+    }
+    assert !in_plec
+    assert saw_px
+    assert saw_pw
+    assert saw_pout
+    assert saw_pchannels
+    assert saw_pseq_tokens
+    assert saw_pseqs
+    assert saw_pkern
+    assert saw_pdil
+    assert saw_phist
+    assert saw_plen
+    assert n_param == 10
+    assert saw_ldu16
+    assert saw_shl16
+    assert saw_movb32
+    assert saw_ldf32
+    assert saw_mul
+    assert saw_add
     assert saw_div
     assert saw_rem
     assert saw_wide
