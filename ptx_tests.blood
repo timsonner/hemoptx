@@ -3419,6 +3419,11 @@ test "emitted gqa_attn_f32 PTX is one warp per query row causal GQA attention" {
     let saw_st = false
     let saw_ninf = false
     let saw_done = false
+    let saw_qshr = false
+    let saw_ashr = false
+    let saw_ldsh = false
+    let saw_stsh = false
+    let saw_hd_cap = false
     let n_param: u64 = 0
     let n_shfl: u64 = 0
     for line in ptx.lines() {
@@ -3558,12 +3563,29 @@ test "emitted gqa_attn_f32 PTX is one warp per query row causal GQA attention" {
             if line.contains("0fFF800000") {
                 saw_ninf = true
             }
+            if line.contains(".shared .align 4 .f32 gqa_qshr[256];") {
+                saw_qshr = true
+            }
+            if line.contains(".shared .align 4 .f32 gqa_ashr[256];") {
+                saw_ashr = true
+            }
+            if line.contains("ld.shared.f32") {
+                saw_ldsh = true
+            }
+            if line.contains("st.shared.f32") {
+                saw_stsh = true
+            }
+            if line.contains("setp.gt.u32 %p13, %r4, 256;") {
+                saw_hd_cap = true
+            }
             if line.contains("GQA_DONE:") {
                 saw_done = true
             }
             assert !line.contains("fma")
             assert !line.contains(".ftz")
-            assert !line.contains(".shared")
+            assert !line.contains(".local")
+            assert !line.contains("ld.local")
+            assert !line.contains("st.local")
             assert !line.contains("bar.")
             assert !line.contains("atom")
             assert !line.contains("ctaid.y")
@@ -3611,7 +3633,69 @@ test "emitted gqa_attn_f32 PTX is one warp per query row causal GQA attention" {
     assert saw_ld
     assert saw_st
     assert saw_ninf
+    assert saw_qshr
+    assert saw_ashr
+    assert saw_ldsh
+    assert saw_stsh
+    assert saw_hd_cap
     assert saw_done
+}
+
+test "emitted gqa_attn_f32 PTX keeps q and acc in shared memory" {
+    let ptx = emit_module()
+    assert !ptx.contains(".local")
+    assert !ptx.contains("ld.local")
+    assert !ptx.contains("st.local")
+    assert !ptx.contains("gqa_qloc")
+    assert !ptx.contains("gqa_aloc")
+    let in_gqa = false
+    let saw_qshr = false
+    let saw_ashr = false
+    let n_ldsh: u64 = 0
+    let n_stsh: u64 = 0
+    let saw_qshr_mov = false
+    let saw_ashr_mov = false
+    for line in ptx.lines() {
+        if line.contains(".visible .entry gqa_attn_f32") {
+            in_gqa = true
+        }
+        if in_gqa {
+            if line.contains(".shared .align 4 .f32 gqa_qshr[256];") {
+                saw_qshr = true
+            }
+            if line.contains(".shared .align 4 .f32 gqa_ashr[256];") {
+                saw_ashr = true
+            }
+            if line.contains("mov.u64 %rd19, gqa_qshr;") {
+                saw_qshr_mov = true
+            }
+            if line.contains("mov.u64 %rd20, gqa_ashr;") {
+                saw_ashr_mov = true
+            }
+            if line.contains("ld.shared.f32") {
+                n_ldsh += 1
+            }
+            if line.contains("st.shared.f32") {
+                n_stsh += 1
+            }
+            assert !line.contains(".local")
+            assert !line.contains("ld.local")
+            assert !line.contains("st.local")
+            if line.trim() == "}" {
+                in_gqa = false
+            }
+        }
+    }
+    assert !in_gqa
+    assert saw_qshr
+    assert saw_ashr
+    assert saw_qshr_mov
+    assert saw_ashr_mov
+    assert n_ldsh == 3
+    assert n_stsh == 3
+    assert ptx.contains(".visible .entry qsa_attn_f32")
+    assert ptx.contains(".shared .align 4 .f32 qsa_qsh[1024];")
+    assert ptx.contains(".shared .align 4 .f32 qsa_ash[1024];")
 }
 
 test "emitted attn_gate_f32 PTX is strided per-head sigmoid output gate" {
