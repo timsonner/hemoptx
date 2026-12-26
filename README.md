@@ -6,15 +6,15 @@ hemoptx is a Blood-powered LLM inference engine for a single RTX 3060 (`sm_86`, 
 
 ## Status
 
-Phase 6 is complete: the full 40-layer `Qwen4-35B-A3B` forward pass and the hyper-connection output head run end to end through the `forward` CLI command.
+Phase 7 is complete: tokenization, chat templates, autoregressive decode, sampling, and OpenAI-compatible serving run through `generate`, `chat`, and `serve`.
 
 - 39 PTX kernels on `main`.
-- 185 host unit tests (`blood test`).
+- Host unit tests run with `blood test`.
 - `blood check` and `blood lint`: 0 findings.
 
 The engine targets a single RTX 3060 (`sm_86`, 12 GB VRAM). Routed MoE experts use an 8-expert streaming stage. Numerical logit parity of the full 40-layer output against `llama.cpp` has not been measured yet.
 
-Not implemented yet: text tokenization, chat templates, autoregressive decode, sampling, and serving.
+Serving defaults to `127.0.0.1:8081`. See `docs/SERVING.md` for `hemoptx serve` flags, endpoints, OpenCode and Hermes Agent client setup, optional Nginx or Caddy reverse-proxy configs, and graceful `SIGINT` / `SIGTERM` shutdown.
 
 ## PTX kernels
 
@@ -33,7 +33,7 @@ Non-expert weights stay resident on the GPU. Routed MoE experts are streamed fro
 ## CLI
 
 ```text
-usage: hemoptx inspect <file.gguf> | emit-ptx | probe | ref-op | gpu-check | forward <file.gguf> --tokens <id,...> [--max-ctx <N>] [--top-k <K>] [--logit-rows <R>]
+usage: hemoptx inspect <file.gguf> | emit-ptx | probe | ref-op | gpu-check | forward <file.gguf> --tokens <id,...> [--max-ctx <N>] [--top-k <K>] [--logit-rows <R>] | generate <file.gguf> (--prompt <text> | --tokens <id,...>) [options] | chat <file.gguf> [options] | serve <file.gguf> [--host 127.0.0.1] [--port 8081] [--max-ctx 4096] [--model-id NAME] [--thinking LEVEL]
 ```
 
 | Command | Purpose |
@@ -44,6 +44,9 @@ usage: hemoptx inspect <file.gguf> | emit-ptx | probe | ref-op | gpu-check | for
 | `ref-op` | Run the host CPU reference Q4_K dequant and matvec. |
 | `gpu-check` | Run GPU kernel checks against the CPU reference and print `gpu-check PASS` or `gpu-check FAIL`. |
 | `forward <file.gguf> --tokens <id,...>` | Run the full 40-layer forward pass and output head on comma-separated token ids and print logits summaries. |
+| `generate <file.gguf>` | Tokenize a prompt or token ids, decode, and print generated text. |
+| `chat <file.gguf>` | Run an interactive chat session with the GGUF chat template. |
+| `serve <file.gguf>` | Serve `GET /health`, `GET /v1/models`, and `POST /v1/chat/completions` on loopback. Details: `docs/SERVING.md`. |
 
 `forward` options:
 
@@ -56,13 +59,7 @@ For each reported row, `forward` prints the finite logit count, the greedy token
 
 ## Roadmap
 
-Phase 7 is planned as model-agnostic work driven by GGUF metadata rather than one model's conventions:
-
-- Tokenizer read from GGUF tokenizer metadata.
-- General chat template rendering from the GGUF Jinja chat template, so other model families can be supported.
-- Autoregressive decode and sampling.
-- GPU performance work, including caching the CUDA driver API on the session.
-- A lean, MIT-licensed, OpenAI-compatible serving layer.
+Phase 7 delivered tokenizer, chat template, decode, sampling, and serving work driven by GGUF metadata. Remaining follow-up is GPU performance work, including caching the CUDA driver API on the session, and broader model-family coverage.
 
 ## Setup
 

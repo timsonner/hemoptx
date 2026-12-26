@@ -88,6 +88,8 @@ priv const LF: u8 = '\n'
 priv const SP: u8 = ' '
 priv const HTAB: u8 = '\t'
 priv const MAX_CHUNK_LINE_BYTES: u64 = 64
+priv const HTTP_SHUTDOWN_POLL_MS: u64 = 50
+priv const HTTP_NO_SIGNAL_FD: i32 = -1
 
 priv fn default_http_limits() -> HttpLimits {
     HttpLimits {}
@@ -948,6 +950,144 @@ priv fn close_http_listener(move listener: HttpListener) needs { std.os.Libc } {
     std.os.close_quiet(move fd)
 }
 
+priv fn new_http_shutdown() -> Atomic<bool> {
+    Atomic.new(false)
+}
+
+priv fn request_http_shutdown(stop: Atomic<bool>) {
+    stop.store(true, .SeqCst)
+}
+
+priv fn http_shutdown_requested(stop: Atomic<bool>) -> bool {
+    stop.load(.SeqCst)
+}
+
+priv fn ignore_http_sigpipe() needs { std.sys.Process } {
+    std.sys.Process.ignore_sigpipe()
+}
+
+priv fn open_http_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.open([.Int, .Term])?
+}
+
+priv fn close_http_signals(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try {
+        std.sys.Signals.close(move watcher)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn drain_http_signals(watcher: std.sys.SignalWatcher, stop: Atomic<bool>) needs { std.sys.Signals } {
+    loop {
+        let got = try {
+            std.sys.Signals.try_recv(watcher)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        if got is .Some(sig) {
+            if sig is .Int || sig is .Term {
+                request_http_shutdown(stop)
+            }
+            continue
+        }
+        break
+    }
+}
+
+priv fn http_signal_raw_fd(watcher: std.sys.SignalWatcher) -> i32 needs { std.sys.Signals } {
+    if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
+        fd.raw_fd()
+    } else {
+        HTTP_NO_SIGNAL_FD
+    }
+}
+
+priv fn poll_listen_or_signal(listener: HttpListener, sig_raw: i32, timeout_ms: u64) -> (i32, i16, i16) needs { std.os.Libc } fails { HttpIoError } {
+    let batch = std.os.poll_batch_fd(listener.fd.borrow(), std.os.POLLIN)
+    let nfds: u64 = 1
+    if sig_raw >= 0 {
+        batch.items[1] = std.os.PollFd { fd: sig_raw, events: std.os.POLLIN, revents: 0 }
+        nfds = 2
+    }
+    let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(nfds), timeout_i32(timeout_ms)) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR {
+                return (0, 0, 0)
+            }
+            fail .Accept
+        },
+    }
+    if ready < 0 {
+        fail .Accept
+    }
+    let listen_revents = batch.items[0].revents
+    let signal_revents = if sig_raw >= 0 {
+        batch.items[1].revents
+    } else {
+        0
+    }
+    (ready, listen_revents, signal_revents)
+}
+
+priv fn accept_until_shutdown(listener: HttpListener, stop: Atomic<bool>, sig_raw: i32) -> Option<std.os.Fd> needs { std.os.Libc } fails { HttpIoError } {
+    loop {
+        if http_shutdown_requested(stop) {
+            return .None
+        }
+        let (ready, listen_revents, _) = poll_listen_or_signal(listener, sig_raw, HTTP_SHUTDOWN_POLL_MS)?
+        if http_shutdown_requested(stop) {
+            return .None
+        }
+        if ready == 0 {
+            continue
+        }
+        if listen_revents == 0 {
+            continue
+        }
+        let conn = std.os.accept(listener.fd) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                fail .Accept
+            },
+        }
+        return .Some(conn)
+    }
+}
+
+priv fn accept_until_http_shutdown(listener: HttpListener, stop: Atomic<bool>, watcher: std.sys.SignalWatcher) -> Option<std.os.Fd> needs { std.os.Libc, std.sys.Signals } fails { HttpIoError } {
+    loop {
+        drain_http_signals(watcher, stop)
+        if http_shutdown_requested(stop) {
+            return .None
+        }
+        let sig_raw = http_signal_raw_fd(watcher)
+        let (ready, listen_revents, _) = poll_listen_or_signal(listener, sig_raw, HTTP_SHUTDOWN_POLL_MS)?
+        drain_http_signals(watcher, stop)
+        if http_shutdown_requested(stop) {
+            return .None
+        }
+        if ready == 0 {
+            continue
+        }
+        if listen_revents == 0 {
+            continue
+        }
+        let conn = std.os.accept(listener.fd) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                fail .Accept
+            },
+        }
+        return .Some(conn)
+    }
+}
+
 priv fn route_request(routes: [Route], req: HttpRequest) -> RouteMatch {
     let path_hit = false
     for i in 0..routes.len() {
@@ -964,3 +1104,4 @@ priv fn route_request(routes: [Route], req: HttpRequest) -> RouteMatch {
         .NotFound
     }
 }
+
