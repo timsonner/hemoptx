@@ -134,12 +134,13 @@ priv fn apply_repeat_penalty(mut logits: Vec<f32>, recent_tokens: [u32], params:
     }
 }
 
-priv fn apply_temperature(mut logits: Vec<f32>, temperature: f32) {
-    for i in 0..logits.len() {
-        if std.f32.is_finite(logits[i]) {
-            logits[i] = logits[i] / temperature
+priv fn apply_temperature_candidates(move cands: Vec<SampleCandidate>, temperature: f32) -> Vec<SampleCandidate> {
+    for c in mut cands {
+        if std.f32.is_finite(c.logit) {
+            c.logit = c.logit / temperature
         }
     }
+    cands
 }
 
 priv fn better_candidate(a: SampleCandidate, b: SampleCandidate) -> bool {
@@ -290,10 +291,11 @@ pub fn sample_token(mut sampler: Sampler, logits: [f32], recent_tokens: [u32], p
     if params.temperature == 0.0 || params.top_k == 1 {
         return argmax_token(work)?
     }
-    apply_temperature(mut work, params.temperature)
     let finite = collect_finite_candidates(work)
     let ranked = retain_top_k(move finite, params.top_k, logits.len())
-    let probs = softmax_candidates(move ranked)?
-    let kept = apply_top_p(move probs, params.top_p)?
-    draw_candidate(mut sampler, kept)?
+    let untempered = softmax_candidates(move ranked)?
+    let kept = apply_top_p(move untempered, params.top_p)?
+    let tempered = apply_temperature_candidates(move kept, params.temperature)
+    let probs = softmax_candidates(move tempered)?
+    draw_candidate(mut sampler, probs)?
 }

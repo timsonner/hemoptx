@@ -285,6 +285,33 @@ test "top_p cuts off the low-probability tail" {
     }
 }
 
+test "top_p truncates on untempered logits before temperature" {
+    let logits: Vec<f32> = [2.0, 1.5, 0.0]
+    let recent: [u32] = []
+    let e0 = std.f32.exp(2.0)
+    let e1 = std.f32.exp(1.5)
+    let e2 = std.f32.exp(0.0)
+    let untempered_p0 = e0 / (e0 + e1 + e2)
+    let t0 = std.f32.exp(2.0 / 8.0)
+    let t1 = std.f32.exp(1.5 / 8.0)
+    let t2 = std.f32.exp(0.0)
+    let tempered_p0 = t0 / (t0 + t1 + t2)
+    assert untempered_p0 >= 0.55
+    assert tempered_p0 < 0.55
+    let params = SampleParams {
+        temperature: 8.0,
+        top_k: 0,
+        top_p: 0.55,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    }
+    let sampler = new_sampler(17)
+    for _ in 0..200 {
+        let tok = sample_token(mut sampler, logits, recent, params)?
+        assert tok == 0
+    }
+}
+
 test "tiny top_p still keeps at least one token" {
     let logits: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
     let recent: [u32] = []
