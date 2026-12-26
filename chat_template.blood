@@ -196,11 +196,13 @@ priv struct Tok {
 priv struct ExprParser {
     toks: Vec<Tok>
     at: u64
+    depth: u64
 }
 
 priv struct NodeParser {
     raw: Vec<RawNode>
     at: u64
+    depth: u64
 }
 
 priv struct MacroDef {
@@ -849,6 +851,61 @@ priv fn ct_contains(hay: JinjaVal, needle: JinjaVal) -> bool {
     }
 }
 
+priv fn ct_pieces_have_data(pieces: Vec<Piece>) -> bool {
+    for p in pieces {
+        if p.kind is .Data {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ct_safe_kind(pieces: Vec<Piece>) -> PieceKind {
+    if ct_pieces_have_data(pieces) {
+        .Data
+    } else {
+        .Markup
+    }
+}
+
+priv fn ct_piece_chars(pieces: Vec<Piece>) -> Vec<(str, PieceKind)> {
+    let out: Vec<(str, PieceKind)> = []
+    for p in pieces {
+        let at: u64 = 0
+        while at < p.text.len() {
+            let c = std.text.scalar_at(p.text, at)
+            out.push((std.text.from_scalar(c), p.kind))
+            at += ct_utf8_len(c)
+        }
+    }
+    out
+}
+
+priv fn ct_chars_to_pieces(chars: Vec<(str, PieceKind)>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for ch in chars {
+        out = ct_concat_pieces(out, [Piece { text: ch.0.clone(), kind: ch.1 }])
+    }
+    out
+}
+
+priv fn ct_char_is_ws(ch: str) -> bool {
+    ch.len() == 1 && ct_is_ws_byte(ch.byte(0))
+}
+
+priv fn ct_map_piece_text(pieces: Vec<Piece>, upper: bool) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for p in pieces {
+        let text = if upper {
+            std.text.upper(p.text)
+        } else {
+            std.text.lower(p.text)
+        }
+        out = ct_concat_pieces(out, [Piece { text: text, kind: p.kind }])
+    }
+    out
+}
+
 priv fn ct_concat_pieces(a: Vec<Piece>, b: Vec<Piece>) -> Vec<Piece> {
     let out = a.clone()
     for p in b {
@@ -1303,7 +1360,7 @@ priv fn ct_expect(mut p: ExprParser, kind: TokKind) -> Tok fails { ChatTemplateE
 
 priv fn ct_parse_expr_src(src: str) -> JinjaExpr fails { ChatTemplateError } {
     let toks = ct_lex_expr(src)?
-    let p = ExprParser { toks: toks, at: 0 }
+    let p = ExprParser { toks: toks, at: 0, depth: 0 }
     let expr = ct_parse_ternary(mut p)?
     if ct_peek(p).kind != .End {
         fail .Parse { message: "trailing tokens in expression" }
@@ -1311,7 +1368,34 @@ priv fn ct_parse_expr_src(src: str) -> JinjaExpr fails { ChatTemplateError } {
     expr
 }
 
+priv fn ct_expr_enter(mut p: ExprParser) fails { ChatTemplateError } {
+    p.depth += 1
+    if p.depth > CT_MAX_DEPTH {
+        fail .EvalLimit
+    }
+}
+
+priv fn ct_expr_leave(mut p: ExprParser) {
+    if p.depth > 0 {
+        p.depth -= 1
+    }
+}
+
+priv fn ct_node_enter(mut np: NodeParser) fails { ChatTemplateError } {
+    np.depth += 1
+    if np.depth > CT_MAX_DEPTH {
+        fail .EvalLimit
+    }
+}
+
+priv fn ct_node_leave(mut np: NodeParser) {
+    if np.depth > 0 {
+        np.depth -= 1
+    }
+}
+
 priv fn ct_parse_ternary(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError } {
+    ct_expr_enter(mut p)?
     let then_e = ct_parse_or(mut p)?
     if ct_peek(p).kind is .If {
         ct_eat(mut p)
@@ -1319,10 +1403,13 @@ priv fn ct_parse_ternary(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateErr
         if ct_peek(p).kind is .Else {
             ct_eat(mut p)
             let else_e = ct_parse_ternary(mut p)?
+            ct_expr_leave(mut p)
             return .Ternary { cond: Box.new(cond), then_e: Box.new(then_e), else_e: Box.new(else_e) }
         }
+        ct_expr_leave(mut p)
         return .Ternary { cond: Box.new(cond), then_e: Box.new(then_e), else_e: Box.new(JinjaExpr.Lit { value: .Undefined }) }
     }
+    ct_expr_leave(mut p)
     then_e
 }
 
@@ -1347,12 +1434,16 @@ priv fn ct_parse_and(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError }
 }
 
 priv fn ct_parse_not(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError } {
+    ct_expr_enter(mut p)?
     if ct_peek(p).kind is .Not {
         ct_eat(mut p)
         let expr = ct_parse_not(mut p)?
+        ct_expr_leave(mut p)
         return .Unary { op: .Not, expr: Box.new(expr) }
     }
-    ct_parse_cmp(mut p)?
+    let expr = ct_parse_cmp(mut p)?
+    ct_expr_leave(mut p)
+    expr
 }
 
 priv fn ct_parse_cmp(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError } {
@@ -1431,16 +1522,22 @@ priv fn ct_parse_mul(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError }
 }
 
 priv fn ct_parse_unary(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError } {
+    ct_expr_enter(mut p)?
     if ct_peek(p).kind is .Minus {
         ct_eat(mut p)
         let expr = ct_parse_unary(mut p)?
+        ct_expr_leave(mut p)
         return .Unary { op: .Neg, expr: Box.new(expr) }
     }
     if ct_peek(p).kind is .Plus {
         ct_eat(mut p)
-        return ct_parse_unary(mut p)?
+        let expr = ct_parse_unary(mut p)?
+        ct_expr_leave(mut p)
+        return expr
     }
-    ct_parse_postfix(mut p)?
+    let expr = ct_parse_postfix(mut p)?
+    ct_expr_leave(mut p)
+    expr
 }
 
 priv fn ct_parse_postfix(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError } {
@@ -1655,6 +1752,7 @@ priv fn ct_block_rest(inner: str) -> str {
 }
 
 priv fn ct_parse_nodes(mut np: NodeParser, stop: Vec<str>) -> Vec<JinjaNode> fails { ChatTemplateError } {
+    ct_node_enter(mut np)?
     let nodes: Vec<JinjaNode> = []
     while np.at < np.raw.len() {
         let raw = np.raw[np.at].clone()
@@ -1673,6 +1771,7 @@ priv fn ct_parse_nodes(mut np: NodeParser, stop: Vec<str>) -> Vec<JinjaNode> fai
             let tag = ct_block_tag(raw.text)
             for s in stop {
                 if tag == s {
+                    ct_node_leave(mut np)
                     return nodes
                 }
             }
@@ -1709,6 +1808,7 @@ priv fn ct_parse_nodes(mut np: NodeParser, stop: Vec<str>) -> Vec<JinjaNode> fai
     if stop.len() > 0 {
         fail .Parse { message: "unclosed block" }
     }
+    ct_node_leave(mut np)
     nodes
 }
 
@@ -1752,7 +1852,7 @@ priv fn ct_parse_if(mut np: NodeParser, first_inner: str) -> JinjaNode fails { C
 priv fn ct_parse_for(mut np: NodeParser, inner: str) -> JinjaNode fails { ChatTemplateError } {
     let rest = ct_block_rest(inner)
     let toks = ct_lex_expr(rest)?
-    let p = ExprParser { toks: toks, at: 0 }
+    let p = ExprParser { toks: toks, at: 0, depth: 0 }
     let names: Vec<str> = []
     let first = ct_eat(mut p)
     if first.kind != .Name {
@@ -1800,7 +1900,7 @@ priv fn ct_parse_for(mut np: NodeParser, inner: str) -> JinjaNode fails { ChatTe
 priv fn ct_parse_set(inner: str) -> JinjaNode fails { ChatTemplateError } {
     let rest = ct_block_rest(inner)
     let toks = ct_lex_expr(rest)?
-    let p = ExprParser { toks: toks, at: 0 }
+    let p = ExprParser { toks: toks, at: 0, depth: 0 }
     let target = ct_parse_postfix(mut p)?
     ct_expect(mut p, .Assign)?
     let value = ct_parse_ternary(mut p)?
@@ -1813,7 +1913,7 @@ priv fn ct_parse_set(inner: str) -> JinjaNode fails { ChatTemplateError } {
 priv fn ct_parse_macro(mut np: NodeParser, inner: str) -> JinjaNode fails { ChatTemplateError } {
     let rest = ct_block_rest(inner)
     let toks = ct_lex_expr(rest)?
-    let p = ExprParser { toks: toks, at: 0 }
+    let p = ExprParser { toks: toks, at: 0, depth: 0 }
     let name_tok = ct_eat(mut p)
     if name_tok.kind != .Name {
         fail .Parse { message: "expected macro name" }
@@ -1858,7 +1958,7 @@ priv fn ct_parse_macro(mut np: NodeParser, inner: str) -> JinjaNode fails { Chat
 
 priv fn ct_parse_template(src: str) -> Vec<JinjaNode> fails { ChatTemplateError } {
     let raw = ct_lex_template(src)?
-    let np = NodeParser { raw: raw, at: 0 }
+    let np = NodeParser { raw: raw, at: 0, depth: 0 }
     ct_parse_nodes(mut np, [])?
 }
 
@@ -2002,19 +2102,10 @@ priv fn ct_iter_items(v: JinjaVal) -> Vec<JinjaVal> fails { ChatTemplateError } 
             out
         },
         .Str(pieces) => {
-            let text = ct_pieces_text(pieces)
+            let chars = ct_piece_chars(pieces)
             let out: Vec<JinjaVal> = []
-            let kind = if pieces.len() > 0 {
-                pieces[0].kind
-            } else {
-                PieceKind.Markup
-            }
-            let at: u64 = 0
-            while at < text.len() {
-                let c = std.text.scalar_at(text, at)
-                let one = std.text.from_scalar(c)
-                out.push(JinjaVal.Str([Piece { text: one, kind: kind }]))
-                at += ct_utf8_len(c)
+            for ch in chars {
+                out.push(JinjaVal.Str([Piece { text: ch.0.clone(), kind: ch.1 }]))
             }
             out
         },
@@ -2239,7 +2330,7 @@ priv fn ct_eval_binary(mut ctx: EvalCtx, op: BinOp, left: JinjaExpr, right: Jinj
     match op {
         .Add => ct_add(a, b)?,
         .Sub => ct_arith(a, b, 1)?,
-        .Mul => ct_mul(a, b)?,
+        .Mul => ct_mul(mut ctx, a, b)?,
         .FloorDiv => ct_arith(a, b, 2)?,
         .Mod => ct_arith(a, b, 3)?,
         .Concat => {
@@ -2283,27 +2374,54 @@ priv fn ct_add(a: JinjaVal, b: JinjaVal) -> JinjaVal fails { ChatTemplateError }
     }
 }
 
-priv fn ct_mul(a: JinjaVal, b: JinjaVal) -> JinjaVal fails { ChatTemplateError } {
+priv fn ct_mul(mut ctx: EvalCtx, a: JinjaVal, b: JinjaVal) -> JinjaVal fails { ChatTemplateError } {
     match a {
         .Str(pa) => {
             if ct_as_i64(b) is .Some(n) {
-                if n <= 0 {
-                    return ct_markup_str("")
+                if n < 0 {
+                    fail .EvalLimit
+                }
+                if n == 0 {
+                    return JinjaVal.Str([])
+                }
+                let text_len = ct_pieces_text(pa).len()
+                if n.to_u64() > CT_MAX_STEPS || ctx.steps + n.to_u64() > CT_MAX_STEPS {
+                    fail .EvalLimit
+                }
+                if text_len > 0 && n.to_u64() > CT_MAX_OUTPUT / text_len {
+                    fail .EvalLimit
                 }
                 let pieces = pa.clone()
                 let i: i64 = 1
                 while i < n {
+                    ct_tick(mut ctx)?
                     pieces = ct_concat_pieces(pieces, pa)
                     i += 1
+                }
+                if ct_pieces_text(pieces).len() > CT_MAX_OUTPUT {
+                    fail .EvalLimit
                 }
                 return JinjaVal.Str(pieces)
             }
         },
         .List(xs) => {
             if ct_as_i64(b) is .Some(n) {
+                if n < 0 {
+                    fail .EvalLimit
+                }
+                if n == 0 || xs.len() == 0 {
+                    return JinjaVal.List([])
+                }
+                if n.to_u64() > CT_MAX_LOOP_ITERS || xs.len() > CT_MAX_LOOP_ITERS / n.to_u64() {
+                    fail .EvalLimit
+                }
+                if n.to_u64() > CT_MAX_STEPS || ctx.steps + n.to_u64() > CT_MAX_STEPS {
+                    fail .EvalLimit
+                }
                 let out: Vec<JinjaVal> = []
                 let i: i64 = 0
                 while i < n {
+                    ct_tick(mut ctx)?
                     for x in xs {
                         out.push(x.clone())
                     }
@@ -2458,18 +2576,12 @@ priv fn ct_get_index(base: JinjaVal, key: JinjaVal) -> JinjaVal fails { ChatTemp
             .Undefined
         },
         .Str(pieces) => {
-            let text = ct_pieces_text(pieces)
             let .Some(idx) = ct_as_i64(key) else {
                 fail .Eval { message: "string index must be an integer" }
             }
-            let chars = ct_str_chars(text)
+            let chars = ct_piece_chars(pieces)
             if ct_norm_index(chars.len(), idx) is .Some(i) {
-                let kind = if pieces.len() > 0 {
-                    pieces[0].kind
-                } else {
-                    PieceKind.Markup
-                }
-                return JinjaVal.Str([Piece { text: chars[i].clone(), kind: kind }])
+                return JinjaVal.Str([Piece { text: chars[i].0.clone(), kind: chars[i].1 }])
             }
             .Undefined
         },
@@ -2513,23 +2625,13 @@ priv fn ct_slice(base: JinjaVal, start: Option<JinjaVal>, stop: Option<JinjaVal>
             .List(out)
         },
         .Str(pieces) => {
-            let text = ct_pieces_text(pieces)
-            let chars = ct_str_chars(text)
+            let chars = ct_piece_chars(pieces)
             let idxs = ct_slice_indices(chars.len(), start, stop, step_n)?
-            let out = std.text.with_capacity(0)
+            let kept: Vec<(str, PieceKind)> = []
             for i in idxs {
-                out.push(chars[i])
+                kept.push(chars[i].clone())
             }
-            let kind = if pieces.len() > 0 {
-                pieces[0].kind
-            } else {
-                PieceKind.Markup
-            }
-            if out.len() == 0 {
-                JinjaVal.Str([])
-            } else {
-                JinjaVal.Str([Piece { text: out, kind: kind }])
-            }
+            JinjaVal.Str(ct_chars_to_pieces(kept))
         },
         _ => fail .Eval { message: "value is not sliceable" },
     }
@@ -2781,26 +2883,19 @@ priv fn ct_call_macro(mut ctx: EvalCtx, name: str, args: Vec<JinjaExpr>, kwargs:
     JinjaVal.Str(rendered)
 }
 
-priv fn ct_strip_chars(text: str, chars: Option<str>, left: bool, right: bool) -> str {
-    if chars is .None {
-        let out = text.clone()
-        if left {
-            out = ct_lstrip_ws(out)
-        }
-        if right {
-            out = ct_rstrip_ws(out)
-        }
-        return out
-    }
-    let .Some(ch) = chars else {
-        return text.clone()
-    }
-    let units = ct_str_chars(text)
+priv fn ct_strip_pieces(pieces: Vec<Piece>, chars: Option<str>, left: bool, right: bool) -> Vec<Piece> {
+    let units = ct_piece_chars(pieces)
     let start: u64 = 0
     let end: u64 = units.len()
     if left {
         while start < end {
-            if !ch.contains(units[start]) {
+            let ch = units[start].0.clone()
+            let drop = if chars is .Some(set) {
+                set.contains(ch)
+            } else {
+                ct_char_is_ws(ch)
+            }
+            if !drop {
                 break
             }
             start += 1
@@ -2808,30 +2903,109 @@ priv fn ct_strip_chars(text: str, chars: Option<str>, left: bool, right: bool) -
     }
     if right {
         while end > start {
-            if !ch.contains(units[end - 1]) {
+            let ch = units[end - 1].0.clone()
+            let drop = if chars is .Some(set) {
+                set.contains(ch)
+            } else {
+                ct_char_is_ws(ch)
+            }
+            if !drop {
                 break
             }
             end -= 1
         }
     }
-    let out = std.text.with_capacity(0)
+    let kept: Vec<(str, PieceKind)> = []
     let i = start
     while i < end {
-        out.push(units[i])
+        kept.push(units[i].clone())
         i += 1
     }
+    ct_chars_to_pieces(kept)
+}
+
+priv fn ct_split_pieces(pieces: Vec<Piece>, sep: str, ws: bool) -> Vec<JinjaVal> {
+    let text = ct_pieces_text(pieces)
+    let parts = if ws {
+        ct_split_ws(text)
+    } else {
+        text.split(sep)
+    }
+    let chars = ct_piece_chars(pieces)
+    let out: Vec<JinjaVal> = []
+    let at: u64 = 0
+    for part in parts {
+        if part.len() == 0 {
+            out.push(JinjaVal.Str([]))
+            continue
+        }
+        let found = false
+        while at < chars.len() {
+            let window = std.text.with_capacity(0)
+            let look = at
+            while look < chars.len() && window.len() < part.len() {
+                window.push(chars[look].0)
+                look += 1
+            }
+            if window == part {
+                let kept: Vec<(str, PieceKind)> = []
+                let i = at
+                while i < look {
+                    kept.push(chars[i].clone())
+                    i += 1
+                }
+                out.push(JinjaVal.Str(ct_chars_to_pieces(kept)))
+                at = look
+                found = true
+                break
+            }
+            at += 1
+        }
+        if !found {
+            out.push(JinjaVal.Str([Piece { text: part.clone(), kind: ct_safe_kind(pieces) }]))
+        }
+    }
     out
+}
+
+priv fn ct_replace_pieces(pieces: Vec<Piece>, from: str, to: str) -> Vec<Piece> {
+    if from.len() == 0 {
+        return pieces.clone()
+    }
+    let chars = ct_piece_chars(pieces)
+    let needle = ct_piece_chars([Piece { text: from.clone(), kind: .Markup }])
+    let insert = ct_piece_chars([Piece { text: to.clone(), kind: ct_safe_kind(pieces) }])
+    let kept: Vec<(str, PieceKind)> = []
+    let i: u64 = 0
+    while i < chars.len() {
+        let matched = needle.len() > 0 && i + needle.len() <= chars.len()
+        if matched {
+            let j: u64 = 0
+            while j < needle.len() {
+                if chars[i + j].0 != needle[j].0 {
+                    matched = false
+                    break
+                }
+                j += 1
+            }
+        }
+        if matched {
+            for ch in insert {
+                kept.push(ch.clone())
+            }
+            i += needle.len()
+        } else {
+            kept.push(chars[i].clone())
+            i += 1
+        }
+    }
+    ct_chars_to_pieces(kept)
 }
 
 priv fn ct_call_method(mut ctx: EvalCtx, base: JinjaVal, name: str, args: Vec<JinjaVal>, kwargs: Vec<(str, JinjaVal)>) -> JinjaVal fails { ChatTemplateError } {
     match base {
         .Str(pieces) => {
             let text = ct_pieces_text(pieces)
-            let kind = if pieces.len() > 0 {
-                pieces[0].kind
-            } else {
-                PieceKind.Markup
-            }
             if name == "strip" || name == "lstrip" || name == "rstrip" {
                 let chars: Option<str> = .None
                 if args.len() > 0 {
@@ -2839,8 +3013,7 @@ priv fn ct_call_method(mut ctx: EvalCtx, base: JinjaVal, name: str, args: Vec<Ji
                 }
                 let left = name != "rstrip"
                 let right = name != "lstrip"
-                let out = ct_strip_chars(text, chars, left, right)
-                return JinjaVal.Str([Piece { text: out, kind: kind }])
+                return JinjaVal.Str(ct_strip_pieces(pieces, chars, left, right))
             }
             if name == "startswith" {
                 if args.len() == 0 {
@@ -2855,34 +3028,22 @@ priv fn ct_call_method(mut ctx: EvalCtx, base: JinjaVal, name: str, args: Vec<Ji
                 return .Bool(text.ends_with(ct_val_text(args[0].clone())))
             }
             if name == "split" {
-                let sep = if args.len() > 0 {
-                    ct_val_text(args[0].clone())
-                } else {
-                    " "
+                if args.len() == 0 {
+                    return .List(ct_split_pieces(pieces, " ", true))
                 }
-                let parts = if args.len() == 0 {
-                    ct_split_ws(text)
-                } else {
-                    text.split(sep)
-                }
-                let out: Vec<JinjaVal> = []
-                for p in parts {
-                    out.push(JinjaVal.Str([Piece { text: p.clone(), kind: kind }]))
-                }
-                return .List(out)
+                return .List(ct_split_pieces(pieces, ct_val_text(args[0].clone()), false))
             }
             if name == "replace" {
                 if args.len() < 2 {
                     fail .Eval { message: "replace needs two arguments" }
                 }
-                let out = text.replace(ct_val_text(args[0].clone()), ct_val_text(args[1].clone()))
-                return JinjaVal.Str([Piece { text: out, kind: kind }])
+                return JinjaVal.Str(ct_replace_pieces(pieces, ct_val_text(args[0].clone()), ct_val_text(args[1].clone())))
             }
             if name == "lower" {
-                return JinjaVal.Str([Piece { text: std.text.lower(text), kind: kind }])
+                return JinjaVal.Str(ct_map_piece_text(pieces, false))
             }
             if name == "upper" {
-                return JinjaVal.Str([Piece { text: std.text.upper(text), kind: kind }])
+                return JinjaVal.Str(ct_map_piece_text(pieces, true))
             }
             fail .Eval { message: "unknown string method" }
         },
@@ -3034,16 +3195,11 @@ priv fn ct_eval_filter(mut ctx: EvalCtx, v: JinjaVal, name: str, args: Vec<Jinja
                 return items[0].clone()
             },
             .Str(pieces) => {
-                let chars = ct_str_chars(ct_pieces_text(pieces))
+                let chars = ct_piece_chars(pieces)
                 if chars.len() == 0 {
                     return .Undefined
                 }
-                let kind = if pieces.len() > 0 {
-                    pieces[0].kind
-                } else {
-                    PieceKind.Markup
-                }
-                return JinjaVal.Str([Piece { text: chars[0].clone(), kind: kind }])
+                return JinjaVal.Str([Piece { text: chars[0].0.clone(), kind: chars[0].1 }])
             },
             _ => fail .Eval { message: "first needs a sequence" },
         }
@@ -3057,16 +3213,12 @@ priv fn ct_eval_filter(mut ctx: EvalCtx, v: JinjaVal, name: str, args: Vec<Jinja
                 return items[items.len() - 1].clone()
             },
             .Str(pieces) => {
-                let chars = ct_str_chars(ct_pieces_text(pieces))
+                let chars = ct_piece_chars(pieces)
                 if chars.len() == 0 {
                     return .Undefined
                 }
-                let kind = if pieces.len() > 0 {
-                    pieces[0].kind
-                } else {
-                    PieceKind.Markup
-                }
-                return JinjaVal.Str([Piece { text: chars[chars.len() - 1].clone(), kind: kind }])
+                let last = chars.len() - 1
+                return JinjaVal.Str([Piece { text: chars[last].0.clone(), kind: chars[last].1 }])
             },
             _ => fail .Eval { message: "last needs a sequence" },
         }
@@ -3120,18 +3272,9 @@ priv fn ct_eval_filter(mut ctx: EvalCtx, v: JinjaVal, name: str, args: Vec<Jinja
                 return .List(out)
             },
             .Str(pieces) => {
-                let chars = ct_str_chars(ct_pieces_text(pieces))
+                let chars = ct_piece_chars(pieces)
                 chars.reverse()
-                let out = std.text.with_capacity(0)
-                for c in chars {
-                    out.push(c)
-                }
-                let kind = if pieces.len() > 0 {
-                    pieces[0].kind
-                } else {
-                    PieceKind.Markup
-                }
-                return JinjaVal.Str([Piece { text: out, kind: kind }])
+                return JinjaVal.Str(ct_chars_to_pieces(chars))
             },
             _ => fail .Eval { message: "reverse needs a sequence" },
         }
