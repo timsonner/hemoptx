@@ -541,3 +541,251 @@ test "host expert slices match fixture bytes at planned strides" {
         assert file_gate.byte_len == 4 * layer.gate_exps.expert_stride
     }
 }
+
+priv fn fixture_cache(capacity: u32) -> ExpertCache fails { WeightsError, LoadError } {
+    let weights = plan_fixture(default_opts())?
+    let cache = empty_expert_cache(weights.stage.gate_slot_bytes, weights.stage.up_slot_bytes, weights.stage.down_slot_bytes, weights.cache.slot_total_bytes)
+    cache.capacity = capacity
+    cache.bytes = cache_slot_bytes(capacity, cache.slot_total_bytes)?
+    cache.index = make_cache_index(capacity)
+    cache
+}
+
+priv fn host_stage_ids(weights: Qwen4Weights, layer: u32, expert_ids: [u32], mut cache: ExpertCache, mut cache_host: Vec<u8>, mut stage_host: Vec<u8>) fails { WeightsError } {
+    let layer_w = weights.layers[layer.to_u64()].clone()
+    for s in 0..expert_ids.len() {
+        let id = expert_ids[s]
+        let accessed = cache_access(mut cache.index, layer, id)
+        if !accessed.hit {
+            let gate = filled_bytes(layer_w.gate_exps.expert_stride, (50 + id + layer * 10).to_u8())
+            let up = filled_bytes(layer_w.up_exps.expert_stride, (60 + id + layer * 10).to_u8())
+            let down = filled_bytes(layer_w.down_exps.expert_stride, (70 + id + layer * 10).to_u8())
+            host_store_cache_part(mut cache_host, cache, accessed.slot, 0, gate)?
+            host_store_cache_part(mut cache_host, cache, accessed.slot, 1, up)?
+            host_store_cache_part(mut cache_host, cache, accessed.slot, 2, down)?
+        }
+        host_copy_cache_part_to_stage(cache_host, cache, accessed.slot, 0, layer_w.gate_exps.expert_stride, mut stage_host, weights.stage, s.to_u32())?
+        host_copy_cache_part_to_stage(cache_host, cache, accessed.slot, 1, layer_w.up_exps.expert_stride, mut stage_host, weights.stage, s.to_u32())?
+        host_copy_cache_part_to_stage(cache_host, cache, accessed.slot, 2, layer_w.down_exps.expert_stride, mut stage_host, weights.stage, s.to_u32())?
+    }
+}
+
+priv fn uncached_stage_ids(weights: Qwen4Weights, layer: u32, expert_ids: [u32], mut stage_host: Vec<u8>) fails { WeightsError } {
+    let layer_w = weights.layers[layer.to_u64()].clone()
+    for s in 0..expert_ids.len() {
+        let id = expert_ids[s]
+        let gate = filled_bytes(layer_w.gate_exps.expert_stride, (50 + id + layer * 10).to_u8())
+        let up = filled_bytes(layer_w.up_exps.expert_stride, (60 + id + layer * 10).to_u8())
+        let down = filled_bytes(layer_w.down_exps.expert_stride, (70 + id + layer * 10).to_u8())
+        copy_into(mut stage_host, expert_slot_offset(weights.stage, 0, s.to_u32()), gate)?
+        copy_into(mut stage_host, expert_slot_offset(weights.stage, 1, s.to_u32()), up)?
+        copy_into(mut stage_host, expert_slot_offset(weights.stage, 2, s.to_u32()), down)?
+    }
+}
+
+test "plan leaves expert cache disabled with recorded slot sizes" {
+    let weights = plan_fixture(default_opts())?
+    assert weights.cache.capacity == 0
+    assert weights.cache.bytes == 0
+    assert weights.cache.dptr == 0
+    assert weights.cache.slot_total_bytes == weights.stage.gate_slot_bytes + weights.stage.up_slot_bytes + weights.stage.down_slot_bytes
+    assert weights.cache.gate_slot_bytes == weights.stage.gate_slot_bytes
+    assert weights.cache.up_slot_bytes == weights.stage.up_slot_bytes
+    assert weights.cache.down_slot_bytes == weights.stage.down_slot_bytes
+    assert weights.device_bytes == weights.resident_bytes + weights.stage.bytes
+    assert !cache_enabled(weights.cache)
+}
+
+test "expert cache lru records hits misses and evicts the oldest untouched slot" {
+    let index = make_cache_index(2)
+    let a0 = cache_access(mut index, 0, 1)
+    assert !a0.hit
+    assert a0.slot == 0
+    assert index.misses == 1
+    assert index.hits == 0
+    let a1 = cache_access(mut index, 0, 2)
+    assert !a1.hit
+    assert a1.slot == 1
+    assert index.misses == 2
+    let a2 = cache_access(mut index, 0, 1)
+    assert a2.hit
+    assert a2.slot == 0
+    assert index.hits == 1
+    let a3 = cache_access(mut index, 0, 3)
+    assert !a3.hit
+    assert a3.slot == 1
+    assert index.misses == 3
+    assert index.evictions == 1
+    let still = cache_find_slot(index, 0, 1)
+    assert still is .Some(0)
+    let gone = cache_find_slot(index, 0, 2)
+    assert gone is .None
+    let kept = cache_find_slot(index, 0, 3)
+    assert kept is .Some(1)
+}
+
+test "expert cache capacity 0 stays disabled and capacity 1 evicts on every new key" {
+    let disabled = make_cache_index(0)
+    let miss = cache_access(mut disabled, 0, 7)
+    assert !miss.hit
+    assert miss.slot == 0
+    assert disabled.hits == 0
+    assert disabled.misses == 0
+    assert disabled.evictions == 0
+    assert disabled.filled == 0
+    let one = make_cache_index(1)
+    let first = cache_access(mut one, 0, 4)
+    assert !first.hit
+    assert first.slot == 0
+    let again = cache_access(mut one, 0, 4)
+    assert again.hit
+    assert again.slot == 0
+    assert one.hits == 1
+    let next = cache_access(mut one, 0, 5)
+    assert !next.hit
+    assert next.slot == 0
+    assert one.evictions == 1
+    assert cache_find_slot(one, 0, 4) is .None
+    assert cache_find_slot(one, 0, 5) is .Some(0)
+}
+
+test "duplicate expert ids in one batch hit after the first insert" {
+    let index = make_cache_index(2)
+    let first = cache_access(mut index, 1, 3)
+    assert !first.hit
+    let second = cache_access(mut index, 1, 3)
+    assert second.hit
+    assert second.slot == first.slot
+    assert index.hits == 1
+    assert index.misses == 1
+    assert index.evictions == 0
+    assert index.filled == 1
+}
+
+test "cache keys separate the same expert id across layers" {
+    let index = make_cache_index(2)
+    let a = cache_access(mut index, 0, 5)
+    let b = cache_access(mut index, 1, 5)
+    assert !a.hit
+    assert !b.hit
+    assert a.slot != b.slot
+    let .Some(found0) = cache_find_slot(index, 0, 5) else {
+        assert false
+        return
+    }
+    let .Some(found1) = cache_find_slot(index, 1, 5) else {
+        assert false
+        return
+    }
+    assert found0 == a.slot
+    assert found1 == b.slot
+    let hit0 = cache_access(mut index, 0, 5)
+    let hit1 = cache_access(mut index, 1, 5)
+    assert hit0.hit
+    assert hit1.hit
+    assert hit0.slot == a.slot
+    assert hit1.slot == b.slot
+    assert index.hits == 2
+    assert index.misses == 2
+}
+
+test "cache slot offsets pack gate up and down without overlap" {
+    let cache = fixture_cache(3)?
+    let slot_bytes = cache_slot_bytes(3, cache.slot_total_bytes)?
+    assert slot_bytes == 3 * cache.slot_total_bytes
+    assert cache_part_bytes(cache, 0) == cache.gate_slot_bytes
+    assert cache_part_bytes(cache, 1) == cache.up_slot_bytes
+    assert cache_part_bytes(cache, 2) == cache.down_slot_bytes
+    for slot in 0..3 {
+        let gate = cache_part_offset(cache, slot.to_u32(), 0)?
+        let up = cache_part_offset(cache, slot.to_u32(), 1)?
+        let down = cache_part_offset(cache, slot.to_u32(), 2)?
+        let base = cache_slot_offset(cache, slot.to_u32())?
+        assert gate == base
+        assert up == base + cache.gate_slot_bytes
+        assert down == base + cache.gate_slot_bytes + cache.up_slot_bytes
+        assert up >= gate + cache.gate_slot_bytes
+        assert down >= up + cache.up_slot_bytes
+        assert down + cache.down_slot_bytes == base + cache.slot_total_bytes
+        if slot > 0 {
+            let prev_end = cache_slot_offset(cache, (slot - 1).to_u32())? + cache.slot_total_bytes
+            assert base == prev_end
+        }
+    }
+    let overflow = try {
+        let _ = cache_slot_bytes(4294967295, 18446744073709551615)?
+        false
+    } catch {
+        WeightsError.BadShape { name: _ } => true,
+        WeightsError.Load { source: _ } => false,
+        WeightsError.Config { source: _ } => false,
+        WeightsError.Cuda { source: _ } => false,
+        WeightsError.MissingTensor { name: _ } => false,
+        WeightsError.UnexpectedTensor { name: _ } => false,
+        WeightsError.BadType { name: _, ggml_type: _ } => false,
+        WeightsError.BadExpertIds => false,
+        WeightsError.LayerOutOfRange => false,
+        WeightsError.Budget { needed: _, free_bytes: _ } => false,
+        WeightsError.Io => false,
+    }
+    assert overflow
+    let bad_slot = try {
+        let _ = cache_slot_offset(cache, 3)?
+        false
+    } catch {
+        WeightsError.BadShape { name: _ } => true,
+        WeightsError.Load { source: _ } => false,
+        WeightsError.Config { source: _ } => false,
+        WeightsError.Cuda { source: _ } => false,
+        WeightsError.MissingTensor { name: _ } => false,
+        WeightsError.UnexpectedTensor { name: _ } => false,
+        WeightsError.BadType { name: _, ggml_type: _ } => false,
+        WeightsError.BadExpertIds => false,
+        WeightsError.LayerOutOfRange => false,
+        WeightsError.Budget { needed: _, free_bytes: _ } => false,
+        WeightsError.Io => false,
+    }
+    assert bad_slot
+}
+
+test "budget cap sizing returns 0 slots when VRAM is tight and bounds ample VRAM" {
+    let reserved = cache_reserved_bytes()
+    assert reserved == BUDGET_MARGIN + CACHE_STATE_HEADROOM
+    assert expert_cache_slots(reserved, reserved, 2048, CACHE_MAX_BYTES) == 0
+    assert expert_cache_slots(reserved + 100, reserved, 2048, CACHE_MAX_BYTES) == 0
+    assert expert_cache_slots(reserved + 4096, reserved, 0, CACHE_MAX_BYTES) == 0
+    assert expert_cache_slots(reserved + 4096, reserved, 2048, CACHE_MAX_BYTES) == 2
+    let ample_free = reserved + 8589934592
+    let ample = expert_cache_slots(ample_free, reserved, 2097152, CACHE_MAX_BYTES)
+    assert ample == 1024
+    assert ample.to_u64() * 2097152 <= CACHE_MAX_BYTES
+    let uncapped = expert_cache_slots(ample_free, reserved, 2097152, 8589934592)
+    assert uncapped > ample
+}
+
+test "host cached staging matches uncached bytes for misses hits and duplicates" {
+    let weights = plan_fixture(default_opts())?
+    let cache = fixture_cache(2)?
+    let cache_host = zero_bytes(cache.bytes)
+    let stage_cached = zero_bytes(weights.stage.bytes)
+    let stage_plain = zero_bytes(weights.stage.bytes)
+    let ids: [u32] = [3, 3]
+    host_stage_ids(weights, 0, ids, mut cache, mut cache_host, mut stage_cached)?
+    uncached_stage_ids(weights, 0, ids, mut stage_plain)?
+    assert weight_bytes_eq(stage_cached, stage_plain)
+    assert cache.index.misses == 1
+    assert cache.index.hits == 1
+    let ids2: [u32] = [1, 0]
+    let stage_cached2 = zero_bytes(weights.stage.bytes)
+    let stage_plain2 = zero_bytes(weights.stage.bytes)
+    host_stage_ids(weights, 0, ids2, mut cache, mut cache_host, mut stage_cached2)?
+    uncached_stage_ids(weights, 0, ids2, mut stage_plain2)?
+    assert weight_bytes_eq(stage_cached2, stage_plain2)
+    let ids3: [u32] = [1, 2]
+    let stage_cached3 = zero_bytes(weights.stage.bytes)
+    let stage_plain3 = zero_bytes(weights.stage.bytes)
+    host_stage_ids(weights, 1, ids3, mut cache, mut cache_host, mut stage_cached3)?
+    uncached_stage_ids(weights, 1, ids3, mut stage_plain3)?
+    assert weight_bytes_eq(stage_cached3, stage_plain3)
+}
+
