@@ -1,0 +1,434 @@
+namespace hemoptx
+
+priv fn decode_test_index() -> TokenizerIndex {
+    let extra: Vec<str> = []
+    extra.push("<eos>")
+    bpe_push_mapped(mut extra, "\nUs")
+    bpe_push_mapped(mut extra, "er")
+    bpe_push_mapped(mut extra, ":")
+    let types: Vec<i32> = [3, 1, 1, 1]
+    let mut_meta = bpe_meta(.Some("qwen2"), extra, types, [])
+    mut_meta.eos_token_id = .Some(256)
+    mut_meta.special_tokens = [SpecialToken { id: 256, text: "<eos>", token_type: 3 }]
+    build_tokenizer_index(mut_meta)
+}
+
+priv fn decode_test_cfg(max_new_tokens: u32, max_ctx: u32, prefill_chunk: u32) -> DecodeConfig {
+    DecodeConfig {
+        max_new_tokens: max_new_tokens,
+        max_ctx: max_ctx,
+        prefill_chunk: prefill_chunk,
+        sample_params: greedy_sample_params(),
+        seed: 1,
+        stop_token_ids: [],
+        stop_strings: [],
+        skip_special_tokens: true,
+    }
+}
+
+priv fn decode_peak_logits(vocab: u32, peak: u32) -> Vec<f32> {
+    let logits: Vec<f32> = []
+    for i in 0..vocab.to_u64() {
+        if i.to_u32() == peak {
+            logits.push(10.0)
+        } else {
+            logits.push(0.0)
+        }
+    }
+    logits
+}
+
+priv fn decode_prefill_calls(prompt_len: u64, prefill_chunk: u32) -> u64 {
+    let chunk = prefill_chunk.to_u64()
+    if chunk == 0 {
+        return 0
+    }
+    (prompt_len + chunk - 1) / chunk
+}
+
+priv fn decode_script_peak(script: [u32], prefill_calls: u64, call_index: u64) -> u32 {
+    if script.len() == 0 {
+        return 0
+    }
+    if call_index < prefill_calls {
+        return script[0]
+    }
+    let step = call_index - prefill_calls + 1
+    if step < script.len() {
+        return script[step]
+    }
+    script[script.len() - 1]
+}
+
+priv fn decode_ids_eq(got: [u32], expect: [u32]) -> bool {
+    if got.len() != expect.len() {
+        return false
+    }
+    for i in 0..got.len() {
+        if got[i] != expect[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn decode_join(chunks: [str]) -> str {
+    let out = ""
+    for c in chunks {
+        out.push(c)
+    }
+    out
+}
+
+priv fn decode_err_empty() -> DecodeError {
+    let idx = decode_test_index()
+    let prompt: [u32] = []
+    let cfg = decode_test_cfg(4, 16, 2)
+    try {
+        run_decode_loop(idx, prompt, cfg, { _tokens =>
+            decode_peak_logits(vocab_size(idx.meta), 0)
+        }, { _chunk =>
+            true
+        })?
+        .InvalidConfig
+    } catch {
+        e => e
+    }
+}
+
+priv fn decode_err_chunk() -> DecodeError {
+    let idx = decode_test_index()
+    let prompt: Vec<u32> = [72, 105]
+    let cfg = decode_test_cfg(4, 16, 0)
+    try {
+        run_decode_loop(idx, prompt, cfg, { _tokens =>
+            decode_peak_logits(vocab_size(idx.meta), 0)
+        }, { _chunk =>
+            true
+        })?
+        .EmptyPrompt
+    } catch {
+        e => e
+    }
+}
+
+priv fn decode_err_ctx() -> DecodeError {
+    let idx = decode_test_index()
+    let prompt: Vec<u32> = [72, 105, 33]
+    let cfg = decode_test_cfg(4, 2, 2)
+    try {
+        run_decode_loop(idx, prompt, cfg, { _tokens =>
+            decode_peak_logits(vocab_size(idx.meta), 0)
+        }, { _chunk =>
+            true
+        })?
+        .EmptyPrompt
+    } catch {
+        e => e
+    }
+}
+
+test "multi chunk prefill feeds prompt slices before token decode" {
+    let idx = decode_test_index()
+    let prompt: Vec<u32> = [72, 101, 108, 108, 111]
+    let script: Vec<u32> = [33, 256]
+    let cfg = DecodeConfig {
+        max_new_tokens: 8,
+        max_ctx: 32,
+        prefill_chunk: 2,
+        sample_params: greedy_sample_params(),
+        seed: 1,
+        stop_token_ids: [256],
+        stop_strings: [],
+        skip_special_tokens: true,
+    }
+    let calls: Vec<u32> = []
+    let call_index: u64 = 0
+    let prefill_calls = decode_prefill_calls(prompt.len(), cfg.prefill_chunk)
+    let streamed: Vec<str> = []
+    let result = run_decode_loop(idx, prompt, cfg, { tokens =>
+        calls.push(tokens.len().to_u32())
+        let peak = decode_script_peak(script, prefill_calls, call_index)
+        call_index += 1
+        decode_peak_logits(vocab_size(idx.meta), peak)
+    }, { chunk =>
+        streamed.push(chunk.clone())
+        true
+    })?
+    assert calls.len() >= 3
+    assert calls[0] == 2
+    assert calls[1] == 2
+    assert calls[2] == 1
+    for i in 3..calls.len() {
+        assert calls[i] == 1
+    }
+    assert result.prompt_tokens == 5
+    assert decode_ids_eq(result.generated_ids, [33])
+    assert result.text == "!"
+    assert result.finish_reason == .StopToken
+    assert decode_join(streamed) == "!"
+}
+
+test "greedy decode stops on eos and omits the stop token" {
+    let idx = decode_test_index()
+    let prompt: Vec<u32> = [72, 105]
+    let script: Vec<u32> = [33, 256]
+    let cfg = DecodeConfig {
+        max_new_tokens: 8,
+        max_ctx: 32,
+        prefill_chunk: 4,
+        sample_params: greedy_sample_params(),
+        seed: 7,
+        stop_token_ids: [256],
+        stop_strings: [],
+        skip_special_tokens: true,
+    }
+    let call_index: u64 = 0
+    let prefill_calls = decode_prefill_calls(prompt.len(), cfg.prefill_chunk)
+    let streamed: Vec<str> = []
+    let result = run_decode_loop(idx, prompt, cfg, { _tokens =>
+        let peak = decode_script_peak(script, prefill_calls, call_index)
+        call_index += 1
+        decode_peak_logits(vocab_size(idx.meta), peak)
+    }, { chunk =>
+        streamed.push(chunk.clone())
+        true
+    })?
+    assert decode_ids_eq(result.generated_ids, [33])
+    assert result.generated_tokens == 1
+    assert result.text == "!"
+    assert result.finish_reason == .StopToken
+    assert result.matched_stop_string is .None
+    assert decode_join(streamed) == "!"
+    assert !decode_join(streamed).contains("<eos>")
+}
+
+test "stop string across three tokens is held back and not emitted" {
+    let idx = decode_test_index()
+    let prompt: Vec<u32> = [72, 105]
+    let script: Vec<u32> = [33, 257, 258, 259]
+    let cfg = DecodeConfig {
+        max_new_tokens: 8,
+        max_ctx: 32,
+        prefill_chunk: 2,
+        sample_params: greedy_sample_params(),
+        seed: 3,
+        stop_token_ids: [],
+        stop_strings: ["\nUser:"],
+        skip_special_tokens: true,
+    }
+    let call_index: u64 = 0
+    let prefill_calls = decode_prefill_calls(prompt.len(), cfg.prefill_chunk)
+    let streamed: Vec<str> = []
+    let result = run_decode_loop(idx, prompt, cfg, { _tokens =>
+        let peak = decode_script_peak(script, prefill_calls, call_index)
+        call_index += 1
+        decode_peak_logits(vocab_size(idx.meta), peak)
+    }, { chunk =>
+        streamed.push(chunk.clone())
+        true
+    })?
+    let joined = decode_join(streamed)
+    assert result.finish_reason == .StopString
+    assert result.matched_stop_string is .Some(s) && s == "\nUser:"
+    assert result.text == "!"
+    assert joined == "!"
+    assert !joined.contains("\nUser:")
+    assert !joined.contains("User")
+    assert decode_ids_eq(result.generated_ids, [33, 257, 258, 259])
+}
+
+test "max_new_tokens limit returns Length" {
+    let idx = decode_test_index()
+    let prompt: Vec<u32> = [65]
+    let script: Vec<u32> = [66, 67, 68, 69]
+    let cfg = decode_test_cfg(3, 32, 1)
+    let call_index: u64 = 0
+    let prefill_calls = decode_prefill_calls(prompt.len(), cfg.prefill_chunk)
+    let result = run_decode_loop(idx, prompt, cfg, { _tokens =>
+        let peak = decode_script_peak(script, prefill_calls, call_index)
+        call_index += 1
+        decode_peak_logits(vocab_size(idx.meta), peak)
+    }, { _chunk =>
+        true
+    })?
+    assert result.finish_reason == .Length
+    assert result.generated_tokens == 3
+    assert decode_ids_eq(result.generated_ids, [66, 67, 68])
+    assert result.text == "BCD"
+}
+
+test "max_ctx limit returns ContextFull" {
+    let idx = decode_test_index()
+    let prompt: Vec<u32> = [65, 66]
+    let script: Vec<u32> = [67, 68, 69]
+    let cfg = decode_test_cfg(8, 4, 2)
+    let call_index: u64 = 0
+    let prefill_calls = decode_prefill_calls(prompt.len(), cfg.prefill_chunk)
+    let result = run_decode_loop(idx, prompt, cfg, { _tokens =>
+        let peak = decode_script_peak(script, prefill_calls, call_index)
+        call_index += 1
+        decode_peak_logits(vocab_size(idx.meta), peak)
+    }, { _chunk =>
+        true
+    })?
+    assert result.finish_reason == .ContextFull
+    assert result.generated_tokens == 2
+    assert decode_ids_eq(result.generated_ids, [67, 68])
+    assert result.text == "CD"
+}
+
+test "callback returning false cancels with Cancelled" {
+    let idx = decode_test_index()
+    let prompt: Vec<u32> = [65]
+    let script: Vec<u32> = [66, 67, 68]
+    let cfg = decode_test_cfg(8, 32, 1)
+    let call_index: u64 = 0
+    let prefill_calls = decode_prefill_calls(prompt.len(), cfg.prefill_chunk)
+    let seen: u32 = 0
+    let result = run_decode_loop(idx, prompt, cfg, { _tokens =>
+        let peak = decode_script_peak(script, prefill_calls, call_index)
+        call_index += 1
+        decode_peak_logits(vocab_size(idx.meta), peak)
+    }, { _chunk =>
+        seen += 1
+        false
+    })?
+    assert result.finish_reason == .Cancelled
+    assert result.generated_tokens == 1
+    assert decode_ids_eq(result.generated_ids, [66])
+    assert result.text == "B"
+    assert seen >= 1
+}
+
+test "split utf8 emoji and cjk stream without partial bytes" {
+    let idx = decode_test_index()
+    let prompt: Vec<u32> = [65]
+    let emoji = std.bytes.of_str("😀")
+    let cjk = std.bytes.of_str("你")
+    assert emoji.len() == 4
+    assert cjk.len() == 3
+    let script: Vec<u32> = []
+    script.push(emoji[0].to_u32())
+    script.push(emoji[1].to_u32())
+    script.push(emoji[2].to_u32())
+    script.push(emoji[3].to_u32())
+    script.push(cjk[0].to_u32())
+    script.push(cjk[1].to_u32())
+    script.push(cjk[2].to_u32())
+    script.push(256)
+    let cfg = DecodeConfig {
+        max_new_tokens: 16,
+        max_ctx: 32,
+        prefill_chunk: 1,
+        sample_params: greedy_sample_params(),
+        seed: 9,
+        stop_token_ids: [256],
+        stop_strings: [],
+        skip_special_tokens: true,
+    }
+    let call_index: u64 = 0
+    let prefill_calls = decode_prefill_calls(prompt.len(), cfg.prefill_chunk)
+    let streamed: Vec<str> = []
+    let result = run_decode_loop(idx, prompt, cfg, { _tokens =>
+        let peak = decode_script_peak(script, prefill_calls, call_index)
+        call_index += 1
+        decode_peak_logits(vocab_size(idx.meta), peak)
+    }, { chunk =>
+        streamed.push(chunk.clone())
+        true
+    })?
+    assert result.finish_reason == .StopToken
+    assert result.text == "😀你"
+    let joined = decode_join(streamed)
+    assert joined == "😀你"
+    for chunk in streamed {
+        assert std.bytes.is_valid_utf8(std.bytes.of_str(chunk))
+        assert chunk != ""
+    }
+}
+
+test "empty prompt returns EmptyPrompt" {
+    assert decode_err_empty() == .EmptyPrompt
+}
+
+test "prefill_chunk zero returns InvalidConfig" {
+    assert decode_err_chunk() == .InvalidConfig
+}
+
+test "prompt longer than max_ctx returns ContextTooSmall" {
+    assert decode_err_ctx() == .ContextTooSmall
+}
+
+test "max_new_tokens zero returns Length after prefill" {
+    let idx = decode_test_index()
+    let prompt: Vec<u32> = [65, 66]
+    let cfg = decode_test_cfg(0, 16, 2)
+    let calls: u32 = 0
+    let result = run_decode_loop(idx, prompt, cfg, { _tokens =>
+        calls += 1
+        decode_peak_logits(vocab_size(idx.meta), 67)
+    }, { _chunk =>
+        true
+    })?
+    assert calls == 1
+    assert result.finish_reason == .Length
+    assert result.generated_tokens == 0
+    assert result.text == ""
+}
+
+test "prompt that fills max_ctx returns ContextFull" {
+    let idx = decode_test_index()
+    let prompt: Vec<u32> = [65, 66]
+    let cfg = decode_test_cfg(8, 2, 2)
+    let result = run_decode_loop(idx, prompt, cfg, { _tokens =>
+        decode_peak_logits(vocab_size(idx.meta), 67)
+    }, { _chunk =>
+        true
+    })?
+    assert result.finish_reason == .ContextFull
+    assert result.generated_tokens == 0
+}
+
+test "empty stop strings are ignored while streaming" {
+    let idx = decode_test_index()
+    let prompt: Vec<u32> = [65]
+    let script: Vec<u32> = [66, 256]
+    let cfg = DecodeConfig {
+        max_new_tokens: 8,
+        max_ctx: 32,
+        prefill_chunk: 1,
+        sample_params: greedy_sample_params(),
+        seed: 1,
+        stop_token_ids: [256],
+        stop_strings: ["", ""],
+        skip_special_tokens: true,
+    }
+    let call_index: u64 = 0
+    let prefill_calls = decode_prefill_calls(prompt.len(), cfg.prefill_chunk)
+    let streamed: Vec<str> = []
+    let result = run_decode_loop(idx, prompt, cfg, { _tokens =>
+        let peak = decode_script_peak(script, prefill_calls, call_index)
+        call_index += 1
+        decode_peak_logits(vocab_size(idx.meta), peak)
+    }, { chunk =>
+        streamed.push(chunk.clone())
+        true
+    })?
+    assert result.finish_reason == .StopToken
+    assert result.text == "B"
+    assert decode_join(streamed) == "B"
+}
+
+test "decode config skip_special_tokens defaults to true" {
+    let cfg = DecodeConfig {
+        max_new_tokens: 1,
+        max_ctx: 8,
+        prefill_chunk: 1,
+        sample_params: greedy_sample_params(),
+        seed: 1,
+        stop_token_ids: [],
+        stop_strings: [],
+    }
+    assert cfg.skip_special_tokens
+}
