@@ -949,7 +949,7 @@ priv fn layer_slot(layer: LayerState, which: u32) -> StateRegion fails { StateEr
     fail .WrongLayerKind
 }
 
-priv fn state_slot_ptr(state: Qwen4State, seq: u32, layer: u32, which: u32) -> u64 fails { StateError } {
+priv fn state_region_ptr(state: Qwen4State, seq: u32, layer: u32, which: u32) -> u64 fails { StateError } {
     if seq >= state.plan.params.n_seqs {
         fail .SeqOutOfRange
     }
