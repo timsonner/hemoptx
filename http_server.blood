@@ -1,0 +1,966 @@
+namespace hemoptx
+
+@derive(Copy, Eq, Show)
+pub struct HttpLimits {
+    pub max_request_line_bytes: u64 = 4096
+    pub max_header_bytes: u64 = 16384
+    pub max_headers: u64 = 64
+    pub max_body_bytes: u64 = 4194304
+    pub read_timeout_ms: u64 = 30000
+    pub write_timeout_ms: u64 = 30000
+}
+
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub version: str
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub reason: str
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum HttpParseError {
+    BadRequest
+    PayloadTooLarge
+    HeadersTooLarge
+    LengthRequired
+    UnsupportedVersion
+    MalformedChunked
+    UnexpectedEof
+}
+
+@derive(Copy, Eq, Show)
+pub enum HttpIoError {
+    Bind
+    Accept
+    Read
+    Write
+    Timeout
+    Closed
+}
+
+@derive(Eq, Show)
+pub struct Route {
+    pub method: str
+    pub path: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum RouteMatch {
+    Found { index: u64 }
+    NotFound
+    MethodNotAllowed
+}
+
+@derive(Copy)
+pub struct SseWriter {
+    pub headers_written: bool
+}
+
+pub linear struct HttpListener {
+    fd: std.os.Fd
+    pub host: str
+    pub port: u16
+    pub limits: HttpLimits
+}
+
+priv const LOOPBACK_HOST: str = "127.0.0.1"
+priv const LISTEN_BACKLOG: i32 = 128
+priv const READ_CHUNK: u64 = 4096
+priv const CR: u8 = '\r'
+priv const LF: u8 = '\n'
+priv const SP: u8 = ' '
+priv const HTAB: u8 = '\t'
+priv const MAX_CHUNK_LINE_BYTES: u64 = 64
+
+priv fn default_http_limits() -> HttpLimits {
+    HttpLimits {}
+}
+
+priv fn http_parse_error_status(err: HttpParseError) -> u16 {
+    match err {
+        .BadRequest => 400,
+        .PayloadTooLarge => 413,
+        .HeadersTooLarge => 431,
+        .LengthRequired => 411,
+        .UnsupportedVersion => 505,
+        .MalformedChunked => 400,
+        .UnexpectedEof => 400,
+    }
+}
+
+priv fn http_status_reason(status: u16) -> str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        505 => "HTTP Version Not Supported",
+        _ => "OK",
+    }
+}
+
+priv fn header_name_eq(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+priv fn header_value(req: HttpRequest, name: str) -> Option<str> {
+    for h in req.headers {
+        if header_name_eq(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn header_value_of(headers: [HttpHeader], name: str) -> Option<str> {
+    for h in headers {
+        if header_name_eq(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn connection_has_token(value: str, token: str) -> bool {
+    let parts = value.split(",")
+    for p in parts {
+        if header_name_eq(p.trim(), token) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wants_keep_alive(req: HttpRequest) -> bool {
+    if req.version != "HTTP/1.1" {
+        if header_value(req, "Connection") is .Some(conn) {
+            return connection_has_token(conn, "keep-alive")
+        }
+        return false
+    }
+    if header_value(req, "Connection") is .Some(conn) {
+        if connection_has_token(conn, "close") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn json_escape_into(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+priv fn error_json_body(status: u16, err_type: str, message: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":{\"message\":")
+    json_escape_into(mut out, message)
+    out.push_str(",\"type\":")
+    json_escape_into(mut out, err_type)
+    out.push_str(",\"code\":")
+    out.push_u64(status.to_u64())
+    out.push_str("}}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_header(mut headers: Vec<HttpHeader>, name: str, value: str) {
+    headers.push(HttpHeader { name: name.clone(), value: value.clone() })
+}
+
+priv fn response_json(status: u16, json_body: str) -> HttpResponse {
+    let headers: Vec<HttpHeader> = []
+    push_header(mut headers, "Content-Type", "application/json")
+    HttpResponse {
+        status: status,
+        reason: http_status_reason(status),
+        headers: headers,
+        body: std.bytes.of_str(json_body),
+    }
+}
+
+priv fn response_text(status: u16, text_body: str) -> HttpResponse {
+    let headers: Vec<HttpHeader> = []
+    push_header(mut headers, "Content-Type", "text/plain; charset=utf-8")
+    HttpResponse {
+        status: status,
+        reason: http_status_reason(status),
+        headers: headers,
+        body: std.bytes.of_str(text_body),
+    }
+}
+
+priv fn response_error(status: u16, err_type: str, message: str) -> HttpResponse {
+    let headers: Vec<HttpHeader> = []
+    push_header(mut headers, "Content-Type", "application/json")
+    HttpResponse {
+        status: status,
+        reason: http_status_reason(status),
+        headers: headers,
+        body: error_json_body(status, err_type, message),
+    }
+}
+
+priv fn is_tchar(b: u8) -> bool {
+    if std.text.is_ascii_alnum(b) {
+        return true
+    }
+    match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => false,
+    }
+}
+
+priv fn is_token(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_tchar(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_to_str(buf: [u8], from: u64, to: u64) -> str fails { HttpParseError } {
+    if from > to || to > buf.len() {
+        fail .BadRequest
+    }
+    std.text.from_utf8_slice(buf[from..to]) catch {
+        std.Malformed { at: _ } => fail .BadRequest,
+    }
+}
+
+priv fn find_crlf(buf: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 1 < buf.len() {
+        if buf[i] == CR && buf[i + 1] == LF {
+            return i
+        }
+        i += 1
+    }
+    buf.len()
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 {
+        return .None
+    }
+    let at = std.bytes.find(buf, 0, buf.len(), b"\r\n\r\n")
+    if at == buf.len() {
+        .None
+    } else {
+        .Some(at)
+    }
+}
+
+priv fn parse_u64_digits(s: str) -> u64 fails { HttpParseError } {
+    if s.len() == 0 {
+        fail .BadRequest
+    }
+    if s.byte(0) == '-' || s.byte(0) == '+' {
+        fail .BadRequest
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            fail .BadRequest
+        }
+    }
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fail .BadRequest,
+        std.Overflow {} => fail .BadRequest,
+    }
+}
+
+priv fn hex_nibble(b: u8) -> u64 fails { HttpParseError } {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_u64()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (b - 'a').to_u64() + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        return (b - 'A').to_u64() + 10
+    }
+    fail .MalformedChunked
+}
+
+priv fn parse_chunk_size(line: str) -> u64 fails { HttpParseError } {
+    let size_part = try {
+        let pair = line.split_once(";")?
+        pair.before
+    } catch {
+        std.NotFound {} => line,
+    }
+    let trimmed = size_part.trim()
+    if trimmed.len() == 0 {
+        fail .MalformedChunked
+    }
+    let n: u64 = 0
+    for i in 0..trimmed.len() {
+        let nib = hex_nibble(trimmed.byte(i))?
+        if n > (std.u64.MAX - nib) / 16 {
+            fail .MalformedChunked
+        }
+        n = n * 16 + nib
+    }
+    n
+}
+
+priv fn split_target(target: str) -> (str, str) fails { HttpParseError } {
+    if target.len() == 0 {
+        fail .BadRequest
+    }
+    if target.byte(0) != '/' {
+        fail .BadRequest
+    }
+    let q = try {
+        target.find("?")?
+    } catch {
+        std.NotFound {} => target.len(),
+    }
+    if q == target.len() {
+        (target.clone(), "")
+    } else {
+        let path = bytes_to_str(std.bytes.of_str(target), 0, q)?
+        let query = bytes_to_str(std.bytes.of_str(target), q + 1, target.len())?
+        (path, query)
+    }
+}
+
+priv fn parse_request_line(line: str, limits: HttpLimits) -> (str, str, str, str) fails { HttpParseError } {
+    if line.len() > limits.max_request_line_bytes {
+        fail .HeadersTooLarge
+    }
+    if line.len() == 0 {
+        fail .BadRequest
+    }
+    let first = try {
+        line.split_once(" ")?
+    } catch {
+        std.NotFound {} => fail .BadRequest,
+    }
+    let second = try {
+        first.after.split_once(" ")?
+    } catch {
+        std.NotFound {} => fail .BadRequest,
+    }
+    if second.after.contains(" ") {
+        fail .BadRequest
+    }
+    let method = first.before.clone()
+    let target = second.before.clone()
+    let version = second.after.clone()
+    if !is_token(method) {
+        fail .BadRequest
+    }
+    if version != "HTTP/1.1" {
+        if version.starts_with("HTTP/") {
+            fail .UnsupportedVersion
+        }
+        fail .BadRequest
+    }
+    let (path, query) = split_target(target)?
+    (method, path, query, version)
+}
+
+priv fn parse_header_line(line: str) -> HttpHeader fails { HttpParseError } {
+    if line.len() == 0 {
+        fail .BadRequest
+    }
+    if line.byte(0) == SP || line.byte(0) == HTAB {
+        fail .BadRequest
+    }
+    let colon = try {
+        line.find(":")?
+    } catch {
+        std.NotFound {} => fail .BadRequest,
+    }
+    if colon == 0 {
+        fail .BadRequest
+    }
+    let name = bytes_to_str(std.bytes.of_str(line), 0, colon)?
+    if !is_token(name) {
+        fail .BadRequest
+    }
+    let raw_value = bytes_to_str(std.bytes.of_str(line), colon + 1, line.len())?
+    HttpHeader { name: name, value: raw_value.trim() }
+}
+
+priv fn count_named(headers: [HttpHeader], name: str) -> u64 {
+    let n: u64 = 0
+    for h in headers {
+        if header_name_eq(h.name, name) {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn collect_content_length(headers: [HttpHeader]) -> Option<u64> fails { HttpParseError } {
+    let found: Option<u64> = .None
+    for h in headers {
+        if header_name_eq(h.name, "Content-Length") {
+            if found is .Some(_) {
+                fail .BadRequest
+            }
+            found = .Some(parse_u64_digits(h.value.trim())?)
+        }
+    }
+    found
+}
+
+priv fn transfer_encoding_chunked(headers: [HttpHeader]) -> bool fails { HttpParseError } {
+    let .Some(raw) = header_value_of(headers, "Transfer-Encoding") else {
+        return false
+    }
+    if count_named(headers, "Transfer-Encoding") > 1 {
+        fail .BadRequest
+    }
+    let parts = raw.split(",")
+    let saw_chunked = false
+    let saw_other = false
+    for p in parts {
+        let tok = p.trim()
+        if tok.len() == 0 {
+            fail .BadRequest
+        }
+        if header_name_eq(tok, "chunked") {
+            if saw_chunked {
+                fail .BadRequest
+            }
+            saw_chunked = true
+        } else {
+            saw_other = true
+        }
+    }
+    if saw_other {
+        fail .BadRequest
+    }
+    saw_chunked
+}
+
+priv fn method_requires_length(method: str) -> bool {
+    method == "POST" || method == "PUT" || method == "PATCH"
+}
+
+priv fn max_wire_body_bytes(limits: HttpLimits) -> u64 {
+    limits.max_body_bytes + limits.max_header_bytes
+}
+
+priv fn check_post_header_wire(buf: [u8], body_start: u64, limits: HttpLimits) fails { HttpParseError } {
+    if buf.len() > body_start && buf.len() - body_start > max_wire_body_bytes(limits) {
+        fail .PayloadTooLarge
+    }
+}
+
+priv fn chunk_line_end(buf: [u8], from: u64) -> u64 fails { HttpParseError } {
+    let line_end = find_crlf(buf, from)
+    if line_end == buf.len() {
+        if buf.len() > from && buf.len() - from > MAX_CHUNK_LINE_BYTES {
+            fail .MalformedChunked
+        }
+        fail .UnexpectedEof
+    }
+    if line_end - from > MAX_CHUNK_LINE_BYTES {
+        fail .MalformedChunked
+    }
+    line_end
+}
+
+priv fn parse_chunked_body(buf: [u8], start: u64, limits: HttpLimits) -> (Vec<u8>, u64) fails { HttpParseError } {
+    check_post_header_wire(buf, start, limits)?
+    let body: Vec<u8> = []
+    let at = start
+    loop {
+        if at >= buf.len() {
+            fail .UnexpectedEof
+        }
+        let line_end = chunk_line_end(buf, at)?
+        let line = bytes_to_str(buf, at, line_end)?
+        let size = parse_chunk_size(line)?
+        at = line_end + 2
+        if size == 0 {
+            loop {
+                if at >= buf.len() {
+                    fail .UnexpectedEof
+                }
+                let trailer_end = chunk_line_end(buf, at)?
+                if trailer_end == at {
+                    at += 2
+                    return (body, at)
+                }
+                at = trailer_end + 2
+                check_post_header_wire(buf, start, limits)?
+                continue
+            }
+        }
+        if size > limits.max_body_bytes || body.len() > limits.max_body_bytes - size {
+            fail .PayloadTooLarge
+        }
+        if at + size + 2 > buf.len() {
+            fail .UnexpectedEof
+        }
+        for i in 0..size {
+            body.push(buf[at + i])
+        }
+        at += size
+        if buf[at] != CR || buf[at + 1] != LF {
+            fail .MalformedChunked
+        }
+        at += 2
+        check_post_header_wire(buf, start, limits)?
+        continue
+    }
+}
+
+priv fn copy_range(buf: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in from..to {
+        out.push(buf[i])
+    }
+    out
+}
+
+priv fn parse_http_request_bytes(buf: [u8], limits: HttpLimits) -> HttpRequest fails { HttpParseError } {
+    let .Some(header_at) = find_header_end(buf) else {
+        if buf.len() > limits.max_header_bytes + limits.max_request_line_bytes {
+            fail .HeadersTooLarge
+        }
+        fail .UnexpectedEof
+    }
+    let line_end = find_crlf(buf, 0)
+    if line_end == buf.len() || line_end > header_at {
+        fail .BadRequest
+    }
+    let request_line = bytes_to_str(buf, 0, line_end)?
+    let (method, path, query, version) = parse_request_line(request_line, limits)?
+    let header_bytes = header_at - (line_end + 2)
+    if header_bytes > limits.max_header_bytes {
+        fail .HeadersTooLarge
+    }
+    let headers: Vec<HttpHeader> = []
+    let at = line_end + 2
+    while at < header_at {
+        let hend = find_crlf(buf, at)
+        if hend == buf.len() || hend > header_at {
+            fail .BadRequest
+        }
+        let line = bytes_to_str(buf, at, hend)?
+        headers.push(parse_header_line(line)?)
+        if headers.len() > limits.max_headers {
+            fail .HeadersTooLarge
+        }
+        at = hend + 2
+    }
+    if header_value_of(headers, "Host") is .None {
+        fail .BadRequest
+    }
+    if count_named(headers, "Host") > 1 {
+        fail .BadRequest
+    }
+    let chunked = transfer_encoding_chunked(headers)?
+    let content_length = collect_content_length(headers)?
+    if chunked && content_length is .Some(_) {
+        fail .BadRequest
+    }
+    let body_start = header_at + 4
+    let body: Vec<u8> = []
+    if chunked {
+        let (parsed, _) = parse_chunked_body(buf, body_start, limits)?
+        body = parsed
+    } else if content_length is .Some(n) {
+        if n > limits.max_body_bytes {
+            fail .PayloadTooLarge
+        }
+        if body_start + n > buf.len() {
+            fail .UnexpectedEof
+        }
+        body = copy_range(buf, body_start, body_start + n)
+    } else if method_requires_length(method) {
+        fail .LengthRequired
+    }
+    HttpRequest {
+        method: method,
+        path: path,
+        query: query,
+        version: version,
+        headers: headers,
+        body: body,
+    }
+}
+
+priv fn request_complete(buf: [u8], limits: HttpLimits) -> bool fails { HttpParseError } {
+    let .Some(header_at) = find_header_end(buf) else {
+        if buf.len() > limits.max_header_bytes + limits.max_request_line_bytes + 4 {
+            fail .HeadersTooLarge
+        }
+        return false
+    }
+    let line_end = find_crlf(buf, 0)
+    if line_end == buf.len() || line_end > header_at {
+        fail .BadRequest
+    }
+    let request_line = bytes_to_str(buf, 0, line_end)?
+    let (method, _, _, _) = parse_request_line(request_line, limits)?
+    let header_bytes = header_at - (line_end + 2)
+    if header_bytes > limits.max_header_bytes {
+        fail .HeadersTooLarge
+    }
+    let headers: Vec<HttpHeader> = []
+    let at = line_end + 2
+    while at < header_at {
+        let hend = find_crlf(buf, at)
+        if hend == buf.len() || hend > header_at {
+            fail .BadRequest
+        }
+        let line = bytes_to_str(buf, at, hend)?
+        headers.push(parse_header_line(line)?)
+        if headers.len() > limits.max_headers {
+            fail .HeadersTooLarge
+        }
+        at = hend + 2
+    }
+    let chunked = transfer_encoding_chunked(headers)?
+    let content_length = collect_content_length(headers)?
+    if chunked && content_length is .Some(_) {
+        fail .BadRequest
+    }
+    let body_start = header_at + 4
+    if chunked {
+        check_post_header_wire(buf, body_start, limits)?
+        let parsed = try {
+            parse_chunked_body(buf, body_start, limits)?
+        } catch {
+            HttpParseError.UnexpectedEof => return false,
+            HttpParseError.BadRequest => fail .BadRequest,
+            HttpParseError.PayloadTooLarge => fail .PayloadTooLarge,
+            HttpParseError.HeadersTooLarge => fail .HeadersTooLarge,
+            HttpParseError.LengthRequired => fail .LengthRequired,
+            HttpParseError.UnsupportedVersion => fail .UnsupportedVersion,
+            HttpParseError.MalformedChunked => fail .MalformedChunked,
+        }
+        let _ = parsed
+        return true
+    }
+    if content_length is .Some(n) {
+        if n > limits.max_body_bytes {
+            fail .PayloadTooLarge
+        }
+        return buf.len() >= body_start + n
+    }
+    if method_requires_length(method) {
+        fail .LengthRequired
+    }
+    true
+}
+
+priv fn timeout_i32(ms: u64) -> i32 {
+    if ms == 0 {
+        return -1
+    }
+    if ms > 2147483647 {
+        return 2147483647
+    }
+    ms.to_i32()
+}
+
+priv fn wait_fd(fd: std.os.Fd, events: i16, timeout_ms: u64) needs { std.os.Libc } fails { HttpIoError } {
+    let batch = std.os.poll_batch_fd(fd.borrow(), events)
+    let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_i32(timeout_ms)) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR {
+                return wait_fd(fd, events, timeout_ms)?
+            }
+            fail .Read
+        },
+    }
+    if ready == 0 {
+        fail .Timeout
+    }
+    if ready < 0 {
+        fail .Read
+    }
+}
+
+priv fn read_some(conn: std.os.Fd, mut into: std.bytes.Bytes, limits: HttpLimits) -> u64 needs { std.os.Libc } fails { HttpIoError } {
+    wait_fd(conn, std.os.POLLIN, limits.read_timeout_ms)?
+    let n = into.read_from_fd_upto(conn, READ_CHUNK) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR {
+                return read_some(conn, mut into, limits)?
+            }
+            if code == std.os.ECONNRESET || code == std.os.EPIPE {
+                fail .Closed
+            }
+            fail .Read
+        },
+    }
+    n
+}
+
+priv fn enforce_read_http_bounds(buf: [u8], limits: HttpLimits) fails { HttpParseError } {
+    let .Some(_) = find_header_end(buf) else {
+        if buf.len() > limits.max_header_bytes + limits.max_request_line_bytes + 4 {
+            fail .HeadersTooLarge
+        }
+        return
+    }
+}
+
+priv fn read_http_request(conn: std.os.Fd, limits: HttpLimits) -> HttpRequest needs { std.os.Libc } fails { HttpParseError, HttpIoError } {
+    let buf = std.bytes.Bytes.with_capacity(READ_CHUNK)
+    loop {
+        enforce_read_http_bounds(buf.view_of(), limits)?
+        let done = request_complete(buf.view_of(), limits)?
+        if done {
+            return parse_http_request_bytes(buf.view_of(), limits)?
+        }
+        let n = read_some(conn, mut buf, limits)?
+        if n == 0 {
+            fail .UnexpectedEof
+        }
+        continue
+    }
+}
+
+priv fn has_header(headers: [HttpHeader], name: str) -> bool {
+    header_value_of(headers, name) is .Some(_)
+}
+
+priv fn push_ascii(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+}
+
+priv fn format_http_response(resp: HttpResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_ascii(mut out, "HTTP/1.1 ")
+    out.push_u64(resp.status.to_u64())
+    push_ascii(mut out, " ")
+    if resp.reason.len() == 0 {
+        push_ascii(mut out, http_status_reason(resp.status))
+    } else {
+        push_ascii(mut out, resp.reason)
+    }
+    push_ascii(mut out, "\r\n")
+    for h in resp.headers {
+        if header_name_eq(h.name, "Content-Length") || header_name_eq(h.name, "Connection") {
+            continue
+        }
+        push_ascii(mut out, h.name)
+        push_ascii(mut out, ": ")
+        push_ascii(mut out, h.value)
+        push_ascii(mut out, "\r\n")
+    }
+    if !has_header(resp.headers, "Content-Type") {
+        push_ascii(mut out, "Content-Type: application/octet-stream\r\n")
+    }
+    push_ascii(mut out, "Content-Length: ")
+    out.push_u64(resp.body.len())
+    push_ascii(mut out, "\r\nConnection: close\r\n\r\n")
+    out.push_bytes(resp.body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn write_all_timeout(conn: std.os.Fd, bytes: [u8], timeout_ms: u64) -> bool needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let waited = try {
+            wait_fd(conn, std.os.POLLOUT, timeout_ms)?
+            true
+        } catch {
+            HttpIoError.Bind => false,
+            HttpIoError.Accept => false,
+            HttpIoError.Read => false,
+            HttpIoError.Write => false,
+            HttpIoError.Timeout => false,
+            HttpIoError.Closed => false,
+        }
+        if !waited {
+            return false
+        }
+        let n = std.os.send(conn, bytes[at..]) catch {
+            std.os.Errno { code: _ } => return false,
+        }
+        if n == 0 {
+            return false
+        }
+        at += n
+    }
+    true
+}
+
+priv fn write_http_response(conn: std.os.Fd, resp: HttpResponse, limits: HttpLimits) needs { std.os.Libc } fails { HttpIoError } {
+    let bytes = format_http_response(resp)
+    if !write_all_timeout(conn, bytes, limits.write_timeout_ms) {
+        fail .Write
+    }
+}
+
+priv fn format_sse_headers() -> Vec<u8> {
+    std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n")
+}
+
+priv fn format_sse_data(payload: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let lines = payload.split("\n")
+    if payload.len() == 0 {
+        out.push_str("data: \n\n")
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    for i in 0..lines.len() {
+        out.push_str("data: ")
+        out.push_str(lines[i])
+        out.push_str("\n")
+    }
+    out.push_str("\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn format_sse_done() -> Vec<u8> {
+    std.bytes.of_str("data: [DONE]\n\n")
+}
+
+priv fn SseWriter.new() -> SseWriter {
+    SseWriter { headers_written: false }
+}
+
+priv fn write_sse_headers(conn: std.os.Fd, limits: HttpLimits) -> bool needs { std.os.Libc } {
+    write_all_timeout(conn, format_sse_headers(), limits.write_timeout_ms)
+}
+
+priv fn write_sse_data(conn: std.os.Fd, payload: str, limits: HttpLimits) -> bool needs { std.os.Libc } {
+    write_all_timeout(conn, format_sse_data(payload), limits.write_timeout_ms)
+}
+
+priv fn write_sse_done(conn: std.os.Fd, limits: HttpLimits) -> bool needs { std.os.Libc } {
+    write_all_timeout(conn, format_sse_done(), limits.write_timeout_ms)
+}
+
+priv fn SseWriter.write_headers(mut w: SseWriter, conn: std.os.Fd, limits: HttpLimits) -> bool needs { std.os.Libc } {
+    if w.headers_written {
+        return true
+    }
+    let ok = write_sse_headers(conn, limits)
+    if ok {
+        w.headers_written = true
+    }
+    ok
+}
+
+priv fn SseWriter.write_data(w: SseWriter, conn: std.os.Fd, payload: str, limits: HttpLimits) -> bool needs { std.os.Libc } {
+    if !w.headers_written {
+        return false
+    }
+    write_sse_data(conn, payload, limits)
+}
+
+priv fn SseWriter.write_done(w: SseWriter, conn: std.os.Fd, limits: HttpLimits) -> bool needs { std.os.Libc } {
+    if !w.headers_written {
+        return false
+    }
+    write_sse_done(conn, limits)
+}
+
+priv fn parse_bind_host(host: str) -> u32 fails { HttpIoError } {
+    let text = if host.len() == 0 {
+        LOOPBACK_HOST
+    } else {
+        host
+    }
+    let ip = std.sys.Ipv4Addr.parse(text) catch {
+        std.Malformed { at: _ } => fail .Bind,
+    }
+    ip.bits()
+}
+
+priv fn bind_http_listener(host: str, port: u16) -> HttpListener needs { std.os.Libc } fails { HttpIoError } {
+    bind_http_listener_with(host, port, default_http_limits())?
+}
+
+priv fn bind_http_listener_with(host: str, port: u16, limits: HttpLimits) -> HttpListener needs { std.os.Libc } fails { HttpIoError } {
+    let addr = parse_bind_host(host)?
+    let fd = std.os.tcp_listen(addr, port, LISTEN_BACKLOG) catch {
+        std.os.Errno { code: _ } => fail .Bind,
+    }
+    let bound = std.os.port_of(fd) catch {
+        std.os.Errno { code: _ } => {
+            std.os.close_quiet(move fd)
+            fail .Bind
+        },
+    }
+    let bound_host = if host.len() == 0 {
+        LOOPBACK_HOST
+    } else {
+        host.clone()
+    }
+    HttpListener { fd: fd, host: bound_host, port: bound, limits: limits }
+}
+
+priv fn accept_one(listener: HttpListener) -> std.os.Fd needs { std.os.Libc } fails { HttpIoError } {
+    wait_fd(listener.fd, std.os.POLLIN, listener.limits.read_timeout_ms) catch {
+        HttpIoError.Timeout => fail .Timeout,
+        HttpIoError.Bind => fail .Accept,
+        HttpIoError.Accept => fail .Accept,
+        HttpIoError.Read => fail .Accept,
+        HttpIoError.Write => fail .Accept,
+        HttpIoError.Closed => fail .Accept,
+    }
+    std.os.accept(listener.fd) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR {
+                return accept_one(listener)?
+            }
+            fail .Accept
+        },
+    }
+}
+
+priv fn close_http_conn(move conn: std.os.Fd) needs { std.os.Libc } {
+    std.os.close_quiet(move conn)
+}
+
+priv fn close_http_listener(move listener: HttpListener) needs { std.os.Libc } {
+    let HttpListener { fd, host: _, port: _, limits: _ } = listener
+    std.os.close_quiet(move fd)
+}
+
+priv fn route_request(routes: [Route], req: HttpRequest) -> RouteMatch {
+    let path_hit = false
+    for i in 0..routes.len() {
+        if routes[i].path == req.path {
+            path_hit = true
+            if routes[i].method == req.method {
+                return .Found(i)
+            }
+        }
+    }
+    if path_hit {
+        .MethodNotAllowed
+    } else {
+        .NotFound
+    }
+}
