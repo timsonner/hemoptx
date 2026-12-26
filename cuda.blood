@@ -3624,6 +3624,146 @@ pub fn launch_ple_conv1d_bf16_f32(s: Session, func: u64, d_x: u64, d_w: u64, d_o
     let _ = launched
 }
 
+priv fn free_conv_history_assemble_f32_slots(p_dst: u64, p_hist: u64, p_src: u64, p_channels: u64, p_hist_len: u64, p_n_tokens: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_dst)
+    free_ptr(p_hist)
+    free_ptr(p_src)
+    free_ptr(p_channels)
+    free_ptr(p_hist_len)
+    free_ptr(p_n_tokens)
+}
+
+pub fn launch_conv_history_assemble_f32(s: Session, func: u64, d_dst: u64, d_hist: u64, d_src: u64, channels: u32, hist_len: u32, n_tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if channels == 0 {
+        return
+    }
+    if hist_len > 4294967295 - n_tokens {
+        return
+    }
+    let cols: u32 = hist_len + n_tokens
+    if cols == 0 {
+        return
+    }
+    if channels > 4294967295 / cols {
+        return
+    }
+    let count: u32 = channels * cols
+    let api = session_api(s)?
+    let p_dst: u64 = 0
+    let p_hist: u64 = 0
+    let p_src: u64 = 0
+    let p_channels: u64 = 0
+    let p_hist_len: u64 = 0
+    let p_n_tokens: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_dst = slot_u64()?
+        p_hist = slot_u64()?
+        p_src = slot_u64()?
+        p_channels = slot_i32()?
+        p_hist_len = slot_i32()?
+        p_n_tokens = slot_i32()?
+        write_u64(p_dst, d_dst)
+        write_u64(p_hist, d_hist)
+        write_u64(p_src, d_src)
+        std.ffi.MutPtr.from_raw<u32>(p_channels).write(channels)
+        std.ffi.MutPtr.from_raw<u32>(p_hist_len).write(hist_len)
+        std.ffi.MutPtr.from_raw<u32>(p_n_tokens).write(n_tokens)
+        params = malloc_bytes(48)?
+        write_u64(params, p_dst)
+        write_u64(params + 8, p_hist)
+        write_u64(params + 16, p_src)
+        write_u64(params + 24, p_channels)
+        write_u64(params + 32, p_hist_len)
+        write_u64(params + 40, p_n_tokens)
+        let block: u32 = 256
+        let grid = ((count - 1) / block) + 1
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_conv_history_assemble_f32_slots(p_dst, p_hist, p_src, p_channels, p_hist_len, p_n_tokens, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_conv_history_assemble_f32_slots(p_dst, p_hist, p_src, p_channels, p_hist_len, p_n_tokens, params)
+    let _ = launched
+}
+
+priv fn free_conv_history_store_f32_slots(p_dst: u64, p_src: u64, p_channels: u64, p_hist_len: u64, p_n_tokens: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_dst)
+    free_ptr(p_src)
+    free_ptr(p_channels)
+    free_ptr(p_hist_len)
+    free_ptr(p_n_tokens)
+}
+
+pub fn launch_conv_history_store_f32(s: Session, func: u64, d_dst: u64, d_src: u64, channels: u32, hist_len: u32, n_tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if hist_len == 0 {
+        return
+    }
+    if channels == 0 {
+        return
+    }
+    if hist_len > 4294967295 - n_tokens {
+        return
+    }
+    let cols: u32 = hist_len + n_tokens
+    if channels > 4294967295 / hist_len {
+        return
+    }
+    if channels > 4294967295 / cols {
+        return
+    }
+    let count: u32 = channels * hist_len
+    let api = session_api(s)?
+    let p_dst: u64 = 0
+    let p_src: u64 = 0
+    let p_channels: u64 = 0
+    let p_hist_len: u64 = 0
+    let p_n_tokens: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_dst = slot_u64()?
+        p_src = slot_u64()?
+        p_channels = slot_i32()?
+        p_hist_len = slot_i32()?
+        p_n_tokens = slot_i32()?
+        write_u64(p_dst, d_dst)
+        write_u64(p_src, d_src)
+        std.ffi.MutPtr.from_raw<u32>(p_channels).write(channels)
+        std.ffi.MutPtr.from_raw<u32>(p_hist_len).write(hist_len)
+        std.ffi.MutPtr.from_raw<u32>(p_n_tokens).write(n_tokens)
+        params = malloc_bytes(40)?
+        write_u64(params, p_dst)
+        write_u64(params + 8, p_src)
+        write_u64(params + 16, p_channels)
+        write_u64(params + 24, p_hist_len)
+        write_u64(params + 32, p_n_tokens)
+        let block: u32 = 256
+        let grid = ((count - 1) / block) + 1
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_conv_history_store_f32_slots(p_dst, p_src, p_channels, p_hist_len, p_n_tokens, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_conv_history_store_f32_slots(p_dst, p_src, p_channels, p_hist_len, p_n_tokens, params)
+    let _ = launched
+}
+
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = session_api(s)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?

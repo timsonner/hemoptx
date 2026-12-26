@@ -1562,6 +1562,135 @@ test "PLE conv assemble and store shift history across tokens" {
     }
 }
 
+priv fn conv_history_assemble_ref(hist: [f32], src: [f32], channels: u32, hist_len: u32, tokens: u32) -> Vec<f32> {
+    let cols = hist_len + tokens
+    let out: Vec<f32> = []
+    let total = channels.to_u64() * cols.to_u64()
+    for idx in 0..total {
+        let c = idx / cols.to_u64()
+        let t = idx % cols.to_u64()
+        if t < hist_len.to_u64() {
+            out.push(hist[c * hist_len.to_u64() + t])
+        } else {
+            let tok = t - hist_len.to_u64()
+            out.push(src[tok * channels.to_u64() + c])
+        }
+    }
+    out
+}
+
+priv fn conv_history_store_ref(assembled: [f32], channels: u32, hist_len: u32, tokens: u32) -> Vec<f32> {
+    let cols = hist_len + tokens
+    let out: Vec<f32> = []
+    if hist_len == 0 {
+        return out
+    }
+    let total = channels.to_u64() * hist_len.to_u64()
+    for idx in 0..total {
+        let c = idx / hist_len.to_u64()
+        let j = idx % hist_len.to_u64()
+        let t = tokens.to_u64() + j
+        out.push(assembled[c * cols.to_u64() + t])
+    }
+    out
+}
+
+priv fn conv_history_fill(channels: u32, width: u32, base: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for c in 0..channels.to_u64() {
+        for u in 0..width.to_u64() {
+            out.push(base + (c * 100 + u).to_f32())
+        }
+    }
+    out
+}
+
+priv fn conv_history_tokens(channels: u32, tokens: u32, base: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for t in 0..tokens.to_u64() {
+        for c in 0..channels.to_u64() {
+            out.push(base + (t * 10 + c).to_f32())
+        }
+    }
+    out
+}
+
+priv fn assert_f32_eq(a: [f32], b: [f32]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i] == b[i]
+    }
+}
+
+priv fn check_conv_history_case(channels: u32, hist_len: u32, tokens: u32) {
+    let hist = conv_history_fill(channels, hist_len, 1.0)
+    let src = conv_history_tokens(channels, tokens, 1000.0)
+    let host_sx = conv_assemble_host(hist, src, channels, hist_len, tokens)
+    let ref_sx = conv_history_assemble_ref(hist, src, channels, hist_len, tokens)
+    assert_f32_eq(host_sx, ref_sx)
+    let host_hist = conv_store_host(host_sx, channels, hist_len, tokens)
+    let ref_hist = conv_history_store_ref(ref_sx, channels, hist_len, tokens)
+    assert_f32_eq(host_hist, ref_hist)
+    let cols = hist_len + tokens
+    assert host_sx.len() == channels.to_u64() * cols.to_u64()
+    assert host_hist.len() == channels.to_u64() * hist_len.to_u64()
+    for c in 0..channels.to_u64() {
+        for t in 0..hist_len.to_u64() {
+            assert host_sx[c * cols.to_u64() + t] == hist[c * hist_len.to_u64() + t]
+        }
+        for t in 0..tokens.to_u64() {
+            assert host_sx[c * cols.to_u64() + hist_len.to_u64() + t] == src[t * channels.to_u64() + c]
+        }
+        for j in 0..hist_len.to_u64() {
+            assert host_hist[c * hist_len.to_u64() + j] == host_sx[c * cols.to_u64() + tokens.to_u64() + j]
+        }
+    }
+}
+
+test "conv history assemble and store index mapping matches host for GDN and PLE windows" {
+    check_conv_history_case(4, 3, 1)
+    check_conv_history_case(4, 3, 2)
+    check_conv_history_case(4, 3, 3)
+    check_conv_history_case(4, 3, 5)
+    check_conv_history_case(8, 3, 1)
+    check_conv_history_case(8, 3, 2)
+    check_conv_history_case(8, 3, 3)
+    check_conv_history_case(8, 3, 7)
+    check_conv_history_case(4, 9, 1)
+    check_conv_history_case(4, 9, 4)
+    check_conv_history_case(4, 9, 9)
+    check_conv_history_case(4, 9, 12)
+    check_conv_history_case(8, 9, 1)
+    check_conv_history_case(8, 9, 4)
+    check_conv_history_case(8, 9, 9)
+    check_conv_history_case(8, 9, 12)
+    let empty_store = conv_history_store_ref([1.0, 2.0], 2, 0, 1)
+    assert empty_store.len() == 0
+    let packed_qkvz: Vec<f32> = []
+    for t in 0..2 {
+        for c in 0..4 {
+            packed_qkvz.push((t * 10 + c).to_f32())
+        }
+        packed_qkvz.push(90.0)
+        packed_qkvz.push(91.0)
+    }
+    let packed = gdn_qkv_pack_host(packed_qkvz, 2, 4, 6)
+    let hist = conv_history_fill(4, 3, 0.0)
+    let sx = conv_assemble_host(hist, packed, 4, 3, 2)
+    let ref_sx = conv_history_assemble_ref(hist, packed, 4, 3, 2)
+    assert_f32_eq(sx, ref_sx)
+    assert sx[3] == 0.0
+    assert sx[4] == 10.0
+    let ple_hist = conv_history_fill(4, 9, 5.0)
+    let ple_src = conv_history_tokens(4, 4, 200.0)
+    let ple_sx = ple_conv_assemble_host(ple_hist, ple_src, 4, 9, 4)
+    let ple_ref = conv_history_assemble_ref(ple_hist, ple_src, 4, 9, 4)
+    assert_f32_eq(ple_sx, ple_ref)
+    let ple_store = ple_conv_store_host(ple_sx, 4, 9, 4)
+    let ple_store_ref = conv_history_store_ref(ple_ref, 4, 9, 4)
+    assert_f32_eq(ple_store, ple_store_ref)
+}
+
 test "PLE guard rejections cover layer tokens seqs and bad plans" {
     let weights = fwd_plan_weights()?
     let cfg = fwd_measured_cfg()
