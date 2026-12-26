@@ -3325,6 +3325,85 @@ pub fn launch_add_f32(s: Session, func: u64, d_a: u64, d_b: u64, d_out: u64, n: 
     let _ = launched
 }
 
+priv fn free_ple_gate_f32_slots(p_key: u64, p_query: u64, p_value: u64, p_out: u64, p_tokens: u64, p_hc: u64, p_n_embd: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_key)
+    free_ptr(p_query)
+    free_ptr(p_value)
+    free_ptr(p_out)
+    free_ptr(p_tokens)
+    free_ptr(p_hc)
+    free_ptr(p_n_embd)
+}
+
+pub fn launch_ple_gate_f32(s: Session, func: u64, d_key: u64, d_query: u64, d_value: u64, d_out: u64, tokens: u32, hc: u32, n_embd: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if tokens == 0 {
+        return
+    }
+    if hc == 0 {
+        return
+    }
+    if n_embd == 0 {
+        return
+    }
+    let rows64 = tokens.to_u64() * hc.to_u64()
+    if rows64 > 4294967295 {
+        return
+    }
+    if rows64 * n_embd.to_u64() > 4294967295 {
+        return
+    }
+    let api = load_api(s.lib)?
+    let p_key: u64 = 0
+    let p_query: u64 = 0
+    let p_value: u64 = 0
+    let p_out: u64 = 0
+    let p_tokens: u64 = 0
+    let p_hc: u64 = 0
+    let p_n_embd: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_key = slot_u64()?
+        p_query = slot_u64()?
+        p_value = slot_u64()?
+        p_out = slot_u64()?
+        p_tokens = slot_i32()?
+        p_hc = slot_i32()?
+        p_n_embd = slot_i32()?
+        write_u64(p_key, d_key)
+        write_u64(p_query, d_query)
+        write_u64(p_value, d_value)
+        write_u64(p_out, d_out)
+        std.ffi.MutPtr.from_raw<u32>(p_tokens).write(tokens)
+        std.ffi.MutPtr.from_raw<u32>(p_hc).write(hc)
+        std.ffi.MutPtr.from_raw<u32>(p_n_embd).write(n_embd)
+        params = malloc_bytes(56)?
+        write_u64(params, p_key)
+        write_u64(params + 8, p_query)
+        write_u64(params + 16, p_value)
+        write_u64(params + 24, p_out)
+        write_u64(params + 32, p_tokens)
+        write_u64(params + 40, p_hc)
+        write_u64(params + 48, p_n_embd)
+        let rows: u32 = rows64.to_u32()
+        let block: u32 = 128
+        let grid = ((rows - 1) / 4) + 1
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_ple_gate_f32_slots(p_key, p_query, p_value, p_out, p_tokens, p_hc, p_n_embd, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_ple_gate_f32_slots(p_key, p_query, p_value, p_out, p_tokens, p_hc, p_n_embd, params)
+    let _ = launched
+}
+
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?
