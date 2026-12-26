@@ -129,7 +129,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 27
+    assert opens == 28
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -3611,6 +3611,176 @@ test "emitted gqa_attn_f32 PTX is one warp per query row causal GQA attention" {
     assert saw_ld
     assert saw_st
     assert saw_ninf
+    assert saw_done
+}
+
+test "emitted attn_gate_f32 PTX is strided per-head sigmoid output gate" {
+    let ptx = emit_module()
+    assert KERNEL_ATTN_GATE_F32 == "attn_gate_f32"
+    assert ptx.contains(".visible .entry attn_gate_f32")
+    assert ptx.contains(".visible .entry gqa_attn_f32")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_agate = false
+    let saw_px = false
+    let saw_pqg = false
+    let saw_pout = false
+    let saw_pnt = false
+    let saw_pnh = false
+    let saw_phd = false
+    let saw_zero_nt = false
+    let saw_zero_nh = false
+    let saw_zero_hd = false
+    let saw_out_limit = false
+    let saw_span = false
+    let saw_mad = false
+    let saw_wide = false
+    let saw_div = false
+    let saw_rem = false
+    let saw_ld = false
+    let saw_neg = false
+    let saw_log2e = false
+    let saw_ex2 = false
+    let saw_addf = false
+    let saw_divrn = false
+    let saw_mulrn = false
+    let saw_st = false
+    let saw_done = false
+    let n_ld: u64 = 0
+    let n_st: u64 = 0
+    let n_param: u64 = 0
+    for line in ptx.lines() {
+        if line.contains(".visible .entry attn_gate_f32") {
+            in_agate = true
+        }
+        if in_agate {
+            if line.contains(".param ") {
+                n_param += 1
+            }
+            if line.contains(".param .u64 p_x,") {
+                assert !saw_pqg
+                saw_px = true
+            }
+            if line.contains(".param .u64 p_qg,") {
+                assert saw_px
+                assert !saw_pout
+                saw_pqg = true
+            }
+            if line.contains(".param .u64 p_out,") {
+                assert saw_pqg
+                assert !saw_pnt
+                saw_pout = true
+            }
+            if line.contains(".param .u32 p_nt,") {
+                assert saw_pout
+                assert !saw_pnh
+                saw_pnt = true
+            }
+            if line.contains(".param .u32 p_nh,") {
+                assert saw_pnt
+                assert !saw_phd
+                saw_pnh = true
+            }
+            if line.contains(".param .u32 p_hd") {
+                assert saw_pnh
+                saw_phd = true
+            }
+            if line.contains("setp.eq.u32 %p0, %r0, 0;") {
+                saw_zero_nt = true
+            }
+            if line.contains("setp.eq.u32 %p1, %r1, 0;") {
+                saw_zero_nh = true
+            }
+            if line.contains("setp.eq.u32 %p2, %r2, 0;") {
+                saw_zero_hd = true
+            }
+            if line.contains("4294967295") {
+                saw_out_limit = true
+            }
+            if line.contains("4611686018427387903") {
+                saw_span = true
+            }
+            if line.contains("mad.lo.u32") {
+                saw_mad = true
+            }
+            if line.contains("mul.wide.u32") {
+                saw_wide = true
+            }
+            if line.contains("div.u64") || line.contains("div.u32") {
+                saw_div = true
+            }
+            if line.contains("rem.u64") || line.contains("rem.u32") {
+                saw_rem = true
+            }
+            if line.contains("ld.global.f32") {
+                saw_ld = true
+                n_ld += 1
+            }
+            if line.contains("neg.f32") {
+                saw_neg = true
+            }
+            if line.contains("mul.f32") && line.contains("0f3FB8AA3B") {
+                saw_log2e = true
+            }
+            if line.contains("ex2.approx.f32") {
+                saw_ex2 = true
+            }
+            if line.contains("add.f32") {
+                saw_addf = true
+            }
+            if line.contains("div.rn.f32") {
+                saw_divrn = true
+            }
+            if line.contains("mul.rn.f32") {
+                saw_mulrn = true
+            }
+            if line.contains("st.global.f32") {
+                saw_st = true
+                n_st += 1
+            }
+            if line.contains("AGATE_DONE:") {
+                saw_done = true
+            }
+            assert !line.contains("fma")
+            assert !line.contains(".ftz")
+            assert !line.contains(".shared")
+            assert !line.contains("bar.")
+            assert !line.contains("atom")
+            assert !line.contains("shfl")
+            assert !line.contains("ctaid.y")
+            if line.trim() == "}" {
+                in_agate = false
+            }
+        }
+    }
+    assert !in_agate
+    assert saw_px
+    assert saw_pqg
+    assert saw_pout
+    assert saw_pnt
+    assert saw_pnh
+    assert saw_phd
+    assert n_param == 6
+    assert saw_zero_nt
+    assert saw_zero_nh
+    assert saw_zero_hd
+    assert saw_out_limit
+    assert saw_span
+    assert saw_mad
+    assert saw_wide
+    assert saw_div
+    assert saw_rem
+    assert saw_ld
+    assert n_ld == 2
+    assert saw_neg
+    assert saw_log2e
+    assert saw_ex2
+    assert saw_addf
+    assert saw_divrn
+    assert saw_mulrn
+    assert saw_st
+    assert n_st == 1
     assert saw_done
 }
 
