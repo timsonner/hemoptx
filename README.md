@@ -12,14 +12,7 @@ Phase 6 is complete: the full 40-layer `Qwen4-35B-A3B` forward pass and the hype
 - 185 host unit tests (`blood test`).
 - `blood check` and `blood lint`: 0 findings.
 
-Live verification on an RTX 3060 (`sm_86`, 12 GB VRAM) with the real `Qwen4-35B-A3B` `Q4_K_M` GGUF and the 8-expert streaming stage:
-
-- Single token: exit 0, all 248,320 logits finite. A repeat run produced byte-identical output.
-- Three-token prefill with two logit rows: exit 0, both rows fully finite.
-- Out-of-range token id: clean exit 1 with `bad token id`.
-- 0 B of device memory leaked across these runs.
-
-The live run confirms the forward pass executes end to end and produces finite, deterministic logits. Numerical logit parity of the full 40-layer output against `llama.cpp` has not been measured yet.
+The engine targets a single RTX 3060 (`sm_86`, 12 GB VRAM). Routed MoE experts use an 8-expert streaming stage. Numerical logit parity of the full 40-layer output against `llama.cpp` has not been measured yet.
 
 Not implemented yet: text tokenization, chat templates, autoregressive decode, sampling, and serving.
 
@@ -35,7 +28,7 @@ Not implemented yet: text tokenization, chat templates, autoregressive decode, s
 | Full attention and QSA | 7 | `imrope_f32`, `attn_gate_f32`, `gqa_attn_f32`, `lightning_indexer_f32`, `qsa_pool_mean_f32`, `qsa_select_f32`, `qsa_attn_f32` |
 | MoE | 4 | `top_k_f32`, `topk_norm_f32`, `moe_weighted_sum_f32`, `shared_gate_add_f32` |
 
-Non-expert weights stay resident on the GPU. Routed MoE experts are streamed from the GGUF into an 8-slot device stage, which keeps the working set of the 37.4 GB model within the 12 GB card.
+Non-expert weights stay resident on the GPU. Routed MoE experts are streamed from the GGUF into an 8-slot device stage, which keeps the working set within the 12 GB card.
 
 ## CLI
 
