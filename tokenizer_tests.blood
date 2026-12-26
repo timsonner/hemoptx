@@ -523,8 +523,295 @@ test "load_tokenizer_meta matches parse_tokenizer_meta and missing path fails Io
             TokenizerError.InvalidUtf8 => false,
             TokenizerError.LengthMismatch { key: _, expected: _, found: _ } => false,
             TokenizerError.BadTokenId { key: _, id: _ } => false,
+            TokenizerError.UnsupportedPreTokenizer { pre: _ } => false,
+            TokenizerError.UnknownToken => false,
+            TokenizerError.InvalidTokenId { id: _ } => false,
         }
         assert io
     }
+}
+
+priv fn bpe_byte_token(b: u8) -> str {
+    std.text.from_scalar(gpt2_byte_to_cpt(b))
+}
+
+priv fn bpe_push_mapped(mut tokens: Vec<str>, text: str) {
+    tokens.push(gpt2_map_bytes(std.bytes.of_str(text)))
+}
+
+priv fn bpe_base_tokens() -> Vec<str> {
+    let tokens: Vec<str> = []
+    let b: u8 = 0
+    while b < 255 {
+        tokens.push(bpe_byte_token(b))
+        b += 1
+    }
+    tokens.push(bpe_byte_token(255))
+    tokens
+}
+
+priv fn bpe_meta(pre: Option<str>, extra_tokens: Vec<str>, extra_types: Vec<i32>, merges: Vec<str>) -> TokenizerMeta {
+    let tokens = bpe_base_tokens()
+    let types: Vec<i32> = []
+    for _ in 0..tokens.len() {
+        types.push(1)
+    }
+    for t in extra_tokens {
+        tokens.push(t.clone())
+    }
+    for ty in extra_types {
+        types.push(ty)
+    }
+    TokenizerMeta {
+        model: "gpt2",
+        pre: pre.clone(),
+        tokens: tokens,
+        token_types: types,
+        merges: merges.clone(),
+        eos_token_id: .None,
+        bos_token_id: .None,
+        pad_token_id: .None,
+        unk_token_id: .None,
+        add_bos_token: false,
+        add_eos_token: false,
+        clean_spaces: false,
+        chat_template: .None,
+        sampling_defaults: SamplingDefaults { top_k: .None, top_p: .None, temp: .None },
+        special_tokens: [],
+    }
+}
+
+priv fn bpe_index(pre: Option<str>, extra_tokens: Vec<str>, extra_types: Vec<i32>, merges: Vec<str>) -> TokenizerIndex {
+    build_tokenizer_index(bpe_meta(pre, extra_tokens, extra_types, merges))
+}
+
+priv fn bpe_ids_eq(got: Vec<u32>, expect: Vec<u32>) -> bool {
+    if got.len() != expect.len() {
+        return false
+    }
+    for i in 0..got.len() {
+        if got[i] != expect[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bpe_strs_eq(got: Vec<str>, expect: Vec<str>) -> bool {
+    if got.len() != expect.len() {
+        return false
+    }
+    for i in 0..got.len() {
+        if got[i] != expect[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "gpt2 byte unicode bijection round trips all 256 values" {
+    let b: u8 = 0
+    while b < 255 {
+        let cpt = gpt2_byte_to_cpt(b)
+        assert gpt2_cpt_to_byte(cpt) is .Some(back) && back == b
+        b += 1
+    }
+    let last = gpt2_byte_to_cpt(255)
+    assert gpt2_cpt_to_byte(last) is .Some(back) && back == 255
+    assert gpt2_byte_to_cpt(65) == 65
+    assert gpt2_byte_to_cpt(0) == 256
+    assert gpt2_byte_to_cpt(32) == 288
+    assert gpt2_byte_to_cpt(173) == 323
+}
+
+test "pre tokenizer dispatch maps known families and rejects unknown pre" {
+    let q4 = bpe_meta(.Some("qwen4"), [], [], [])
+    assert pre_tokenizer_kind(q4)? == .Qwen2
+    assert tokenizer_ignore_merges(q4)?
+    let q2 = bpe_meta(.Some("qwen2"), [], [], [])
+    assert pre_tokenizer_kind(q2)? == .Qwen2
+    assert !tokenizer_ignore_merges(q2)?
+    let q35 = bpe_meta(.Some("qwen35"), [], [], [])
+    assert pre_tokenizer_kind(q35)? == .Qwen2
+    assert tokenizer_ignore_merges(q35)?
+    let ds = bpe_meta(.Some("deepseek-v3"), [], [], [])
+    assert pre_tokenizer_kind(ds)? == .DeepSeek
+    assert !tokenizer_ignore_merges(ds)?
+    let l3 = bpe_meta(.Some("llama3"), [], [], [])
+    assert pre_tokenizer_kind(l3)? == .Llama3
+    let lb = bpe_meta(.Some("llama-bpe"), [], [], [])
+    assert pre_tokenizer_kind(lb)? == .Llama3
+    let g2 = bpe_meta(.Some("gpt2"), [], [], [])
+    assert pre_tokenizer_kind(g2)? == .Gpt2
+    let def = bpe_meta(.Some("default"), [], [], [])
+    assert pre_tokenizer_kind(def)? == .Gpt2
+    let none = bpe_meta(.None, [], [], [])
+    assert pre_tokenizer_kind(none)? == .Gpt2
+    let bad = try {
+        pre_tokenizer_kind(bpe_meta(.Some("not-a-real-pre"), [], [], []))?
+        false
+    } catch {
+        TokenizerError.UnsupportedPreTokenizer { pre } => pre == "not-a-real-pre",
+        TokenizerError.Io => false,
+        TokenizerError.BadGguf { status: _ } => false,
+        TokenizerError.MissingKey { key: _ } => false,
+        TokenizerError.BadType { key: _, found: _ } => false,
+        TokenizerError.Bounds => false,
+        TokenizerError.InvalidUtf8 => false,
+        TokenizerError.LengthMismatch { key: _, expected: _, found: _ } => false,
+        TokenizerError.BadTokenId { key: _, id: _ } => false,
+        TokenizerError.UnknownToken => false,
+        TokenizerError.InvalidTokenId { id: _ } => false,
+    }
+    assert bad
+}
+
+test "qwen4 llama3 and gpt2 split digits contractions and whitespace" {
+    let q4 = bpe_meta(.Some("qwen4"), [], [], [])
+    assert bpe_strs_eq(pretokenize(q4, "1234")?, ["1", "2", "3", "4"])
+    assert bpe_strs_eq(pretokenize(q4, "don't")?, ["don", "'t"])
+    assert bpe_strs_eq(pretokenize(q4, "Don't")?, ["Don", "'t"])
+    let l3 = bpe_meta(.Some("llama3"), [], [], [])
+    assert bpe_strs_eq(pretokenize(l3, "1234")?, ["123", "4"])
+    let g2 = bpe_meta(.Some("gpt2"), [], [], [])
+    assert bpe_strs_eq(pretokenize(g2, "1234")?, ["1234"])
+    assert bpe_strs_eq(pretokenize(g2, "don't")?, ["don", "'t"])
+    let ds = bpe_meta(.Some("deepseek-v3"), [], [], [])
+    assert bpe_strs_eq(pretokenize(ds, "1234")?, ["123", "4"])
+    assert bpe_strs_eq(pretokenize(q4, "hello  world")?, ["hello", " ", " world"])
+}
+
+test "bpe merge priority ignore merges contractions cjk latin and emoji round trip" {
+    let extra: Vec<str> = []
+    bpe_push_mapped(mut extra, "he")
+    bpe_push_mapped(mut extra, "ll")
+    bpe_push_mapped(mut extra, "hell")
+    bpe_push_mapped(mut extra, "hello")
+    bpe_push_mapped(mut extra, "don't")
+    let merges: Vec<str> = []
+    merges.push(tok_merge_key(gpt2_map_bytes(std.bytes.of_str("l")), gpt2_map_bytes(std.bytes.of_str("l"))))
+    merges.push(tok_merge_key(gpt2_map_bytes(std.bytes.of_str("h")), gpt2_map_bytes(std.bytes.of_str("e"))))
+    merges.push(tok_merge_key(gpt2_map_bytes(std.bytes.of_str("he")), gpt2_map_bytes(std.bytes.of_str("ll"))))
+    merges.push(tok_merge_key(gpt2_map_bytes(std.bytes.of_str("hell")), gpt2_map_bytes(std.bytes.of_str("o"))))
+    let idx = bpe_index(.Some("qwen2"), extra, [1, 1, 1, 1, 1], merges)
+    let ids = encode(idx, "hello", false)?
+    assert ids.len() == 1
+    assert decode(idx, ids, false)? == "hello"
+    let rank_extra: Vec<str> = []
+    bpe_push_mapped(mut rank_extra, "ab")
+    bpe_push_mapped(mut rank_extra, "bc")
+    let rank_merges: Vec<str> = []
+    rank_merges.push(tok_merge_key(gpt2_map_bytes(std.bytes.of_str("b")), gpt2_map_bytes(std.bytes.of_str("c"))))
+    rank_merges.push(tok_merge_key(gpt2_map_bytes(std.bytes.of_str("a")), gpt2_map_bytes(std.bytes.of_str("b"))))
+    let rank_idx = bpe_index(.Some("qwen2"), rank_extra, [1, 1], rank_merges)
+    let rank_ids = encode(rank_idx, "abc", false)?
+    assert rank_ids.len() == 2
+    let .Some(bc_id) = token_to_id(rank_idx.meta, gpt2_map_bytes(std.bytes.of_str("bc"))) else {
+        assert false
+        return
+    }
+    assert rank_ids[1] == bc_id
+    let ignore_extra: Vec<str> = []
+    bpe_push_mapped(mut ignore_extra, "hello")
+    let q4 = bpe_index(.Some("qwen4"), ignore_extra, [1], [])
+    let whole = encode(q4, "hello", false)?
+    assert whole.len() == 1
+    let q2 = bpe_index(.Some("qwen2"), ignore_extra, [1], [])
+    let split = encode(q2, "hello", false)?
+    assert split.len() == 5
+    let uni_extra: Vec<str> = []
+    let idx2 = bpe_index(.Some("qwen4"), uni_extra, [], [])
+    let cjk = encode(idx2, "你好", false)?
+    assert decode(idx2, cjk, false)? == "你好"
+    let latin = encode(idx2, "café", false)?
+    assert decode(idx2, latin, false)? == "café"
+    let emoji = encode(idx2, "😀", false)?
+    assert decode(idx2, emoji, false)? == "😀"
+    let contr = encode(idx, "don't", false)?
+    assert decode(idx, contr, false)? == "don't"
+}
+
+test "special tokens parse only when requested and encode segments mix ids" {
+    let extra: Vec<str> = ["<|im_start|>", "<|im_end|>", "<|im|>"]
+    let types: Vec<i32> = [3, 3, 3]
+    let mut_meta = bpe_meta(.Some("qwen2"), extra, types, [])
+    mut_meta.special_tokens = [
+        SpecialToken { id: 256, text: "<|im_start|>", token_type: 3 },
+        SpecialToken { id: 257, text: "<|im_end|>", token_type: 3 },
+        SpecialToken { id: 258, text: "<|im|>", token_type: 3 },
+    ]
+    let idx = build_tokenizer_index(mut_meta)
+    let plain = encode(idx, "<|im_start|>", false)?
+    assert plain.len() > 1
+    assert decode(idx, plain, false)? == "<|im_start|>"
+    let parsed = encode(idx, "hi<|im_start|>", true)?
+    assert parsed[parsed.len() - 1] == 256
+    let longest = encode(idx, "<|im_start|>", true)?
+    assert longest.len() == 1 && longest[0] == 256
+    let segs: Vec<TextSegment> = [
+        .SpecialId { id: 256 },
+        .Plain { text: "<|im_end|>" },
+        .SpecialId { id: 257 },
+    ]
+    let mixed = encode_segments(idx, segs)?
+    assert mixed[0] == 256
+    assert mixed[mixed.len() - 1] == 257
+    assert mixed.len() > 3
+}
+
+test "streaming utf8 decoder waits for split cjk and emoji bytes" {
+    let idx = bpe_index(.Some("qwen2"), [], [], [])
+    let cjk_bytes = std.bytes.of_str("你")
+    assert cjk_bytes.len() == 3
+    let decoder = new_stream_decoder()
+    let t0 = token_to_id(idx.meta, bpe_byte_token(cjk_bytes[0]))
+    let t1 = token_to_id(idx.meta, bpe_byte_token(cjk_bytes[1]))
+    let t2 = token_to_id(idx.meta, bpe_byte_token(cjk_bytes[2]))
+    assert t0 is .Some(_) && t1 is .Some(_) && t2 is .Some(_)
+    let .Some(id0) = t0 else {
+        return
+    }
+    let .Some(id1) = t1 else {
+        return
+    }
+    let .Some(id2) = t2 else {
+        return
+    }
+    assert push_token(mut decoder, idx, id0, false)? == ""
+    assert push_token(mut decoder, idx, id1, false)? == ""
+    assert push_token(mut decoder, idx, id2, false)? == "你"
+    assert flush(mut decoder) == ""
+    let emoji_bytes = std.bytes.of_str("😀")
+    assert emoji_bytes.len() == 4
+    let e0 = token_to_id(idx.meta, bpe_byte_token(emoji_bytes[0]))
+    let e1 = token_to_id(idx.meta, bpe_byte_token(emoji_bytes[1]))
+    let e2 = token_to_id(idx.meta, bpe_byte_token(emoji_bytes[2]))
+    let e3 = token_to_id(idx.meta, bpe_byte_token(emoji_bytes[3]))
+    let .Some(eid0) = e0 else {
+        return
+    }
+    let .Some(eid1) = e1 else {
+        return
+    }
+    let .Some(eid2) = e2 else {
+        return
+    }
+    let .Some(eid3) = e3 else {
+        return
+    }
+    assert push_token(mut decoder, idx, eid0, false)? == ""
+    assert push_token(mut decoder, idx, eid1, false)? == ""
+    assert push_token(mut decoder, idx, eid2, false)? == ""
+    assert push_token(mut decoder, idx, eid3, false)? == "😀"
+    let extra: Vec<str> = ["<|end|>"]
+    let mut_meta = bpe_meta(.Some("qwen2"), extra, [3], [])
+    mut_meta.special_tokens = [SpecialToken { id: 256, text: "<|end|>", token_type: 3 }]
+    let sidx = build_tokenizer_index(mut_meta)
+    assert decode(sidx, [256], true)? == ""
+    assert decode(sidx, [256], false)? == "<|end|>"
+    let empty = decode_token_bytes(sidx, 256, true)?
+    assert empty.len() == 0
+    let kept = decode_token_bytes(sidx, 256, false)?
+    assert kept.len() == 7
 }
 
