@@ -98,6 +98,7 @@ priv fn serve_parse_ok(body: str) -> ChatCompletionsRequest {
             model: .None,
             messages: [],
             stream: false,
+            include_usage: false,
             temperature: .None,
             top_p: .None,
             top_k: .None,
@@ -111,6 +112,7 @@ priv fn serve_parse_ok(body: str) -> ChatCompletionsRequest {
             model: .None,
             messages: [],
             stream: false,
+            include_usage: false,
             temperature: .None,
             top_p: .None,
             top_k: .None,
@@ -262,6 +264,7 @@ test "chat request ignores unknown fields and dummy authorization" {
     assert req.messages[0].content == "hi"
     assert req.model is .Some(name) && name == "other"
     assert !req.stream
+    assert req.include_usage
     assert req.thinking == .Medium
     let resp = dispatch_serve_chat_stub(serve_req_auth("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"), serve_chat_host(), 1, 0, serve_stub_result("hello", 4, 1, .StopToken))
     assert resp.status == 200
@@ -346,12 +349,42 @@ test "chat request rejects a single message longer than the char bound" {
     assert serve_body(resp) == "{\"error\":{\"message\":\"messages too large\",\"type\":\"invalid_request_error\",\"code\":400}}"
 }
 
-test "POST chat completions stream true returns 501" {
-    let resp = serve_chat_dispatch("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}")
-    assert resp.status == 501
-    assert resp.reason == "Not Implemented"
-    assert serve_header(resp, "Content-Type") is .Some(v) && v == "application/json"
-    assert serve_body(resp) == "{\"error\":{\"message\":\"SSE streaming is not enabled yet\",\"type\":\"invalid_request_error\",\"code\":501}}"
+test "chat request parses stream_options include_usage" {
+    let omitted = serve_parse_ok("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}")
+    assert omitted.stream
+    assert !omitted.include_usage
+    let off = serve_parse_ok("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":{\"include_usage\":false}}")
+    assert off.stream
+    assert !off.include_usage
+    let on = serve_parse_ok("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true,\"foo\":1}}")
+    assert on.stream
+    assert on.include_usage
+    let empty = serve_parse_ok("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream_options\":{}}")
+    assert !empty.include_usage
+}
+
+test "chat request rejects malformed stream_options" {
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":true}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":[]}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":\"yes\"}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":{\"include_usage\":\"yes\"}}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":{\"include_usage\":1}}")
+    let bad = serve_chat_dispatch("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":true}")
+    assert bad.status == 400
+    assert serve_header(bad, "Content-Type") is .Some(v) && v == "application/json"
+    assert serve_body(bad).contains("invalid stream_options")
+}
+
+test "chat SSE chunks serialize role content finish usage and DONE" {
+    assert chat_chunk_role_json(1, 0, "demo") == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}"
+    assert chat_chunk_content_json(1, 0, "demo", "hello") == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}"
+    assert chat_chunk_content_json(2, 0, "a\"b", "a\"b\nc") == "{\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"a\\\"b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\\\"b\\nc\"},\"finish_reason\":null}]}"
+    assert chat_chunk_finish_json(1, 0, "demo", "stop") == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}"
+    assert chat_chunk_finish_json(1, 0, "demo", "length") == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}"
+    assert chat_chunk_usage_json(1, 0, "demo", 4, 1) == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"
+    assert bytes_text(format_sse_data(chat_chunk_role_json(1, 0, "demo"))) == "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n"
+    assert bytes_text(format_sse_done()) == "data: [DONE]\n\n"
+    assert !chat_chunk_content_json(1, 0, "demo", "a\nb").contains("\n")
 }
 
 test "GET chat completions returns 405" {
@@ -453,7 +486,196 @@ test "loopback serves POST /v1/chat/completions" {
         serve_one_chat_stub(listener, serve_chat_host(), 2, serve_stub_result("hello", 4, 1, .StopToken))?
         let reply2 = read_until_close(client2)?
         let text2 = bytes_text(reply2)
-        assert text2.starts_with("HTTP/1.1 501 Not Implemented\r\n")
-        assert text2.contains("SSE streaming is not enabled yet")
+        assert text2.starts_with("HTTP/1.1 200 OK\r\n")
+        assert text2.contains("Content-Type: text/event-stream\r\n")
+        assert text2.contains("Cache-Control: no-cache\r\n")
+        assert text2.contains("Connection: close\r\n")
+        assert text2.contains("X-Accel-Buffering: no\r\n")
+        assert !text2.contains("Content-Length:")
+        assert text2.contains("data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n")
+        assert text2.contains("data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n")
+        assert text2.contains("data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+        assert !text2.contains("\"usage\":")
+        assert text2.ends_with("data: [DONE]\n\n")
+        let role_at = text2.find("\"delta\":{\"role\":\"assistant\"}") catch {
+            NotFound => text2.len()
+        }
+        let content_at = text2.find("\"delta\":{\"content\":\"hello\"}") catch {
+            NotFound => text2.len()
+        }
+        let finish_at = text2.find("\"finish_reason\":\"stop\"") catch {
+            NotFound => text2.len()
+        }
+        let done_at = text2.find("data: [DONE]") catch {
+            NotFound => text2.len()
+        }
+        assert role_at < content_at
+        assert content_at < finish_at
+        assert finish_at < done_at
+    }
+}
+
+priv fn serve_decode_index() -> TokenizerIndex {
+    serve_chat_index()
+}
+
+priv fn serve_peak_logits(vocab: u32, peak: u32) -> Vec<f32> {
+    let logits: Vec<f32> = []
+    for i in 0..vocab.to_u64() {
+        if i.to_u32() == peak {
+            logits.push(10.0)
+        } else {
+            logits.push(0.0)
+        }
+    }
+    logits
+}
+
+test "loopback streams include_usage chunk before DONE" {
+    provide { std.os.Libc } {
+        let limits = default_http_limits()
+        limits.read_timeout_ms = 2000
+        limits.write_timeout_ms = 2000
+        let listener = bind_http_listener_with("127.0.0.1", 0, limits)?
+        defer close_http_listener(move listener)
+        let payload = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+        let client = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        defer close_http_conn(move client)
+        let req = std.bytes.Bytes.new()
+        req.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ")
+        req.push_u64(payload.len())
+        req.push_str("\r\n\r\n")
+        req.push_str(payload)
+        std.os.send_all(client, req.view_of())?
+        serve_one_chat_stub(listener, serve_chat_host(), 3, serve_stub_result("hello", 4, 1, .Length))?
+        let reply = read_until_close(client)?
+        let text = bytes_text(reply)
+        assert text.starts_with("HTTP/1.1 200 OK\r\n")
+        assert text.contains("Content-Type: text/event-stream\r\n")
+        assert text.contains("\"finish_reason\":\"length\"")
+        assert text.contains("data: {\"id\":\"chatcmpl-3\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}\n\n")
+        let finish_at = text.find("\"finish_reason\":\"length\"") catch {
+            NotFound => text.len()
+        }
+        let usage_at = text.find("\"choices\":[]") catch {
+            NotFound => text.len()
+        }
+        let done_at = text.find("data: [DONE]") catch {
+            NotFound => text.len()
+        }
+        assert finish_at < usage_at
+        assert usage_at < done_at
+        assert text.ends_with("data: [DONE]\n\n")
+        let client2 = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        defer close_http_conn(move client2)
+        let bad_payload = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":true}"
+        let req2 = std.bytes.Bytes.new()
+        req2.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ")
+        req2.push_u64(bad_payload.len())
+        req2.push_str("\r\n\r\n")
+        req2.push_str(bad_payload)
+        std.os.send_all(client2, req2.view_of())?
+        serve_one_chat_stub(listener, serve_chat_host(), 4, serve_stub_result("hello", 4, 1, .StopToken))?
+        let reply2 = read_until_close(client2)?
+        let text2 = bytes_text(reply2)
+        assert text2.starts_with("HTTP/1.1 400 Bad Request\r\n")
+        assert text2.contains("Content-Type: application/json\r\n")
+        assert text2.contains("invalid stream_options")
+        assert !text2.contains("text/event-stream")
+    }
+}
+
+test "stream content write fails after the client disconnects" {
+    provide { std.os.Libc } {
+        let limits = default_http_limits()
+        limits.read_timeout_ms = 2000
+        limits.write_timeout_ms = 2000
+        let listener = bind_http_listener_with("127.0.0.1", 0, limits)?
+        defer close_http_listener(move listener)
+        let client = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        let conn = accept_one(listener) catch {
+            e => {
+                close_http_conn(move client)
+                fail e
+            },
+        }
+        defer close_http_conn(move conn)
+        close_http_conn(move client)
+        let pad = serve_repeat_a(65536)
+        let failed = false
+        loop (n: u64 = 0) {
+            if n >= 64 {
+                break
+            }
+            if !chat_sse_write_content(conn, limits, 1, 0, "demo", pad) {
+                failed = true
+                break
+            }
+            continue(n + 1)
+        }
+        assert failed
+        assert !chat_sse_write_content(conn, limits, 1, 0, "demo", "later")
+    }
+}
+
+test "client disconnect cancels decode on the first failed SSE write" {
+    provide { std.os.Libc } {
+        let limits = default_http_limits()
+        limits.read_timeout_ms = 2000
+        limits.write_timeout_ms = 2000
+        let listener = bind_http_listener_with("127.0.0.1", 0, limits)?
+        defer close_http_listener(move listener)
+        let client = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        let conn = accept_one(listener) catch {
+            e => {
+                close_http_conn(move client)
+                fail e
+            },
+        }
+        defer close_http_conn(move conn)
+        close_http_conn(move client)
+        let idx = serve_decode_index()
+        let prompt: Vec<u32> = [65]
+        let script: Vec<u32> = [66, 67, 68, 69, 70, 71, 72, 73]
+        let cfg = DecodeConfig {
+            max_new_tokens: 8,
+            max_ctx: 32,
+            prefill_chunk: 1,
+            sample_params: greedy_sample_params(),
+            seed: 1,
+            stop_token_ids: [],
+            stop_strings: [],
+            skip_special_tokens: true,
+        }
+        let call_index: u64 = 0
+        let writes: u32 = 0
+        let cancelled = false
+        let pad = serve_repeat_a(65536)
+        let result = run_decode_loop(idx, prompt, cfg, { _tokens =>
+            let peak = if call_index < script.len() {
+                script[call_index]
+            } else {
+                script[script.len() - 1]
+            }
+            call_index += 1
+            serve_peak_logits(vocab_size(idx.meta), peak)
+        }, { _chunk =>
+            writes += 1
+            if cancelled {
+                false
+            } else if !chat_sse_write_content(conn, limits, 1, 0, "demo", pad) {
+                cancelled = true
+                false
+            } else {
+                true
+            }
+        })?
+        assert result.finish_reason == .Cancelled
+        assert result.generated_tokens < 8
+        assert writes >= 1
+        assert cancelled
+        let after = writes
+        assert !chat_sse_write_content(conn, limits, 1, 0, "demo", pad)
+        assert writes == after
     }
 }
