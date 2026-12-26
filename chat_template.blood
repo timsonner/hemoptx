@@ -2374,6 +2374,49 @@ priv fn ct_add(a: JinjaVal, b: JinjaVal) -> JinjaVal fails { ChatTemplateError }
     }
 }
 
+priv fn ct_sat_add_bytes(a: u64, b: u64) -> u64 {
+    if a > CT_MAX_OUTPUT || b > CT_MAX_OUTPUT - a {
+        CT_MAX_OUTPUT + 1
+    } else {
+        a + b
+    }
+}
+
+priv fn ct_value_estimated_bytes(v: JinjaVal, depth: u64) -> u64 {
+    if depth > CT_MAX_DEPTH {
+        return CT_MAX_OUTPUT + 1
+    }
+    match v {
+        .Null => 4,
+        .Undefined => 0,
+        .Bool(_) => 1,
+        .Int(_) => 8,
+        .Float(_) => 8,
+        .Str(pieces) => ct_pieces_text(pieces).len(),
+        .List(items) => {
+            let total: u64 = 8
+            for item in items {
+                total = ct_sat_add_bytes(total, ct_value_estimated_bytes(item, depth + 1))
+            }
+            total
+        },
+        .Map(items) => {
+            let total: u64 = 8
+            for item in items {
+                total = ct_sat_add_bytes(total, item.0.len())
+                total = ct_sat_add_bytes(total, ct_value_estimated_bytes(item.1, depth + 1))
+            }
+            total
+        },
+        .Namespace { id: _ } => 8,
+        .Macro { name } => name.len(),
+        .Loop { index0: _, length: _, prev, next } => {
+            let total = ct_value_estimated_bytes(prev.get().clone(), depth + 1)
+            ct_sat_add_bytes(total, ct_value_estimated_bytes(next.get().clone(), depth + 1))
+        },
+    }
+}
+
 priv fn ct_mul(mut ctx: EvalCtx, a: JinjaVal, b: JinjaVal) -> JinjaVal fails { ChatTemplateError } {
     match a {
         .Str(pa) => {
@@ -2416,6 +2459,10 @@ priv fn ct_mul(mut ctx: EvalCtx, a: JinjaVal, b: JinjaVal) -> JinjaVal fails { C
                     fail .EvalLimit
                 }
                 if n.to_u64() > CT_MAX_STEPS || ctx.steps + n.to_u64() > CT_MAX_STEPS {
+                    fail .EvalLimit
+                }
+                let elem_bytes = ct_value_estimated_bytes(JinjaVal.List(xs.clone()), 0)
+                if elem_bytes > 0 && n.to_u64() > CT_MAX_OUTPUT / elem_bytes {
                     fail .EvalLimit
                 }
                 let out: Vec<JinjaVal> = []

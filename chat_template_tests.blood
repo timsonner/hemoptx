@@ -269,6 +269,7 @@ test "encode chat prompt keeps user control token text as plain bpe" {
 test "multiply and parser recursion hit eval limits" {
     assert ct_is_limit("{{ 'a' * 1000000000 }}")
     assert ct_is_limit("{{ [1] * 1000000000 }}")
+    assert ct_is_limit("{{ ['a' * 100000] * 1000 }}")
     let parens = std.text.with_capacity(0)
     parens.push("{{ ")
     parens.push(ct_repeat_text("(", 200))
