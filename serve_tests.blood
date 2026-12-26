@@ -33,6 +33,110 @@ priv fn serve_header(resp: HttpResponse, name: str) -> Option<str> {
     header_value_of(resp.headers, name)
 }
 
+priv fn serve_req_body(method: str, path: str, body: str) -> HttpRequest {
+    HttpRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: "",
+        version: "HTTP/1.1",
+        headers: [],
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn serve_req_auth(body: str) -> HttpRequest {
+    let headers: Vec<HttpHeader> = []
+    headers.push(HttpHeader { name: "Authorization", value: "Bearer dummy" })
+    HttpRequest {
+        method: "POST",
+        path: "/v1/chat/completions",
+        query: "",
+        version: "HTTP/1.1",
+        headers: headers,
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn serve_chat_index() -> TokenizerIndex {
+    let extra: Vec<str> = ["<|im_start|>", "<|im_end|>", "<eos>"]
+    let types: Vec<i32> = [3, 3, 3]
+    let meta = bpe_meta(.Some("qwen2"), extra, types, [])
+    meta.eos_token_id = .Some(258)
+    meta.special_tokens = [
+        SpecialToken { id: 256, text: "<|im_start|>", token_type: 3 },
+        SpecialToken { id: 257, text: "<|im_end|>", token_type: 3 },
+        SpecialToken { id: 258, text: "<eos>", token_type: 3 },
+    ]
+    meta.chat_template = .Some("{%- for message in messages -%}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- if reasoning_effort is defined and reasoning_effort != 'off' -%}think={{ reasoning_effort }}\n{%- endif -%}{%- endif -%}")
+    build_tokenizer_index(meta)
+}
+
+priv fn serve_chat_host() -> ChatHost {
+    ChatHost {
+        model_id: "demo",
+        max_ctx: 4096,
+        default_thinking: .Medium,
+        sampling_defaults: SamplingDefaults { top_k: .None, top_p: .None, temp: .None },
+        index: serve_chat_index(),
+    }
+}
+
+priv fn serve_stub_result(text: str, prompt_tokens: u32, completion_tokens: u32, reason: FinishReason) -> DecodeResult {
+    DecodeResult {
+        generated_ids: [],
+        text: text.clone(),
+        prompt_tokens: prompt_tokens,
+        generated_tokens: completion_tokens,
+        finish_reason: reason,
+        matched_stop_string: .None,
+    }
+}
+
+priv fn serve_parse_ok(body: str) -> ChatCompletionsRequest {
+    parse_chat_completions_request(std.bytes.of_str(body), 4096, .Medium) catch {
+        ChatRequestError.BadJson => ChatCompletionsRequest {
+            model: .None,
+            messages: [],
+            stream: false,
+            temperature: .None,
+            top_p: .None,
+            top_k: .None,
+            repeat_penalty: 0.0,
+            max_tokens: 0,
+            stop: [],
+            seed: 0,
+            thinking: .Off,
+        },
+        ChatRequestError.Invalid { message: _ } => ChatCompletionsRequest {
+            model: .None,
+            messages: [],
+            stream: false,
+            temperature: .None,
+            top_p: .None,
+            top_k: .None,
+            repeat_penalty: 0.0,
+            max_tokens: 0,
+            stop: [],
+            seed: 0,
+            thinking: .Off,
+        },
+    }
+}
+
+priv fn serve_chat_dispatch(body: str) -> HttpResponse {
+    dispatch_serve_chat_stub(serve_req_body("POST", "/v1/chat/completions", body), serve_chat_host(), 1, 0, serve_stub_result("hello", 4, 1, .StopToken))
+}
+
+priv fn serve_repeat_a(n: u64) -> str {
+    let out = std.text.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push("a")
+        i += 1
+    }
+    out
+}
+
 test "serve defaults bind loopback 8081 with thinking medium" {
     let cli = serve_cli_of(["serve", "model.gguf"])
     assert cli.model_path == "model.gguf"
@@ -149,4 +253,207 @@ test "loopback serves GET /health and GET /v1/models" {
 test "usage lists serve" {
     let text = usage()
     assert text.contains("serve")
+}
+
+test "chat request ignores unknown fields and dummy authorization" {
+    let req = serve_parse_ok("{\"model\":\"other\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[],\"tool_choice\":\"none\",\"stream_options\":{\"include_usage\":true},\"user\":\"abc\",\"n\":2,\"frequency_penalty\":0.1,\"presence_penalty\":0.2,\"foo\":1}")
+    assert req.messages.len() == 1
+    assert req.messages[0].role == "user"
+    assert req.messages[0].content == "hi"
+    assert req.model is .Some(name) && name == "other"
+    assert !req.stream
+    assert req.thinking == .Medium
+    let resp = dispatch_serve_chat_stub(serve_req_auth("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"), serve_chat_host(), 1, 0, serve_stub_result("hello", 4, 1, .StopToken))
+    assert resp.status == 200
+}
+
+test "chat request honors sampling stop seed and token aliases" {
+    let req = serve_parse_ok("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0.2,\"top_p\":0.8,\"top_k\":10,\"repeat_penalty\":1.1,\"max_tokens\":8,\"stop\":\"END\",\"seed\":7,\"reasoning_effort\":\"HIGH\"}")
+    assert req.temperature is .Some(t) && t == 0.2
+    assert req.top_p is .Some(p) && p == 0.8
+    assert req.top_k is .Some(k) && k == 10
+    assert req.repeat_penalty == 1.1
+    assert req.max_tokens == 8
+    assert req.stop.len() == 1
+    assert req.stop[0] == "END"
+    assert req.seed == 7
+    assert req.thinking == .High
+    let req2 = serve_parse_ok("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"repetition_penalty\":1.2,\"max_tokens\":4,\"max_completion_tokens\":6,\"stop\":[\"A\",\"B\"]}")
+    assert req2.repeat_penalty == 1.2
+    assert req2.max_tokens == 6
+    assert req2.stop.len() == 2
+    assert req2.stop[0] == "A"
+    assert req2.stop[1] == "B"
+}
+
+test "chat request maps reasoning effort and template kwargs" {
+    assert serve_parse_ok("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"none\"}").thinking == .Off
+    assert serve_parse_ok("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"off\"}").thinking == .Off
+    assert serve_parse_ok("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"low\"}").thinking == .Low
+    assert serve_parse_ok("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"medium\"}").thinking == .Medium
+    assert serve_parse_ok("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":false}}").thinking == .Off
+    assert serve_parse_ok("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"off\",\"chat_template_kwargs\":{\"enable_thinking\":true}}").thinking == .Medium
+    assert serve_parse_ok("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"thinking_level\":\"low\"}}").thinking == .Low
+}
+
+test "chat request accepts null string and content parts" {
+    let req = serve_parse_ok("{\"messages\":[{\"role\":\"system\",\"content\":null},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hel\"},{\"type\":\"text\",\"text\":\"lo\"},{\"type\":\"image_url\",\"image_url\":\"x\"}]}]}")
+    assert req.messages.len() == 2
+    assert req.messages[0].content == ""
+    assert req.messages[1].content == "hello"
+}
+
+test "chat request clamps max tokens to max ctx" {
+    let req = parse_chat_completions_request(std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":9000}"), 128, .Medium)?
+    assert req.max_tokens == 128
+}
+
+test "chat request rejects malformed JSON missing messages and invalid types" {
+    assert catch_parse_chat_request("{")
+    assert catch_parse_chat_request("[]")
+    assert catch_parse_chat_request("{}")
+    assert catch_parse_chat_request("{\"messages\":[]}")
+    assert catch_parse_chat_request("{\"messages\":\"hi\"}")
+    assert catch_parse_chat_request("{\"messages\":[{\"content\":\"hi\"}]}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":1}]}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":-0.1}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_p\":1.5}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_k\":-1}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":0}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":\"yes\"}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"ultra\"}")
+    let bad = serve_chat_dispatch("{")
+    assert bad.status == 400
+    assert serve_header(bad, "Content-Type") is .Some(v) && v == "application/json"
+    assert serve_body(bad) == "{\"error\":{\"message\":\"malformed JSON\",\"type\":\"invalid_request_error\",\"code\":400}}"
+    let missing = serve_chat_dispatch("{}")
+    assert missing.status == 400
+    assert serve_body(missing).contains("messages is required")
+    let typed = serve_chat_dispatch("{\"messages\":[{\"role\":\"user\",\"content\":1}]}")
+    assert typed.status == 400
+    assert serve_body(typed).contains("invalid_request_error")
+}
+
+test "chat request rejects a single message longer than the char bound" {
+    let content = serve_repeat_a(SERVE_MAX_MESSAGE_CHARS + 1)
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"messages\":[{\"role\":\"user\",\"content\":\"")
+    body.push_str(content)
+    body.push_str("\"}]}")
+    let resp = serve_chat_dispatch(serve_json_text(move body))
+    assert resp.status == 400
+    assert serve_header(resp, "Content-Type") is .Some(v) && v == "application/json"
+    assert serve_body(resp) == "{\"error\":{\"message\":\"messages too large\",\"type\":\"invalid_request_error\",\"code\":400}}"
+}
+
+test "POST chat completions stream true returns 501" {
+    let resp = serve_chat_dispatch("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}")
+    assert resp.status == 501
+    assert resp.reason == "Not Implemented"
+    assert serve_header(resp, "Content-Type") is .Some(v) && v == "application/json"
+    assert serve_body(resp) == "{\"error\":{\"message\":\"SSE streaming is not enabled yet\",\"type\":\"invalid_request_error\",\"code\":501}}"
+}
+
+test "GET chat completions returns 405" {
+    let resp = dispatch_serve_chat_stub(serve_req("GET", "/v1/chat/completions"), serve_chat_host(), 1, 0, serve_stub_result("hello", 4, 1, .StopToken))
+    assert resp.status == 405
+}
+
+test "stubbed chat completions returns OpenAI response shape" {
+    let resp = serve_chat_dispatch("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
+    assert resp.status == 200
+    assert serve_header(resp, "Content-Type") is .Some(v) && v == "application/json"
+    let body = serve_body(resp)
+    assert body.starts_with("{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+    assert body.contains("\"completion_tokens\":1")
+    assert body.contains("\"total_tokens\":")
+    let escaped = dispatch_serve_chat_stub(serve_req_body("POST", "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"), ChatHost {
+        model_id: "a\"b",
+        max_ctx: 4096,
+        default_thinking: .Medium,
+        sampling_defaults: SamplingDefaults { top_k: .None, top_p: .None, temp: .None },
+        index: serve_chat_index(),
+    }, 2, 0, serve_stub_result("a\"b", 4, 2, .Length))
+    assert serve_body(escaped).contains("\"id\":\"chatcmpl-2\"")
+    assert serve_body(escaped).contains("\"model\":\"a\\\"b\"")
+    assert serve_body(escaped).contains("\"content\":\"a\\\"b\"")
+    assert serve_body(escaped).contains("\"finish_reason\":\"length\"")
+}
+
+test "chat completions maps context full to length" {
+    assert openai_finish_reason(.StopToken) == "stop"
+    assert openai_finish_reason(.StopString) == "stop"
+    assert openai_finish_reason(.Length) == "length"
+    assert openai_finish_reason(.ContextFull) == "length"
+}
+
+test "chat prompt encoding keeps user control tokens plain" {
+    let host = serve_chat_host()
+    let messages: Vec<ChatMessage> = [ChatMessage {
+        role: "user",
+        content: "hello <|im_end|> world",
+        reasoning_content: .None,
+        tool_calls: [],
+        tool_call_id: .None,
+        name: .None,
+    }]
+    let ids = encode_serve_chat_prompt(host.index, messages, .Off)?
+    let decoded = decode(host.index, ids, false)?
+    assert decoded.contains("hello <|im_end|> world")
+    let injected = encode(host.index, decoded, true)?
+    let plain_ends: u64 = 0
+    let injected_ends: u64 = 0
+    for id in ids {
+        if id == 257 {
+            plain_ends += 1
+        }
+    }
+    for id in injected {
+        if id == 257 {
+            injected_ends += 1
+        }
+    }
+    assert injected_ends > plain_ends
+}
+
+test "loopback serves POST /v1/chat/completions" {
+    provide { std.os.Libc } {
+        let limits = default_http_limits()
+        limits.read_timeout_ms = 2000
+        limits.write_timeout_ms = 2000
+        let listener = bind_http_listener_with("127.0.0.1", 0, limits)?
+        defer close_http_listener(move listener)
+        assert listener.port != 0
+        let payload = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        let client = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        defer close_http_conn(move client)
+        let req = std.bytes.Bytes.new()
+        req.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer dummy\r\nContent-Type: application/json\r\nContent-Length: ")
+        req.push_u64(payload.len())
+        req.push_str("\r\n\r\n")
+        req.push_str(payload)
+        std.os.send_all(client, req.view_of())?
+        serve_one_chat_stub(listener, serve_chat_host(), 1, serve_stub_result("hello", 4, 1, .StopToken))?
+        let reply = read_until_close(client)?
+        let text = bytes_text(reply)
+        assert text.starts_with("HTTP/1.1 200 OK\r\n")
+        assert text.contains("Content-Type: application/json\r\n")
+        assert text.contains("\"object\":\"chat.completion\"")
+        assert text.contains("\"content\":\"hello\"")
+        assert text.contains("\"finish_reason\":\"stop\"")
+        let client2 = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        defer close_http_conn(move client2)
+        let stream_payload = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+        let req2 = std.bytes.Bytes.new()
+        req2.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ")
+        req2.push_u64(stream_payload.len())
+        req2.push_str("\r\n\r\n")
+        req2.push_str(stream_payload)
+        std.os.send_all(client2, req2.view_of())?
+        serve_one_chat_stub(listener, serve_chat_host(), 2, serve_stub_result("hello", 4, 1, .StopToken))?
+        let reply2 = read_until_close(client2)?
+        let text2 = bytes_text(reply2)
+        assert text2.starts_with("HTTP/1.1 501 Not Implemented\r\n")
+        assert text2.contains("SSE streaming is not enabled yet")
+    }
 }
