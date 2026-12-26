@@ -660,7 +660,294 @@ priv fn openai_finish_reason(reason: FinishReason) -> str {
     }
 }
 
-priv fn chat_completion_json(id_seq: u64, created: u64, model_id: str, content: str, finish_reason: str, prompt_tokens: u32, completion_tokens: u32) -> str {
+priv const SERVE_THINK_OPEN: str = "<think>"
+priv const SERVE_THINK_CLOSE: str = "</think>"
+
+@derive(Copy, Eq, Show)
+priv enum ReasoningPhase {
+    Content
+    Reasoning
+}
+
+priv struct ReasoningSplit {
+    reasoning: str
+    content: str
+}
+
+priv struct ReasoningSplitter {
+    enabled: bool
+    phase: ReasoningPhase
+    open_tag: str
+    close_tag: str
+    pending: str
+    skip_reason_nl: bool
+    skip_content_nl: bool
+}
+
+priv fn serve_last_index(text: str, needle: str) -> Option<u64> {
+    if needle.len() == 0 {
+        return .None
+    }
+    let found = false
+    let last: u64 = 0
+    let offset: u64 = 0
+    let rest = text.clone()
+    while rest.contains(needle) {
+        let at = rest.find(needle) catch {
+            NotFound => rest.len()
+        }
+        if at >= rest.len() {
+            break
+        }
+        found = true
+        last = offset + at
+        let next = at + 1
+        if next >= rest.len() {
+            rest = ""
+        } else {
+            rest = serve_substr(rest, next, rest.len())
+            offset += next
+        }
+    }
+    if found {
+        .Some(last)
+    } else {
+        .None
+    }
+}
+
+priv fn reasoning_prompt_has_open_think(prompt: str, open_tag: str, close_tag: str) -> bool {
+    if serve_last_index(prompt, open_tag) is .Some(open_at) {
+        if serve_last_index(prompt, close_tag) is .Some(close_at) {
+            return open_at > close_at
+        }
+        return true
+    }
+    false
+}
+
+priv fn chat_prompt_opens_think(index: TokenizerIndex, prompt_ids: [u32], thinking: ThinkingLevel) -> bool {
+    if thinking == ThinkingLevel.Off {
+        return false
+    }
+    let prompt = decode(index, prompt_ids, false) catch {
+        TokenizerError.Io => return false,
+        TokenizerError.BadGguf { status: _ } => return false,
+        TokenizerError.MissingKey { key: _ } => return false,
+        TokenizerError.BadType { key: _, found: _ } => return false,
+        TokenizerError.Bounds => return false,
+        TokenizerError.InvalidUtf8 => return false,
+        TokenizerError.LengthMismatch { key: _, expected: _, found: _ } => return false,
+        TokenizerError.BadTokenId { key: _, id: _ } => return false,
+        TokenizerError.UnsupportedPreTokenizer { pre: _ } => return false,
+        TokenizerError.UnknownToken => return false,
+        TokenizerError.InvalidTokenId { id: _ } => return false,
+    }
+    reasoning_prompt_has_open_think(prompt, SERVE_THINK_OPEN, SERVE_THINK_CLOSE)
+}
+
+priv fn reasoning_tag_holdback(buf: str, tag: str) -> u64 {
+    if buf.len() == 0 || tag.len() <= 1 {
+        return 0
+    }
+    let cap = tag.len() - 1
+    let limit = if buf.len() < cap {
+        buf.len()
+    } else {
+        cap
+    }
+    let hold: u64 = 0
+    let n: u64 = 1
+    while n <= limit {
+        let at = buf.len() - n
+        if buf.is_char_boundary(at) {
+            let tail = serve_substr(buf, at, buf.len())
+            if tag.starts_with(tail) && tail.len() < tag.len() {
+                hold = n
+            }
+        }
+        n += 1
+    }
+    hold
+}
+
+priv fn reasoning_reason_holdback(buf: str, close_tag: str) -> u64 {
+    let hold = reasoning_tag_holdback(buf, close_tag)
+    if hold < buf.len() {
+        let before = buf.len() - hold
+        if before > 0 && buf.byte(before - 1) == '\n' {
+            return hold + 1
+        }
+    }
+    hold
+}
+
+priv fn reasoning_strip_trailing_nl(text: str) -> str {
+    if text.len() > 0 && text.byte(text.len() - 1) == '\n' {
+        return serve_substr(text, 0, text.len() - 1)
+    }
+    text.clone()
+}
+
+priv fn new_reasoning_splitter_with(thinking: ThinkingLevel, prompt_open: bool, open_tag: str, close_tag: str) -> ReasoningSplitter {
+    let enabled = thinking != ThinkingLevel.Off
+    let phase = if enabled && prompt_open {
+        ReasoningPhase.Reasoning
+    } else {
+        ReasoningPhase.Content
+    }
+    ReasoningSplitter {
+        enabled: enabled,
+        phase: phase,
+        open_tag: if open_tag.len() == 0 {
+            SERVE_THINK_OPEN
+        } else {
+            open_tag.clone()
+        },
+        close_tag: if close_tag.len() == 0 {
+            SERVE_THINK_CLOSE
+        } else {
+            close_tag.clone()
+        },
+        pending: "",
+        skip_reason_nl: enabled && prompt_open,
+        skip_content_nl: false,
+    }
+}
+
+priv fn new_reasoning_splitter(thinking: ThinkingLevel, prompt_open: bool) -> ReasoningSplitter {
+    new_reasoning_splitter_with(thinking, prompt_open, SERVE_THINK_OPEN, SERVE_THINK_CLOSE)
+}
+
+priv fn reasoning_splitter_drain(mut splitter: ReasoningSplitter, flush: bool) -> ReasoningSplit {
+    let reasoning = ""
+    let content = ""
+    if !splitter.enabled {
+        if splitter.pending.len() > 0 {
+            content.push(splitter.pending)
+            splitter.pending = ""
+        }
+        return ReasoningSplit { reasoning: reasoning, content: content }
+    }
+    loop {
+        if splitter.phase == ReasoningPhase.Reasoning {
+            if splitter.skip_reason_nl {
+                if splitter.pending.len() == 0 {
+                    break
+                }
+                if splitter.pending.byte(0) == '\n' {
+                    splitter.pending = serve_substr(splitter.pending, 1, splitter.pending.len())
+                }
+                splitter.skip_reason_nl = false
+                continue
+            }
+            if splitter.pending.contains(splitter.close_tag) {
+                let at = splitter.pending.find(splitter.close_tag) catch {
+                    NotFound => splitter.pending.len()
+                }
+                if at < splitter.pending.len() {
+                    let before = reasoning_strip_trailing_nl(serve_substr(splitter.pending, 0, at))
+                    if before.len() > 0 {
+                        reasoning.push(before)
+                    }
+                    let after_at = at + splitter.close_tag.len()
+                    splitter.pending = serve_substr(splitter.pending, after_at, splitter.pending.len())
+                    splitter.phase = .Content
+                    splitter.skip_content_nl = true
+                    continue
+                }
+            }
+            if flush {
+                if splitter.pending.len() > 0 {
+                    reasoning.push(splitter.pending)
+                    splitter.pending = ""
+                }
+                break
+            }
+            let hold = reasoning_reason_holdback(splitter.pending, splitter.close_tag)
+            if hold >= splitter.pending.len() {
+                break
+            }
+            let emit_to = splitter.pending.len() - hold
+            let piece = serve_substr(splitter.pending, 0, emit_to)
+            if piece.len() > 0 {
+                reasoning.push(piece)
+            }
+            splitter.pending = serve_substr(splitter.pending, emit_to, splitter.pending.len())
+            break
+        } else {
+            if splitter.skip_content_nl {
+                if splitter.pending.len() == 0 {
+                    break
+                }
+                if splitter.pending.byte(0) == '\n' {
+                    splitter.pending = serve_substr(splitter.pending, 1, splitter.pending.len())
+                }
+                splitter.skip_content_nl = false
+                continue
+            }
+            if splitter.pending.contains(splitter.open_tag) {
+                let at = splitter.pending.find(splitter.open_tag) catch {
+                    NotFound => splitter.pending.len()
+                }
+                if at < splitter.pending.len() {
+                    let before = serve_substr(splitter.pending, 0, at)
+                    if before.len() > 0 {
+                        content.push(before)
+                    }
+                    let after_at = at + splitter.open_tag.len()
+                    splitter.pending = serve_substr(splitter.pending, after_at, splitter.pending.len())
+                    splitter.phase = .Reasoning
+                    splitter.skip_reason_nl = true
+                    continue
+                }
+            }
+            if flush {
+                if splitter.pending.len() > 0 {
+                    content.push(splitter.pending)
+                    splitter.pending = ""
+                }
+                break
+            }
+            let hold = reasoning_tag_holdback(splitter.pending, splitter.open_tag)
+            if hold >= splitter.pending.len() {
+                break
+            }
+            let emit_to = splitter.pending.len() - hold
+            let piece = serve_substr(splitter.pending, 0, emit_to)
+            if piece.len() > 0 {
+                content.push(piece)
+            }
+            splitter.pending = serve_substr(splitter.pending, emit_to, splitter.pending.len())
+            break
+        }
+    }
+    ReasoningSplit { reasoning: reasoning, content: content }
+}
+
+priv fn reasoning_splitter_push(mut splitter: ReasoningSplitter, piece: str) -> ReasoningSplit {
+    if piece.len() > 0 {
+        splitter.pending.push(piece)
+    }
+    reasoning_splitter_drain(mut splitter, false)
+}
+
+priv fn reasoning_splitter_finish(mut splitter: ReasoningSplitter) -> ReasoningSplit {
+    reasoning_splitter_drain(mut splitter, true)
+}
+
+priv fn split_chat_reasoning(thinking: ThinkingLevel, prompt_open: bool, text: str) -> ReasoningSplit {
+    let splitter = new_reasoning_splitter(thinking, prompt_open)
+    let first = reasoning_splitter_push(mut splitter, text)
+    let last = reasoning_splitter_finish(mut splitter)
+    let reasoning = first.reasoning.clone()
+    reasoning.push(last.reasoning)
+    let content = first.content.clone()
+    content.push(last.content)
+    ReasoningSplit { reasoning: reasoning, content: content }
+}
+
+priv fn chat_completion_json(id_seq: u64, created: u64, model_id: str, split: ReasoningSplit, finish_reason: str, prompt_tokens: u32, completion_tokens: u32) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"id\":\"chatcmpl-")
     out.push_u64(id_seq)
@@ -669,7 +956,11 @@ priv fn chat_completion_json(id_seq: u64, created: u64, model_id: str, content: 
     out.push_str(",\"model\":")
     json_escape_into(mut out, model_id)
     out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
-    json_escape_into(mut out, content)
+    json_escape_into(mut out, split.content)
+    if split.reasoning.len() > 0 {
+        out.push_str(",\"reasoning_content\":")
+        json_escape_into(mut out, split.reasoning)
+    }
     out.push_str("},\"finish_reason\":")
     json_escape_into(mut out, finish_reason)
     out.push_str("}],\"usage\":{\"prompt_tokens\":")
@@ -702,6 +993,15 @@ priv fn chat_chunk_content_json(id_seq: u64, created: u64, model_id: str, piece:
     let out = std.bytes.Bytes.new()
     chat_chunk_prefix(mut out, id_seq, created, model_id)
     out.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
+    json_escape_into(mut out, piece)
+    out.push_str("},\"finish_reason\":null}]}")
+    serve_json_text(move out)
+}
+
+priv fn chat_chunk_reasoning_json(id_seq: u64, created: u64, model_id: str, piece: str) -> str {
+    let out = std.bytes.Bytes.new()
+    chat_chunk_prefix(mut out, id_seq, created, model_id)
+    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":")
     json_escape_into(mut out, piece)
     out.push_str("},\"finish_reason\":null}]}")
     serve_json_text(move out)
@@ -751,6 +1051,20 @@ priv fn chat_sse_write_content(conn: std.os.Fd, limits: HttpLimits, id_seq: u64,
     write_sse_data(conn, chat_chunk_content_json(id_seq, created, model_id, piece), limits)
 }
 
+priv fn chat_sse_write_reasoning(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, created: u64, model_id: str, piece: str) -> bool needs { std.os.Libc } {
+    if piece.len() == 0 {
+        return true
+    }
+    write_sse_data(conn, chat_chunk_reasoning_json(id_seq, created, model_id, piece), limits)
+}
+
+priv fn chat_sse_write_split(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, created: u64, model_id: str, split: ReasoningSplit) -> bool needs { std.os.Libc } {
+    if !chat_sse_write_reasoning(conn, limits, id_seq, created, model_id, split.reasoning) {
+        return false
+    }
+    chat_sse_write_content(conn, limits, id_seq, created, model_id, split.content)
+}
+
 priv fn chat_sse_write_end(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, created: u64, model_id: str, finish_reason: str, prompt_tokens: u32, completion_tokens: u32, include_usage: bool) -> bool needs { std.os.Libc } {
     if !write_sse_data(conn, chat_chunk_finish_json(id_seq, created, model_id, finish_reason), limits) {
         return false
@@ -763,11 +1077,12 @@ priv fn chat_sse_write_end(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, cre
     write_sse_done(conn, limits)
 }
 
-priv fn write_chat_sse_result(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, created: u64, model_id: str, prompt_ids: [u32], result: DecodeResult, include_usage: bool) -> bool needs { std.os.Libc } {
+priv fn write_chat_sse_result(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, created: u64, model_id: str, prompt_ids: [u32], result: DecodeResult, include_usage: bool, thinking: ThinkingLevel, prompt_open: bool) -> bool needs { std.os.Libc } {
     if !chat_sse_write_role(conn, limits, id_seq, created, model_id) {
         return false
     }
-    if !chat_sse_write_content(conn, limits, id_seq, created, model_id, result.text) {
+    let split = split_chat_reasoning(thinking, prompt_open, result.text)
+    if !chat_sse_write_split(conn, limits, id_seq, created, model_id, split) {
         return false
     }
     chat_sse_write_end(conn, limits, id_seq, created, model_id, openai_finish_reason(result.finish_reason), chat_result_prompt_tokens(prompt_ids, result), result.generated_tokens, include_usage)
@@ -793,7 +1108,7 @@ priv fn chat_decode_config(host: ChatHost, req: ChatCompletionsRequest) -> Decod
 
 priv enum ChatPrep {
     Done { resp: HttpResponse }
-    Ready { prompt_ids: Vec<u32>, decode_cfg: DecodeConfig, stream: bool, include_usage: bool }
+    Ready { prompt_ids: Vec<u32>, decode_cfg: DecodeConfig, stream: bool, include_usage: bool, thinking: ThinkingLevel, prompt_open: bool }
 }
 
 priv fn chat_template_error_response(err: ChatTemplateError) -> HttpResponse {
@@ -847,17 +1162,19 @@ priv fn prepare_chat_completions(req: HttpRequest, host: ChatHost) -> ChatPrep {
             return .Done { resp: chat_request_error_response(e) }
         }
     }
-    .Ready { prompt_ids: prompt_ids, decode_cfg: decode_cfg, stream: parsed.stream, include_usage: parsed.include_usage }
+    let prompt_open = chat_prompt_opens_think(host.index, prompt_ids, parsed.thinking)
+    .Ready { prompt_ids: prompt_ids, decode_cfg: decode_cfg, stream: parsed.stream, include_usage: parsed.include_usage, thinking: parsed.thinking, prompt_open: prompt_open }
 }
 
-priv fn finish_chat_completions(seq: u64, created: u64, model_id: str, prompt_ids: [u32], result: DecodeResult) -> HttpResponse {
-    response_json(200, chat_completion_json(seq, created, model_id, result.text, openai_finish_reason(result.finish_reason), chat_result_prompt_tokens(prompt_ids, result), result.generated_tokens))
+priv fn finish_chat_completions(seq: u64, created: u64, model_id: str, prompt_ids: [u32], result: DecodeResult, thinking: ThinkingLevel, prompt_open: bool) -> HttpResponse {
+    let split = split_chat_reasoning(thinking, prompt_open, result.text)
+    response_json(200, chat_completion_json(seq, created, model_id, split, openai_finish_reason(result.finish_reason), chat_result_prompt_tokens(prompt_ids, result), result.generated_tokens))
 }
 
 priv fn complete_chat_stub(req: HttpRequest, host: ChatHost, seq: u64, created: u64, result: DecodeResult) -> HttpResponse {
     match prepare_chat_completions(req, host) {
         .Done { resp } => resp,
-        .Ready { prompt_ids, decode_cfg: _, stream: _, include_usage: _ } => finish_chat_completions(seq, created, host.model_id, prompt_ids, result),
+        .Ready { prompt_ids, decode_cfg: _, stream: _, include_usage: _, thinking, prompt_open } => finish_chat_completions(seq, created, host.model_id, prompt_ids, result, thinking, prompt_open),
     }
 }
 
@@ -956,11 +1273,11 @@ priv fn serve_one_chat_stub(listener: HttpListener, host: ChatHost, seq: u64, re
             .Done { resp } => {
                 write_http_response(conn, resp, listener.limits)?
             },
-            .Ready { prompt_ids, decode_cfg: _, stream, include_usage } => {
+            .Ready { prompt_ids, decode_cfg: _, stream, include_usage, thinking, prompt_open } => {
                 if stream {
-                    let _ = write_chat_sse_result(conn, listener.limits, seq, 0, host.model_id, prompt_ids, result, include_usage)
+                    let _ = write_chat_sse_result(conn, listener.limits, seq, 0, host.model_id, prompt_ids, result, include_usage, thinking, prompt_open)
                 } else {
-                    write_http_response(conn, finish_chat_completions(seq, 0, host.model_id, prompt_ids, result), listener.limits)?
+                    write_http_response(conn, finish_chat_completions(seq, 0, host.model_id, prompt_ids, result, thinking, prompt_open), listener.limits)?
                 }
             },
         }
@@ -1007,45 +1324,73 @@ priv fn serve_one_live(listener: HttpListener, host: ChatHost, mut seq: u64, ses
                 let _ = serve_reset_state(session, mut state)
                 write_http_response(conn, resp, listener.limits)?
             },
-            .Ready { prompt_ids, decode_cfg, stream, include_usage } => {
+            .Ready { prompt_ids, decode_cfg, stream, include_usage, thinking, prompt_open } => {
                 if stream {
                     let cancelled = false
+                    let splitter = new_reasoning_splitter(thinking, prompt_open)
                     if chat_sse_write_role(conn, listener.limits, seq, 0, host.model_id) {
                         try {
                             let result = run_decode_gpu(session, k, pk, ak, cfg_model, mut weights, mut state, fd, host.index, prompt_ids, decode_cfg, { chunk =>
                                 if cancelled {
                                     false
-                                } else if !chat_sse_write_content(conn, listener.limits, seq, 0, host.model_id, chunk) {
-                                    cancelled = true
-                                    false
                                 } else {
-                                    true
+                                    let split = reasoning_splitter_push(mut splitter, chunk)
+                                    if !chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, split) {
+                                        cancelled = true
+                                        false
+                                    } else {
+                                        true
+                                    }
                                 }
                             })?
                             if !cancelled && result.finish_reason != .Cancelled {
-                                let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, openai_finish_reason(result.finish_reason), chat_result_prompt_tokens(prompt_ids, result), result.generated_tokens, include_usage)
+                                let tail = reasoning_splitter_finish(mut splitter)
+                                if chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, tail) {
+                                    let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, openai_finish_reason(result.finish_reason), chat_result_prompt_tokens(prompt_ids, result), result.generated_tokens, include_usage)
+                                }
                             }
                         } catch {
                             DecodeError.EmptyPrompt => {
-                                let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                                let tail = reasoning_splitter_finish(mut splitter)
+                                if chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, tail) {
+                                    let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                                }
                             },
                             DecodeError.InvalidConfig => {
-                                let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                                let tail = reasoning_splitter_finish(mut splitter)
+                                if chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, tail) {
+                                    let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                                }
                             },
                             DecodeError.ContextTooSmall => {
-                                let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                                let tail = reasoning_splitter_finish(mut splitter)
+                                if chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, tail) {
+                                    let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                                }
                             },
                             DecodeError.Forward { err: _ } => {
-                                let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                                let tail = reasoning_splitter_finish(mut splitter)
+                                if chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, tail) {
+                                    let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                                }
                             },
                             DecodeError.Sample { err: _ } => {
-                                let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                                let tail = reasoning_splitter_finish(mut splitter)
+                                if chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, tail) {
+                                    let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                                }
                             },
                             DecodeError.Tokenizer { err: _ } => {
-                                let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                                let tail = reasoning_splitter_finish(mut splitter)
+                                if chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, tail) {
+                                    let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                                }
                             },
                             DecodeError.StepperFailed { message: _ } => {
-                                let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                                let tail = reasoning_splitter_finish(mut splitter)
+                                if chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, tail) {
+                                    let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                                }
                             },
                         }
                     }
@@ -1055,7 +1400,7 @@ priv fn serve_one_live(listener: HttpListener, host: ChatHost, mut seq: u64, ses
                         let result = run_decode_gpu(session, k, pk, ak, cfg_model, mut weights, mut state, fd, host.index, prompt_ids, decode_cfg, { _chunk =>
                             true
                         })?
-                        finish_chat_completions(seq, 0, host.model_id, prompt_ids, result)
+                        finish_chat_completions(seq, 0, host.model_id, prompt_ids, result, thinking, prompt_open)
                     } catch {
                         e => decode_error_response(e),
                     }
