@@ -16,6 +16,7 @@ priv struct ChatCompletionsRequest {
     model: Option<str>
     messages: Vec<ChatMessage>
     stream: bool
+    include_usage: bool
     temperature: Option<f32>
     top_p: Option<f32>
     top_k: Option<i32>
@@ -447,6 +448,21 @@ priv fn parse_optional_max_tokens(obj: std.json.Value, max_ctx: u32) -> u32 fail
     default_chat_max_tokens(max_ctx)
 }
 
+priv fn parse_stream_options(obj: std.json.Value) -> bool fails { ChatRequestError } {
+    if json_get(obj, "stream_options") is .Some(opts) {
+        if !opts.is_object() {
+            fail .Invalid { message: "invalid stream_options" }
+        }
+        if json_get(opts, "include_usage") is .Some(flag) {
+            let .Some(on) = flag.as_bool() else {
+                fail .Invalid { message: "invalid stream_options" }
+            }
+            return on
+        }
+    }
+    false
+}
+
 priv fn parse_chat_template_kwargs(v: std.json.Value, mut thinking: ThinkingLevel, default_thinking: ThinkingLevel) -> ThinkingLevel fails { ChatRequestError } {
     if v.is_null() {
         return thinking
@@ -531,6 +547,7 @@ priv fn parse_chat_completions_request(body: [u8], max_ctx: u32, default_thinkin
     } else {
         false
     }
+    let include_usage = parse_stream_options(parsed)?
     let temperature: Option<f32> = if json_get(parsed, "temperature") is .Some(temp_val) {
         let .Some(temp) = json_number_f32(temp_val) else {
             fail .Invalid { message: "invalid temperature" }
@@ -611,6 +628,7 @@ priv fn parse_chat_completions_request(body: [u8], max_ctx: u32, default_thinkin
         model: model,
         messages: messages,
         stream: stream,
+        include_usage: include_usage,
         temperature: temperature,
         top_p: top_p,
         top_k: top_k,
@@ -664,15 +682,95 @@ priv fn chat_completion_json(id_seq: u64, created: u64, model_id: str, content: 
     serve_json_text(move out)
 }
 
-priv fn response_status_error(status: u16, reason: str, err_type: str, message: str) -> HttpResponse {
-    let headers: Vec<HttpHeader> = []
-    push_header(mut headers, "Content-Type", "application/json")
-    HttpResponse {
-        status: status,
-        reason: reason.clone(),
-        headers: headers,
-        body: error_json_body(status, err_type, message),
+priv fn chat_chunk_prefix(mut out: std.bytes.Bytes, id_seq: u64, created: u64, model_id: str) {
+    out.push_str("{\"id\":\"chatcmpl-")
+    out.push_u64(id_seq)
+    out.push_str("\",\"object\":\"chat.completion.chunk\",\"created\":")
+    out.push_u64(created)
+    out.push_str(",\"model\":")
+    json_escape_into(mut out, model_id)
+}
+
+priv fn chat_chunk_role_json(id_seq: u64, created: u64, model_id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    chat_chunk_prefix(mut out, id_seq, created, model_id)
+    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}")
+    serve_json_text(move out)
+}
+
+priv fn chat_chunk_content_json(id_seq: u64, created: u64, model_id: str, piece: str) -> str {
+    let out = std.bytes.Bytes.new()
+    chat_chunk_prefix(mut out, id_seq, created, model_id)
+    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
+    json_escape_into(mut out, piece)
+    out.push_str("},\"finish_reason\":null}]}")
+    serve_json_text(move out)
+}
+
+priv fn chat_chunk_finish_json(id_seq: u64, created: u64, model_id: str, finish_reason: str) -> str {
+    let out = std.bytes.Bytes.new()
+    chat_chunk_prefix(mut out, id_seq, created, model_id)
+    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
+    json_escape_into(mut out, finish_reason)
+    out.push_str("}]}")
+    serve_json_text(move out)
+}
+
+priv fn chat_chunk_usage_json(id_seq: u64, created: u64, model_id: str, prompt_tokens: u32, completion_tokens: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    chat_chunk_prefix(mut out, id_seq, created, model_id)
+    out.push_str(",\"choices\":[],\"usage\":{\"prompt_tokens\":")
+    out.push_u64(prompt_tokens.to_u64())
+    out.push_str(",\"completion_tokens\":")
+    out.push_u64(completion_tokens.to_u64())
+    out.push_str(",\"total_tokens\":")
+    out.push_u64(prompt_tokens.to_u64() + completion_tokens.to_u64())
+    out.push_str("}}")
+    serve_json_text(move out)
+}
+
+priv fn chat_result_prompt_tokens(prompt_ids: [u32], result: DecodeResult) -> u32 {
+    if result.prompt_tokens == 0 {
+        prompt_ids.len().to_u32()
+    } else {
+        result.prompt_tokens
     }
+}
+
+priv fn chat_sse_write_role(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, created: u64, model_id: str) -> bool needs { std.os.Libc } {
+    if !write_sse_headers(conn, limits) {
+        return false
+    }
+    write_sse_data(conn, chat_chunk_role_json(id_seq, created, model_id), limits)
+}
+
+priv fn chat_sse_write_content(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, created: u64, model_id: str, piece: str) -> bool needs { std.os.Libc } {
+    if piece.len() == 0 {
+        return true
+    }
+    write_sse_data(conn, chat_chunk_content_json(id_seq, created, model_id, piece), limits)
+}
+
+priv fn chat_sse_write_end(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, created: u64, model_id: str, finish_reason: str, prompt_tokens: u32, completion_tokens: u32, include_usage: bool) -> bool needs { std.os.Libc } {
+    if !write_sse_data(conn, chat_chunk_finish_json(id_seq, created, model_id, finish_reason), limits) {
+        return false
+    }
+    if include_usage {
+        if !write_sse_data(conn, chat_chunk_usage_json(id_seq, created, model_id, prompt_tokens, completion_tokens), limits) {
+            return false
+        }
+    }
+    write_sse_done(conn, limits)
+}
+
+priv fn write_chat_sse_result(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, created: u64, model_id: str, prompt_ids: [u32], result: DecodeResult, include_usage: bool) -> bool needs { std.os.Libc } {
+    if !chat_sse_write_role(conn, limits, id_seq, created, model_id) {
+        return false
+    }
+    if !chat_sse_write_content(conn, limits, id_seq, created, model_id, result.text) {
+        return false
+    }
+    chat_sse_write_end(conn, limits, id_seq, created, model_id, openai_finish_reason(result.finish_reason), chat_result_prompt_tokens(prompt_ids, result), result.generated_tokens, include_usage)
 }
 
 priv fn chat_request_error_response(err: ChatRequestError) -> HttpResponse {
@@ -695,7 +793,7 @@ priv fn chat_decode_config(host: ChatHost, req: ChatCompletionsRequest) -> Decod
 
 priv enum ChatPrep {
     Done { resp: HttpResponse }
-    Ready { prompt_ids: Vec<u32>, decode_cfg: DecodeConfig }
+    Ready { prompt_ids: Vec<u32>, decode_cfg: DecodeConfig, stream: bool, include_usage: bool }
 }
 
 priv fn chat_template_error_response(err: ChatTemplateError) -> HttpResponse {
@@ -729,9 +827,6 @@ priv fn prepare_chat_completions(req: HttpRequest, host: ChatHost) -> ChatPrep {
             return .Done { resp: chat_request_error_response(e) }
         }
     }
-    if parsed.stream {
-        return .Done { resp: response_status_error(501, "Not Implemented", "invalid_request_error", "SSE streaming is not enabled yet") }
-    }
     let prompt_ids = try {
         encode_serve_chat_prompt(host.index, parsed.messages, parsed.thinking)?
     } catch {
@@ -752,22 +847,17 @@ priv fn prepare_chat_completions(req: HttpRequest, host: ChatHost) -> ChatPrep {
             return .Done { resp: chat_request_error_response(e) }
         }
     }
-    .Ready { prompt_ids: prompt_ids, decode_cfg: decode_cfg }
+    .Ready { prompt_ids: prompt_ids, decode_cfg: decode_cfg, stream: parsed.stream, include_usage: parsed.include_usage }
 }
 
 priv fn finish_chat_completions(seq: u64, created: u64, model_id: str, prompt_ids: [u32], result: DecodeResult) -> HttpResponse {
-    let prompt_tokens = if result.prompt_tokens == 0 {
-        prompt_ids.len().to_u32()
-    } else {
-        result.prompt_tokens
-    }
-    response_json(200, chat_completion_json(seq, created, model_id, result.text, openai_finish_reason(result.finish_reason), prompt_tokens, result.generated_tokens))
+    response_json(200, chat_completion_json(seq, created, model_id, result.text, openai_finish_reason(result.finish_reason), chat_result_prompt_tokens(prompt_ids, result), result.generated_tokens))
 }
 
 priv fn complete_chat_stub(req: HttpRequest, host: ChatHost, seq: u64, created: u64, result: DecodeResult) -> HttpResponse {
     match prepare_chat_completions(req, host) {
         .Done { resp } => resp,
-        .Ready { prompt_ids, decode_cfg: _ } => finish_chat_completions(seq, created, host.model_id, prompt_ids, result),
+        .Ready { prompt_ids, decode_cfg: _, stream: _, include_usage: _ } => finish_chat_completions(seq, created, host.model_id, prompt_ids, result),
     }
 }
 
@@ -861,7 +951,22 @@ priv fn serve_one_chat_stub(listener: HttpListener, host: ChatHost, seq: u64, re
     let .Some(req) = read_serve_request(conn, listener.limits)? else {
         return
     }
-    write_http_response(conn, dispatch_serve_chat_stub(req, host, seq, 0, result), listener.limits)?
+    if req.method == "POST" && req.path == "/v1/chat/completions" {
+        match prepare_chat_completions(req, host) {
+            .Done { resp } => {
+                write_http_response(conn, resp, listener.limits)?
+            },
+            .Ready { prompt_ids, decode_cfg: _, stream, include_usage } => {
+                if stream {
+                    let _ = write_chat_sse_result(conn, listener.limits, seq, 0, host.model_id, prompt_ids, result, include_usage)
+                } else {
+                    write_http_response(conn, finish_chat_completions(seq, 0, host.model_id, prompt_ids, result), listener.limits)?
+                }
+            },
+        }
+        return
+    }
+    write_http_response(conn, dispatch_serve_request(req, host.model_id), listener.limits)?
 }
 
 priv fn serve_reset_state(session: Session, mut state: Qwen4State) -> bool needs { std.mem.Arena, Dyn, std.Unsafe, Driver } {
@@ -891,15 +996,62 @@ priv fn serve_one_live(listener: HttpListener, host: ChatHost, mut seq: u64, ses
     let .Some(req) = read_serve_request(conn, listener.limits)? else {
         return
     }
-    let resp = if req.method == "POST" && req.path == "/v1/chat/completions" {
+    if req.method == "POST" && req.path == "/v1/chat/completions" {
         if !serve_reset_state(session, mut state) {
-            response_error(500, "server_error", "decode state reset failed")
-        } else {
-            seq += 1
-            let out = match prepare_chat_completions(req, host) {
-                .Done { resp } => resp,
-                .Ready { prompt_ids, decode_cfg } => {
-                    try {
+            write_http_response(conn, response_error(500, "server_error", "decode state reset failed"), listener.limits)?
+            return
+        }
+        seq += 1
+        match prepare_chat_completions(req, host) {
+            .Done { resp } => {
+                let _ = serve_reset_state(session, mut state)
+                write_http_response(conn, resp, listener.limits)?
+            },
+            .Ready { prompt_ids, decode_cfg, stream, include_usage } => {
+                if stream {
+                    let cancelled = false
+                    if chat_sse_write_role(conn, listener.limits, seq, 0, host.model_id) {
+                        try {
+                            let result = run_decode_gpu(session, k, pk, ak, cfg_model, mut weights, mut state, fd, host.index, prompt_ids, decode_cfg, { chunk =>
+                                if cancelled {
+                                    false
+                                } else if !chat_sse_write_content(conn, listener.limits, seq, 0, host.model_id, chunk) {
+                                    cancelled = true
+                                    false
+                                } else {
+                                    true
+                                }
+                            })?
+                            if !cancelled && result.finish_reason != .Cancelled {
+                                let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, openai_finish_reason(result.finish_reason), chat_result_prompt_tokens(prompt_ids, result), result.generated_tokens, include_usage)
+                            }
+                        } catch {
+                            DecodeError.EmptyPrompt => {
+                                let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                            },
+                            DecodeError.InvalidConfig => {
+                                let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                            },
+                            DecodeError.ContextTooSmall => {
+                                let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                            },
+                            DecodeError.Forward { err: _ } => {
+                                let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                            },
+                            DecodeError.Sample { err: _ } => {
+                                let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                            },
+                            DecodeError.Tokenizer { err: _ } => {
+                                let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                            },
+                            DecodeError.StepperFailed { message: _ } => {
+                                let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
+                            },
+                        }
+                    }
+                    let _ = serve_reset_state(session, mut state)
+                } else {
+                    let resp = try {
                         let result = run_decode_gpu(session, k, pk, ak, cfg_model, mut weights, mut state, fd, host.index, prompt_ids, decode_cfg, { _chunk =>
                             true
                         })?
@@ -907,15 +1059,14 @@ priv fn serve_one_live(listener: HttpListener, host: ChatHost, mut seq: u64, ses
                     } catch {
                         e => decode_error_response(e),
                     }
-                },
-            }
-            let _ = serve_reset_state(session, mut state)
-            out
+                    let _ = serve_reset_state(session, mut state)
+                    write_http_response(conn, resp, listener.limits)?
+                }
+            },
         }
-    } else {
-        dispatch_serve_request(req, host.model_id)
+        return
     }
-    write_http_response(conn, resp, listener.limits)?
+    write_http_response(conn, dispatch_serve_request(req, host.model_id), listener.limits)?
 }
 
 priv fn serve_loop_live(listener: HttpListener, host: ChatHost, mut seq: u64, session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg_model: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd) -> bool needs { std.os.Libc, std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } {
