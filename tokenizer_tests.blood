@@ -1,0 +1,530 @@
+namespace hemoptx
+
+priv fn tok_push_str(mut w: std.bytes.Writer, s: str) {
+    w.push_u64_le(s.len())
+    w.push_bytes(s)
+}
+
+priv fn tok_pad32(mut w: std.bytes.Writer) {
+    while w.len() % 32 != 0 {
+        w.push_u8(0)
+    }
+}
+
+priv fn tok_kv_begin(mut w: std.bytes.Writer, key: str, ty: u32) {
+    tok_push_str(mut w, key)
+    w.push_u32_le(ty)
+}
+
+priv fn tok_write_u32_kv(mut w: std.bytes.Writer, key: str, value: u32) {
+    tok_kv_begin(mut w, key, gguf.ValueType.Uint32.to_u32())
+    w.push_u32_le(value)
+}
+
+priv fn tok_write_i32_kv(mut w: std.bytes.Writer, key: str, value: i32) {
+    tok_kv_begin(mut w, key, gguf.ValueType.Int32.to_u32())
+    w.push_u32_le(value.to_u32())
+}
+
+priv fn tok_write_f32_kv(mut w: std.bytes.Writer, key: str, value: f32) {
+    tok_kv_begin(mut w, key, gguf.ValueType.Float32.to_u32())
+    w.push_u32_le(std.f32.to_bits(value))
+}
+
+priv fn tok_write_bool_kv(mut w: std.bytes.Writer, key: str, value: bool) {
+    tok_kv_begin(mut w, key, gguf.ValueType.Bool.to_u32())
+    if value {
+        w.push_u8(1)
+    } else {
+        w.push_u8(0)
+    }
+}
+
+priv fn tok_write_str_kv(mut w: std.bytes.Writer, key: str, value: str) {
+    tok_kv_begin(mut w, key, gguf.ValueType.String.to_u32())
+    tok_push_str(mut w, value)
+}
+
+priv fn tok_write_str_array_kv(mut w: std.bytes.Writer, key: str, values: Vec<str>) {
+    tok_kv_begin(mut w, key, gguf.ValueType.Array.to_u32())
+    w.push_u32_le(gguf.ValueType.String.to_u32())
+    w.push_u64_le(values.len())
+    for v in values {
+        tok_push_str(mut w, v)
+    }
+}
+
+priv fn tok_write_i32_array_kv(mut w: std.bytes.Writer, key: str, values: Vec<i32>) {
+    tok_kv_begin(mut w, key, gguf.ValueType.Array.to_u32())
+    w.push_u32_le(gguf.ValueType.Int32.to_u32())
+    w.push_u64_le(values.len())
+    for v in values {
+        w.push_u32_le(v.to_u32())
+    }
+}
+
+priv fn tok_write_u32_array_kv(mut w: std.bytes.Writer, key: str, values: Vec<u32>) {
+    tok_kv_begin(mut w, key, gguf.ValueType.Array.to_u32())
+    w.push_u32_le(gguf.ValueType.Uint32.to_u32())
+    w.push_u64_le(values.len())
+    for v in values {
+        w.push_u32_le(v)
+    }
+}
+
+priv fn tok_start_gguf() -> std.bytes.Writer {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3)
+    w.push_u64_le(0)
+    w.push_u64_le(0)
+    w
+}
+
+priv fn tok_finish_gguf(move w: std.bytes.Writer, n: u64) -> Vec<u8> {
+    w.put_u64_le(16, n)
+    tok_pad32(mut w)
+    w.into_vec()
+}
+
+priv fn tok_prefix(buf: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n {
+        out.push(buf[i])
+    }
+    out
+}
+
+priv struct TokFix {
+    omit_model: bool
+    model_as_u32: bool
+    model: str
+    omit_pre: bool
+    pre: str
+    omit_tokens: bool
+    tokens_elem_u32: bool
+    tokens: Vec<str>
+    omit_token_types: bool
+    token_types: Vec<i32>
+    omit_merges: bool
+    merges: Vec<str>
+    omit_eos: bool
+    eos_token_id: u32
+    omit_bos: bool
+    bos_token_id: u32
+    omit_pad: bool
+    pad_token_id: u32
+    omit_unk: bool
+    unk_token_id: u32
+    omit_add_bos: bool
+    add_bos_token: bool
+    omit_add_eos: bool
+    add_eos_token: bool
+    omit_clean_spaces: bool
+    clean_spaces: bool
+    omit_chat_template: bool
+    chat_template: str
+    omit_top_k: bool
+    top_k: i32
+    omit_top_p: bool
+    top_p: f32
+    omit_temp: bool
+    temp: f32
+}
+
+priv fn full_tokens() -> Vec<str> {
+    ["<unk>", "hello", "world", "<s>", "</s>", "<pad>", "<user>", "<unused>"]
+}
+
+priv fn full_token_types() -> Vec<i32> {
+    [2, 1, 1, 3, 3, 3, 4, 5]
+}
+
+priv fn full_merges() -> Vec<str> {
+    ["h e", "he ll", "hell o"]
+}
+
+priv fn full_fix() -> TokFix {
+    TokFix {
+        omit_model: false,
+        model_as_u32: false,
+        model: "gpt2",
+        omit_pre: false,
+        pre: "default",
+        omit_tokens: false,
+        tokens_elem_u32: false,
+        tokens: full_tokens(),
+        omit_token_types: false,
+        token_types: full_token_types(),
+        omit_merges: false,
+        merges: full_merges(),
+        omit_eos: false,
+        eos_token_id: 4,
+        omit_bos: false,
+        bos_token_id: 3,
+        omit_pad: false,
+        pad_token_id: 5,
+        omit_unk: false,
+        unk_token_id: 0,
+        omit_add_bos: false,
+        add_bos_token: true,
+        omit_add_eos: false,
+        add_eos_token: true,
+        omit_clean_spaces: false,
+        clean_spaces: true,
+        omit_chat_template: false,
+        chat_template: "{{ messages }}",
+        omit_top_k: false,
+        top_k: 40,
+        omit_top_p: false,
+        top_p: 0.9,
+        omit_temp: false,
+        temp: 0.8,
+    }
+}
+
+priv fn minimal_fix() -> TokFix {
+    let fix = full_fix()
+    fix.omit_pre = true
+    fix.omit_token_types = true
+    fix.omit_merges = true
+    fix.omit_bos = true
+    fix.omit_pad = true
+    fix.omit_unk = true
+    fix.omit_add_bos = true
+    fix.omit_add_eos = true
+    fix.omit_clean_spaces = true
+    fix.omit_chat_template = true
+    fix.omit_top_k = true
+    fix.omit_top_p = true
+    fix.omit_temp = true
+    fix
+}
+
+priv fn build_tok_fix(fix: TokFix) -> Vec<u8> {
+    let w = tok_start_gguf()
+    let n: u64 = 0
+    if !fix.omit_model {
+        if fix.model_as_u32 {
+            tok_write_u32_kv(mut w, "tokenizer.ggml.model", 1)
+            n += 1
+        } else {
+            tok_write_str_kv(mut w, "tokenizer.ggml.model", fix.model)
+            n += 1
+        }
+    }
+    if !fix.omit_pre {
+        tok_write_str_kv(mut w, "tokenizer.ggml.pre", fix.pre)
+        n += 1
+    }
+    if !fix.omit_tokens {
+        if fix.tokens_elem_u32 {
+            tok_write_u32_array_kv(mut w, "tokenizer.ggml.tokens", [1, 2, 3])
+            n += 1
+        } else {
+            tok_write_str_array_kv(mut w, "tokenizer.ggml.tokens", fix.tokens)
+            n += 1
+        }
+    }
+    if !fix.omit_token_types {
+        tok_write_i32_array_kv(mut w, "tokenizer.ggml.token_type", fix.token_types)
+        n += 1
+    }
+    if !fix.omit_merges {
+        tok_write_str_array_kv(mut w, "tokenizer.ggml.merges", fix.merges)
+        n += 1
+    }
+    if !fix.omit_eos {
+        tok_write_u32_kv(mut w, "tokenizer.ggml.eos_token_id", fix.eos_token_id)
+        n += 1
+    }
+    if !fix.omit_bos {
+        tok_write_u32_kv(mut w, "tokenizer.ggml.bos_token_id", fix.bos_token_id)
+        n += 1
+    }
+    if !fix.omit_pad {
+        tok_write_u32_kv(mut w, "tokenizer.ggml.padding_token_id", fix.pad_token_id)
+        n += 1
+    }
+    if !fix.omit_unk {
+        tok_write_u32_kv(mut w, "tokenizer.ggml.unknown_token_id", fix.unk_token_id)
+        n += 1
+    }
+    if !fix.omit_add_bos {
+        tok_write_bool_kv(mut w, "tokenizer.ggml.add_bos_token", fix.add_bos_token)
+        n += 1
+    }
+    if !fix.omit_add_eos {
+        tok_write_bool_kv(mut w, "tokenizer.ggml.add_eos_token", fix.add_eos_token)
+        n += 1
+    }
+    if !fix.omit_clean_spaces {
+        tok_write_bool_kv(mut w, "tokenizer.ggml.clean_spaces", fix.clean_spaces)
+        n += 1
+    }
+    if !fix.omit_chat_template {
+        tok_write_str_kv(mut w, "tokenizer.chat_template", fix.chat_template)
+        n += 1
+    }
+    if !fix.omit_top_k {
+        tok_write_i32_kv(mut w, "general.sampling.top_k", fix.top_k)
+        n += 1
+    }
+    if !fix.omit_top_p {
+        tok_write_f32_kv(mut w, "general.sampling.top_p", fix.top_p)
+        n += 1
+    }
+    if !fix.omit_temp {
+        tok_write_f32_kv(mut w, "general.sampling.temp", fix.temp)
+        n += 1
+    }
+    tok_finish_gguf(move w, n)
+}
+
+priv fn expect_tok_error(buf: [u8]) -> TokenizerError {
+    try {
+        parse_tokenizer_meta(buf)?
+        TokenizerError.Io
+    } catch {
+        e => e
+    }
+}
+
+priv fn tokens_array_data_offset(buf: [u8]) -> u64 {
+    let .Some(entry) = gguf.find_kv(buf, "tokenizer.ggml.tokens") else {
+        return 0
+    }
+    let .Some(info) = entry.as_array_info(buf) else {
+        return 0
+    }
+    info.data_offset
+}
+
+test "full tokenizer metadata parses tokens types merges specials and sampling defaults" {
+    let buf = build_tok_fix(full_fix())
+    let info = gguf.inspect(buf, buf.len())
+    assert info.status == .Ok
+    let meta = parse_tokenizer_meta(buf)?
+    assert meta.model == "gpt2"
+    assert meta.pre is .Some(pre) && pre == "default"
+    assert meta.tokens.len() == 8
+    assert meta.tokens[0] == "<unk>"
+    assert meta.tokens[1] == "hello"
+    assert meta.tokens[2] == "world"
+    assert meta.tokens[3] == "<s>"
+    assert meta.tokens[4] == "</s>"
+    assert meta.tokens[5] == "<pad>"
+    assert meta.tokens[6] == "<user>"
+    assert meta.tokens[7] == "<unused>"
+    assert meta.token_types.len() == 8
+    assert meta.token_types[0] == 2
+    assert meta.token_types[1] == 1
+    assert meta.token_types[2] == 1
+    assert meta.token_types[3] == 3
+    assert meta.token_types[4] == 3
+    assert meta.token_types[5] == 3
+    assert meta.token_types[6] == 4
+    assert meta.token_types[7] == 5
+    assert meta.merges.len() == 3
+    assert meta.merges[0] == "h e"
+    assert meta.merges[1] == "he ll"
+    assert meta.merges[2] == "hell o"
+    assert meta.eos_token_id is .Some(id) && id == 4
+    assert meta.bos_token_id is .Some(id) && id == 3
+    assert meta.pad_token_id is .Some(id) && id == 5
+    assert meta.unk_token_id is .Some(id) && id == 0
+    assert meta.add_bos_token
+    assert meta.add_eos_token
+    assert meta.clean_spaces
+    assert meta.chat_template is .Some(tmpl) && tmpl == "{{ messages }}"
+    assert meta.sampling_defaults.top_k is .Some(k) && k == 40
+    assert meta.sampling_defaults.top_p is .Some(p) && p == 0.9
+    assert meta.sampling_defaults.temp is .Some(t) && t == 0.8
+    assert meta.special_tokens.len() == 5
+    assert meta.special_tokens[0].id == 0
+    assert meta.special_tokens[0].text == "<unk>"
+    assert meta.special_tokens[0].token_type == 2
+    assert meta.special_tokens[1].id == 3
+    assert meta.special_tokens[1].text == "<s>"
+    assert meta.special_tokens[1].token_type == 3
+    assert meta.special_tokens[2].id == 4
+    assert meta.special_tokens[2].token_type == 3
+    assert meta.special_tokens[3].id == 5
+    assert meta.special_tokens[3].token_type == 3
+    assert meta.special_tokens[4].id == 6
+    assert meta.special_tokens[4].text == "<user>"
+    assert meta.special_tokens[4].token_type == 4
+}
+
+test "minimal tokenizer metadata leaves optional keys absent and defaults bools false" {
+    let buf = build_tok_fix(minimal_fix())
+    let meta = parse_tokenizer_meta(buf)?
+    assert meta.model == "gpt2"
+    assert meta.pre is .None
+    assert meta.tokens.len() == 8
+    assert meta.token_types.len() == 0
+    assert meta.merges.len() == 0
+    assert meta.eos_token_id is .Some(id) && id == 4
+    assert meta.bos_token_id is .None
+    assert meta.pad_token_id is .None
+    assert meta.unk_token_id is .None
+    assert !meta.add_bos_token
+    assert !meta.add_eos_token
+    assert !meta.clean_spaces
+    assert meta.chat_template is .None
+    assert meta.sampling_defaults.top_k is .None
+    assert meta.sampling_defaults.top_p is .None
+    assert meta.sampling_defaults.temp is .None
+    assert meta.special_tokens.len() == 1
+    assert meta.special_tokens[0].id == 4
+    assert meta.special_tokens[0].text == "</s>"
+    assert meta.special_tokens[0].token_type == 1
+}
+
+test "lookup helpers resolve token ids merge ranks control tokens and vocab size" {
+    let meta = parse_tokenizer_meta(build_tok_fix(full_fix()))?
+    assert vocab_size(meta) == 8
+    assert token_to_id(meta, "hello") is .Some(id) && id == 1
+    assert token_to_id(meta, "world") is .Some(id) && id == 2
+    assert token_to_id(meta, "missing") is .None
+    assert merge_rank(meta, "h e") is .Some(rank) && rank == 0
+    assert merge_rank(meta, "hell o") is .Some(rank) && rank == 2
+    assert merge_rank(meta, "no such") is .None
+    assert is_control_token(meta, 3)
+    assert is_control_token(meta, 4)
+    assert is_control_token(meta, 5)
+    assert !is_control_token(meta, 1)
+    assert !is_control_token(meta, 6)
+    assert !is_control_token(meta, 7)
+    assert !is_control_token(meta, 8)
+    assert control_token_count(meta) == 3
+    let index = build_tokenizer_index(meta)
+    assert vocab_size(index.meta) == 8
+    assert token_to_id(index.meta, "hello") is .Some(id) && id == 1
+    assert merge_rank(index.meta, "he ll") is .Some(rank) && rank == 1
+    assert is_control_token(index.meta, 4)
+    assert !is_control_token(index.meta, 0)
+    assert control_token_count(index.meta) == 3
+}
+
+test "missing tokenizer.ggml.model fails MissingKey" {
+    let fix = full_fix()
+    fix.omit_model = true
+    let err = expect_tok_error(build_tok_fix(fix))
+    assert err is .MissingKey { key } && key == "tokenizer.ggml.model"
+}
+
+test "missing tokenizer.ggml.tokens fails MissingKey" {
+    let fix = full_fix()
+    fix.omit_tokens = true
+    let err = expect_tok_error(build_tok_fix(fix))
+    assert err is .MissingKey { key } && key == "tokenizer.ggml.tokens"
+}
+
+test "wrong tokens array element type fails BadType" {
+    let fix = full_fix()
+    fix.tokens_elem_u32 = true
+    let err = expect_tok_error(build_tok_fix(fix))
+    assert err is .BadType { key, found } && key == "tokenizer.ggml.tokens" && found == .Uint32
+}
+
+test "token_type length mismatch fails LengthMismatch" {
+    let fix = full_fix()
+    fix.token_types = [1, 1, 1]
+    let err = expect_tok_error(build_tok_fix(fix))
+    assert err is .LengthMismatch { key, expected, found } && key == "tokenizer.ggml.token_type" && expected == 8 && found == 3
+}
+
+test "out of range eos_token_id fails BadTokenId" {
+    let fix = full_fix()
+    fix.eos_token_id = 8
+    let err = expect_tok_error(build_tok_fix(fix))
+    assert err is .BadTokenId { key, id } && key == "tokenizer.ggml.eos_token_id" && id == 8
+}
+
+test "truncated string length fails a typed tokenizer error" {
+    let buf = build_tok_fix(full_fix())
+    let data_off = tokens_array_data_offset(buf)
+    assert data_off > 0
+    let cut = tok_prefix(buf, data_off + 4)
+    let err = expect_tok_error(cut)
+    assert err is .BadGguf { status: _ } || err is .Bounds
+}
+
+test "truncated string payload fails a typed tokenizer error" {
+    let buf = build_tok_fix(full_fix())
+    let data_off = tokens_array_data_offset(buf)
+    assert data_off > 8
+    let cut = tok_prefix(buf, data_off + 8 + 1)
+    let err = expect_tok_error(cut)
+    assert err is .BadGguf { status: _ } || err is .Bounds
+}
+
+test "overflow string length u64 max fails a typed tokenizer error" {
+    let w = tok_start_gguf()
+    tok_write_str_kv(mut w, "tokenizer.ggml.model", "gpt2")
+    tok_kv_begin(mut w, "tokenizer.ggml.tokens", gguf.ValueType.Array.to_u32())
+    w.push_u32_le(gguf.ValueType.String.to_u32())
+    w.push_u64_le(1)
+    w.push_u64_le(std.u64.MAX)
+    let buf = tok_finish_gguf(move w, 2)
+    let err = expect_tok_error(buf)
+    assert err is .BadGguf { status: _ } || err is .Bounds
+}
+
+test "invalid utf8 in token string fails InvalidUtf8" {
+    let w = tok_start_gguf()
+    tok_write_str_kv(mut w, "tokenizer.ggml.model", "gpt2")
+    tok_kv_begin(mut w, "tokenizer.ggml.tokens", gguf.ValueType.Array.to_u32())
+    w.push_u32_le(gguf.ValueType.String.to_u32())
+    w.push_u64_le(1)
+    w.push_u64_le(1)
+    w.push_u8(255)
+    let buf = tok_finish_gguf(move w, 2)
+    let info = gguf.inspect(buf, buf.len())
+    assert info.status == .Ok
+    let err = expect_tok_error(buf)
+    assert err is .InvalidUtf8
+}
+
+test "wrong model value type fails BadType" {
+    let fix = full_fix()
+    fix.model_as_u32 = true
+    let err = expect_tok_error(build_tok_fix(fix))
+    assert err is .BadType { key, found } && key == "tokenizer.ggml.model" && found == .Uint32
+}
+
+test "truncated gguf header fails BadGguf" {
+    let buf = build_tok_fix(full_fix())
+    let err = expect_tok_error(tok_prefix(buf, 16))
+    assert err is .BadGguf { status: _ }
+}
+
+test "load_tokenizer_meta matches parse_tokenizer_meta and missing path fails Io" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemoptx-tokenizer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tiny.gguf")?
+        let buf = build_tok_fix(full_fix())
+        std.sys.Fs.write(path, buf)?
+        let from_disk = load_tokenizer_meta(path)?
+        let from_buf = parse_tokenizer_meta(buf)?
+        assert from_disk == from_buf
+        let missing = dir.join("missing.gguf")?
+        let io = try {
+            load_tokenizer_meta(missing)?
+            false
+        } catch {
+            TokenizerError.Io => true,
+            TokenizerError.BadGguf { status: _ } => false,
+            TokenizerError.MissingKey { key: _ } => false,
+            TokenizerError.BadType { key: _, found: _ } => false,
+            TokenizerError.Bounds => false,
+            TokenizerError.InvalidUtf8 => false,
+            TokenizerError.LengthMismatch { key: _, expected: _, found: _ } => false,
+            TokenizerError.BadTokenId { key: _, id: _ } => false,
+        }
+        assert io
+    }
+}
+

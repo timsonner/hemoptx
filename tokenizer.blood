@@ -1,0 +1,577 @@
+namespace hemoptx
+
+@derive(Eq, Show)
+pub enum TokenizerError {
+    Io
+    BadGguf { status: gguf.Status }
+    MissingKey { key: str }
+    BadType { key: str, found: gguf.ValueType }
+    Bounds
+    InvalidUtf8
+    LengthMismatch { key: str, expected: u64, found: u64 }
+    BadTokenId { key: str, id: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SamplingDefaults {
+    pub top_k: Option<i32>
+    pub top_p: Option<f32>
+    pub temp: Option<f32>
+}
+
+@derive(Eq, Show)
+pub struct SpecialToken {
+    pub id: u32
+    pub text: str
+    pub token_type: i32
+}
+
+@derive(Eq, Show)
+pub struct TokenizerMeta {
+    pub model: str
+    pub pre: Option<str>
+    pub tokens: Vec<str>
+    pub token_types: Vec<i32>
+    pub merges: Vec<str>
+    pub eos_token_id: Option<u32>
+    pub bos_token_id: Option<u32>
+    pub pad_token_id: Option<u32>
+    pub unk_token_id: Option<u32>
+    pub add_bos_token: bool
+    pub add_eos_token: bool
+    pub clean_spaces: bool
+    pub chat_template: Option<str>
+    pub sampling_defaults: SamplingDefaults
+    pub special_tokens: Vec<SpecialToken>
+}
+
+pub struct TokenizerIndex {
+    pub meta: TokenizerMeta
+    token_ids: Map<str, u32>
+    merge_ranks: Map<str, u32>
+}
+
+priv const TOKEN_TYPE_NORMAL: i32 = 1
+priv const TOKEN_TYPE_CONTROL: i32 = 3
+priv const TOKEN_TYPE_USER_DEFINED: i32 = 4
+priv const MAX_TOKEN_COUNT: u64 = 16777216
+priv const MAX_MERGE_COUNT: u64 = 16777216
+priv const MAX_TOKEN_STR_LEN: u64 = 16777216
+priv const MAX_TOTAL_STR_BYTES: u64 = 268435456
+priv const KEY_MODEL: str = "tokenizer.ggml.model"
+priv const KEY_PRE: str = "tokenizer.ggml.pre"
+priv const KEY_TOKENS: str = "tokenizer.ggml.tokens"
+priv const KEY_TOKEN_TYPE: str = "tokenizer.ggml.token_type"
+priv const KEY_MERGES: str = "tokenizer.ggml.merges"
+priv const KEY_EOS: str = "tokenizer.ggml.eos_token_id"
+priv const KEY_BOS: str = "tokenizer.ggml.bos_token_id"
+priv const KEY_PAD: str = "tokenizer.ggml.padding_token_id"
+priv const KEY_UNK: str = "tokenizer.ggml.unknown_token_id"
+priv const KEY_ADD_BOS: str = "tokenizer.ggml.add_bos_token"
+priv const KEY_ADD_EOS: str = "tokenizer.ggml.add_eos_token"
+priv const KEY_CLEAN_SPACES: str = "tokenizer.ggml.clean_spaces"
+priv const KEY_CHAT_TEMPLATE: str = "tokenizer.chat_template"
+priv const KEY_TOP_K: str = "general.sampling.top_k"
+priv const KEY_TOP_P: str = "general.sampling.top_p"
+priv const KEY_TEMP: str = "general.sampling.temp"
+
+priv fn tok_kv_present(buf: [u8], key: str) -> bool {
+    gguf.find_kv(buf, key) is .Some(_)
+}
+
+priv fn tok_kv_entry(buf: [u8], key: str) -> gguf.KvEntry fails { TokenizerError } {
+    let .Some(entry) = gguf.find_kv(buf, key) else {
+        fail .MissingKey { key: key.clone() }
+    }
+    entry
+}
+
+priv fn tok_need_bytes(buf: [u8], at: u64, width: u64) fails { TokenizerError } {
+    if at > buf.len() || width > buf.len() - at {
+        fail .Bounds
+    }
+}
+
+priv fn tok_read_str_key(buf: [u8], key: str) -> str fails { TokenizerError } {
+    let entry = tok_kv_entry(buf, key)?
+    if entry.value_type != .String {
+        fail .BadType { key: key.clone(), found: entry.value_type }
+    }
+    tok_need_bytes(buf, entry.value_offset, 8)?
+    let slen = std.bytes.load_u64_le(buf, entry.value_offset)
+    if slen > MAX_TOKEN_STR_LEN {
+        fail .Bounds
+    }
+    let payload_at = entry.value_offset + 8
+    if slen > buf.len() - payload_at {
+        fail .Bounds
+    }
+    let bytes = buf[payload_at..payload_at + slen]
+    if !std.bytes.is_valid_utf8(bytes) {
+        fail .InvalidUtf8
+    }
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+    text
+}
+
+priv fn tok_read_str_opt(buf: [u8], key: str) -> Option<str> fails { TokenizerError } {
+    if !tok_kv_present(buf, key) {
+        return .None
+    }
+    .Some(tok_read_str_key(buf, key)?)
+}
+
+priv fn tok_read_bool_opt(buf: [u8], key: str, default: bool) -> bool fails { TokenizerError } {
+    let .Some(entry) = gguf.find_kv(buf, key) else {
+        return default
+    }
+    if entry.value_type != .Bool {
+        fail .BadType { key: key.clone(), found: entry.value_type }
+    }
+    tok_need_bytes(buf, entry.value_offset, 1)?
+    let raw = buf[entry.value_offset]
+    if raw > 1 {
+        fail .BadType { key: key.clone(), found: .Bool }
+    }
+    raw == 1
+}
+
+priv fn tok_read_u32_entry(buf: [u8], key: str, entry: gguf.KvEntry) -> u32 fails { TokenizerError } {
+    match entry.value_type {
+        .Uint32 => {
+            tok_need_bytes(buf, entry.value_offset, 4)?
+            std.bytes.load_u32_le(buf, entry.value_offset)
+        },
+        .Int32 => {
+            tok_need_bytes(buf, entry.value_offset, 4)?
+            let raw = std.bytes.load_i32_le(buf, entry.value_offset)
+            if raw < 0 {
+                fail .BadTokenId { key: key.clone(), id: 0 }
+            }
+            raw.to_u32()
+        },
+        .Uint64 => {
+            tok_need_bytes(buf, entry.value_offset, 8)?
+            let raw = std.bytes.load_u64_le(buf, entry.value_offset)
+            if raw > std.u32.MAX.to_u64() {
+                fail .Bounds
+            }
+            raw.to_u32()
+        },
+        .Int64 => {
+            tok_need_bytes(buf, entry.value_offset, 8)?
+            let raw = std.bytes.load_i64_le(buf, entry.value_offset)
+            if raw < 0 || raw.to_u64() > std.u32.MAX.to_u64() {
+                fail .Bounds
+            }
+            raw.to_u32()
+        },
+        _ => fail .BadType { key: key.clone(), found: entry.value_type },
+    }
+}
+
+priv fn tok_read_u32_opt(buf: [u8], key: str) -> Option<u32> fails { TokenizerError } {
+    let .Some(entry) = gguf.find_kv(buf, key) else {
+        return .None
+    }
+    .Some(tok_read_u32_entry(buf, key, entry)?)
+}
+
+priv fn tok_read_i32_entry(buf: [u8], key: str, entry: gguf.KvEntry) -> i32 fails { TokenizerError } {
+    match entry.value_type {
+        .Int32 => {
+            tok_need_bytes(buf, entry.value_offset, 4)?
+            std.bytes.load_i32_le(buf, entry.value_offset)
+        },
+        .Uint32 => {
+            tok_need_bytes(buf, entry.value_offset, 4)?
+            let raw = std.bytes.load_u32_le(buf, entry.value_offset)
+            if raw > std.i32.MAX.to_u32() {
+                fail .Bounds
+            }
+            raw.to_i32()
+        },
+        .Uint64 => {
+            tok_need_bytes(buf, entry.value_offset, 8)?
+            let raw = std.bytes.load_u64_le(buf, entry.value_offset)
+            if raw > std.i32.MAX.to_u32().to_u64() {
+                fail .Bounds
+            }
+            raw.to_i32()
+        },
+        .Int64 => {
+            tok_need_bytes(buf, entry.value_offset, 8)?
+            let raw = std.bytes.load_i64_le(buf, entry.value_offset)
+            if raw < std.i32.MIN.to_i64() || raw > std.i32.MAX.to_i64() {
+                fail .Bounds
+            }
+            raw.to_i32()
+        },
+        _ => fail .BadType { key: key.clone(), found: entry.value_type },
+    }
+}
+
+priv fn tok_read_i32_opt(buf: [u8], key: str) -> Option<i32> fails { TokenizerError } {
+    let .Some(entry) = gguf.find_kv(buf, key) else {
+        return .None
+    }
+    .Some(tok_read_i32_entry(buf, key, entry)?)
+}
+
+priv fn tok_read_f32_opt(buf: [u8], key: str) -> Option<f32> fails { TokenizerError } {
+    let .Some(entry) = gguf.find_kv(buf, key) else {
+        return .None
+    }
+    if entry.value_type != .Float32 {
+        fail .BadType { key: key.clone(), found: entry.value_type }
+    }
+    tok_need_bytes(buf, entry.value_offset, 4)?
+    .Some(std.f32.from_bits(std.bytes.load_u32_le(buf, entry.value_offset)))
+}
+
+priv fn tok_array_info(buf: [u8], key: str, entry: gguf.KvEntry) -> gguf.ArrayInfo fails { TokenizerError } {
+    if entry.value_type != .Array {
+        fail .BadType { key: key.clone(), found: entry.value_type }
+    }
+    let .Some(info) = entry.as_array_info(buf) else {
+        fail .Bounds
+    }
+    info
+}
+
+priv fn tok_read_str_array(buf: [u8], key: str, max_count: u64) -> Vec<str> fails { TokenizerError } {
+    let entry = tok_kv_entry(buf, key)?
+    let info = tok_array_info(buf, key, entry)?
+    if info.elem_type != .String {
+        fail .BadType { key: key.clone(), found: info.elem_type }
+    }
+    if info.count > max_count {
+        fail .Bounds
+    }
+    let out: Vec<str> = []
+    let offset = info.data_offset
+    let total_bytes: u64 = 0
+    for _ in 0..info.count {
+        if offset > buf.len() || 8 > buf.len() - offset {
+            fail .Bounds
+        }
+        let slen = std.bytes.load_u64_le(buf, offset)
+        offset = offset + 8
+        if slen > MAX_TOKEN_STR_LEN {
+            fail .Bounds
+        }
+        if slen > buf.len() - offset {
+            fail .Bounds
+        }
+        if total_bytes > MAX_TOTAL_STR_BYTES || slen > MAX_TOTAL_STR_BYTES - total_bytes {
+            fail .Bounds
+        }
+        total_bytes = total_bytes + slen
+        let bytes = buf[offset..offset + slen]
+        if !std.bytes.is_valid_utf8(bytes) {
+            fail .InvalidUtf8
+        }
+        let text = std.text.from_utf8_slice(bytes) catch {
+            std.Malformed { .. } => fail .InvalidUtf8
+        }
+        out.push(text)
+        offset = offset + slen
+    }
+    out
+}
+
+priv fn tok_read_i32_array(buf: [u8], key: str) -> Vec<i32> fails { TokenizerError } {
+    let entry = tok_kv_entry(buf, key)?
+    let info = tok_array_info(buf, key, entry)?
+    if info.elem_type != .Int32 && info.elem_type != .Uint32 {
+        fail .BadType { key: key.clone(), found: info.elem_type }
+    }
+    if info.count > MAX_TOKEN_COUNT {
+        fail .Bounds
+    }
+    if info.count > 0 {
+        if info.count > std.u64.MAX / 4 {
+            fail .Bounds
+        }
+        tok_need_bytes(buf, info.data_offset, info.count * 4)?
+    }
+    let out: Vec<i32> = []
+    for i in 0..info.count {
+        let at = info.data_offset + i * 4
+        if info.elem_type == .Int32 {
+            out.push(std.bytes.load_i32_le(buf, at))
+        } else {
+            let raw = std.bytes.load_u32_le(buf, at)
+            if raw > std.i32.MAX.to_u32() {
+                fail .Bounds
+            }
+            out.push(raw.to_i32())
+        }
+    }
+    out
+}
+
+priv fn tok_validate_token_id(key: str, id: u32, vocab: u64) fails { TokenizerError } {
+    if id.to_u64() >= vocab {
+        fail .BadTokenId { key: key.clone(), id: id }
+    }
+}
+
+priv fn tok_token_type_at(token_types: Vec<i32>, id: u32) -> i32 {
+    if token_types.len() == 0 {
+        return TOKEN_TYPE_NORMAL
+    }
+    token_types[id.to_u64()]
+}
+
+priv fn tok_special_listed(specials: Vec<SpecialToken>, id: u32) -> bool {
+    for s in specials {
+        if s.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tok_push_named_special(mut specials: Vec<SpecialToken>, tokens: Vec<str>, token_types: Vec<i32>, id_opt: Option<u32>) {
+    let .Some(id) = id_opt else {
+        return
+    }
+    if tok_special_listed(specials, id) {
+        return
+    }
+    specials.push(SpecialToken {
+        id: id,
+        text: tokens[id.to_u64()].clone(),
+        token_type: tok_token_type_at(token_types, id),
+    })
+}
+
+priv fn tok_sort_specials(mut specials: Vec<SpecialToken>) {
+    let i: u64 = 1
+    while i < specials.len() {
+        let j = i
+        while j > 0 && specials[j - 1].id > specials[j].id {
+            let tmp = specials[j].clone()
+            specials[j] = specials[j - 1].clone()
+            specials[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn tok_collect_special_tokens(tokens: Vec<str>, token_types: Vec<i32>, eos_token_id: Option<u32>, bos_token_id: Option<u32>, pad_token_id: Option<u32>, unk_token_id: Option<u32>) -> Vec<SpecialToken> {
+    let specials: Vec<SpecialToken> = []
+    if token_types.len() == tokens.len() {
+        for i in 0..tokens.len() {
+            let ty = token_types[i]
+            if ty == TOKEN_TYPE_CONTROL || ty == TOKEN_TYPE_USER_DEFINED {
+                specials.push(SpecialToken {
+                    id: i.to_u32(),
+                    text: tokens[i].clone(),
+                    token_type: ty,
+                })
+            }
+        }
+    }
+    tok_push_named_special(mut specials, tokens, token_types, eos_token_id)
+    tok_push_named_special(mut specials, tokens, token_types, bos_token_id)
+    tok_push_named_special(mut specials, tokens, token_types, pad_token_id)
+    tok_push_named_special(mut specials, tokens, token_types, unk_token_id)
+    tok_sort_specials(mut specials)
+    specials
+}
+
+priv fn tok_build_token_ids(tokens: Vec<str>) -> Map<str, u32> {
+    let ids = Map.new()
+    for i in 0..tokens.len() {
+        let text = tokens[i].clone()
+        if !ids.contains_str(text) {
+            ids.insert(move text, i.to_u32())
+        }
+    }
+    ids
+}
+
+priv fn tok_build_merge_ranks(merges: Vec<str>) -> Map<str, u32> {
+    let ranks = Map.new()
+    for i in 0..merges.len() {
+        let text = merges[i].clone()
+        if !ranks.contains_str(text) {
+            ranks.insert(move text, i.to_u32())
+        }
+    }
+    ranks
+}
+
+priv fn parse_tokenizer_meta(buf: [u8]) -> TokenizerMeta fails { TokenizerError } {
+    let info = gguf.inspect(buf, buf.len())
+    if info.status != .Ok {
+        fail .BadGguf { status: info.status }
+    }
+    let model = tok_read_str_key(buf, KEY_MODEL)?
+    let pre = tok_read_str_opt(buf, KEY_PRE)?
+    let tokens = tok_read_str_array(buf, KEY_TOKENS, MAX_TOKEN_COUNT)?
+    if tokens.len() == 0 {
+        fail .LengthMismatch { key: KEY_TOKENS, expected: 1, found: 0 }
+    }
+    if tokens.len() > std.u32.MAX.to_u64() {
+        fail .Bounds
+    }
+    let token_types = if tok_kv_present(buf, KEY_TOKEN_TYPE) {
+        let types = tok_read_i32_array(buf, KEY_TOKEN_TYPE)?
+        if types.len() != tokens.len() {
+            fail .LengthMismatch { key: KEY_TOKEN_TYPE, expected: tokens.len(), found: types.len() }
+        }
+        types
+    } else {
+        []
+    }
+    let merges = if tok_kv_present(buf, KEY_MERGES) {
+        tok_read_str_array(buf, KEY_MERGES, MAX_MERGE_COUNT)?
+    } else {
+        []
+    }
+    let eos_token_id = tok_read_u32_opt(buf, KEY_EOS)?
+    let bos_token_id = tok_read_u32_opt(buf, KEY_BOS)?
+    let pad_token_id = tok_read_u32_opt(buf, KEY_PAD)?
+    let unk_token_id = tok_read_u32_opt(buf, KEY_UNK)?
+    if eos_token_id is .Some(id) {
+        tok_validate_token_id(KEY_EOS, id, tokens.len())?
+    }
+    if bos_token_id is .Some(id) {
+        tok_validate_token_id(KEY_BOS, id, tokens.len())?
+    }
+    if pad_token_id is .Some(id) {
+        tok_validate_token_id(KEY_PAD, id, tokens.len())?
+    }
+    if unk_token_id is .Some(id) {
+        tok_validate_token_id(KEY_UNK, id, tokens.len())?
+    }
+    let add_bos_token = tok_read_bool_opt(buf, KEY_ADD_BOS, false)?
+    let add_eos_token = tok_read_bool_opt(buf, KEY_ADD_EOS, false)?
+    let clean_spaces = tok_read_bool_opt(buf, KEY_CLEAN_SPACES, false)?
+    let chat_template = tok_read_str_opt(buf, KEY_CHAT_TEMPLATE)?
+    let sampling_defaults = SamplingDefaults {
+        top_k: tok_read_i32_opt(buf, KEY_TOP_K)?,
+        top_p: tok_read_f32_opt(buf, KEY_TOP_P)?,
+        temp: tok_read_f32_opt(buf, KEY_TEMP)?,
+    }
+    let special_tokens = tok_collect_special_tokens(tokens, token_types, eos_token_id, bos_token_id, pad_token_id, unk_token_id)
+    TokenizerMeta {
+        model: model,
+        pre: pre,
+        tokens: tokens,
+        token_types: token_types,
+        merges: merges,
+        eos_token_id: eos_token_id,
+        bos_token_id: bos_token_id,
+        pad_token_id: pad_token_id,
+        unk_token_id: unk_token_id,
+        add_bos_token: add_bos_token,
+        add_eos_token: add_eos_token,
+        clean_spaces: clean_spaces,
+        chat_template: chat_template,
+        sampling_defaults: sampling_defaults,
+        special_tokens: special_tokens,
+    }
+}
+
+priv fn tok_map_load_error(e: LoadError) -> TokenizerError {
+    match e {
+        .Io => .Io,
+        .BadGguf { status } => .BadGguf { status: status },
+        .RejectedQuant { ggml_type: _, message: _ } => .BadGguf { status: .BadTensor },
+        .MissingTensor => .BadGguf { status: .BadTensor },
+        .OutOfBounds => .BadGguf { status: .TruncatedFile },
+    }
+}
+
+priv fn load_tokenizer_meta(path: str) -> TokenizerMeta needs { std.sys.Fs } fails { TokenizerError } {
+    let hb = read_gguf_header_bytes(path) catch {
+        e => fail tok_map_load_error(e)
+    }
+    parse_tokenizer_meta(hb.bytes)?
+}
+
+priv fn build_tokenizer_index(meta: TokenizerMeta) -> TokenizerIndex {
+    let token_ids = tok_build_token_ids(meta.tokens)
+    let merge_ranks = tok_build_merge_ranks(meta.merges)
+    TokenizerIndex {
+        meta: meta.clone(),
+        token_ids: token_ids,
+        merge_ranks: merge_ranks,
+    }
+}
+
+priv fn TokenizerIndex.vocab_size(index: TokenizerIndex) -> u32 {
+    index.meta.tokens.len().to_u32()
+}
+
+priv fn TokenizerIndex.token_to_id(index: TokenizerIndex, text: str) -> Option<u32> {
+    index.token_ids.lookup_str(text)
+}
+
+priv fn TokenizerIndex.merge_rank(index: TokenizerIndex, merge: str) -> Option<u32> {
+    index.merge_ranks.lookup_str(merge)
+}
+
+priv fn TokenizerIndex.is_control_token(index: TokenizerIndex, id: u32) -> bool {
+    if id.to_u64() >= index.meta.tokens.len() {
+        return false
+    }
+    if index.meta.token_types.len() == index.meta.tokens.len() {
+        return index.meta.token_types[id.to_u64()] == TOKEN_TYPE_CONTROL
+    }
+    for s in index.meta.special_tokens {
+        if s.id == id && s.token_type == TOKEN_TYPE_CONTROL {
+            return true
+        }
+    }
+    false
+}
+
+priv fn TokenizerIndex.control_token_count(index: TokenizerIndex) -> u32 {
+    let n: u32 = 0
+    if index.meta.token_types.len() == index.meta.tokens.len() {
+        for ty in index.meta.token_types {
+            if ty == TOKEN_TYPE_CONTROL {
+                n += 1
+            }
+        }
+        return n
+    }
+    for s in index.meta.special_tokens {
+        if s.token_type == TOKEN_TYPE_CONTROL {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn vocab_size(meta: TokenizerMeta) -> u32 {
+    meta.tokens.len().to_u32()
+}
+
+priv fn token_to_id(meta: TokenizerMeta, text: str) -> Option<u32> {
+    let index = build_tokenizer_index(meta)
+    index.token_to_id(text)
+}
+
+priv fn merge_rank(meta: TokenizerMeta, merge: str) -> Option<u32> {
+    let index = build_tokenizer_index(meta)
+    index.merge_rank(merge)
+}
+
+priv fn is_control_token(meta: TokenizerMeta, id: u32) -> bool {
+    let index = build_tokenizer_index(meta)
+    index.is_control_token(id)
+}
+
+priv fn control_token_count(meta: TokenizerMeta) -> u32 {
+    let index = build_tokenizer_index(meta)
+    index.control_token_count()
+}
