@@ -257,6 +257,6 @@ test "cuda.blood resolves the driver Api only in probe and open_session_on" {
         assert src.len() > 0
         assert !src.contains("load_api(s.lib)")
         assert src.count("load_api(") == 3
-        assert src.count("session_api(s)?") == 49
+        assert src.count("session_api(s)?") == 51
     }
 }

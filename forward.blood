@@ -274,6 +274,8 @@ priv struct LayerKernels {
     swiglu: u64
     moe_weighted_sum: u64
     shared_gate_add: u64
+    conv_hist_assemble: u64
+    conv_hist_store: u64
 }
 
 @derive(Eq, Show)
@@ -1435,6 +1437,12 @@ priv fn load_layer_kernels(session: Session) -> LayerKernels needs { std.mem.Are
         shared_gate_add: module_function(session, module, KERNEL_SHARED_GATE_ADD_F32) catch {
             e => fail map_cuda_fwd(e)
         },
+        conv_hist_assemble: module_function(session, module, KERNEL_CONV_HISTORY_ASSEMBLE_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        conv_hist_store: module_function(session, module, KERNEL_CONV_HISTORY_STORE_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
     }
 }
 
@@ -1865,50 +1873,35 @@ priv fn launch_matvec_kind(session: Session, k: LayerKernels, kind: MatvecKind, 
     }
 }
 
-priv fn host_conv_assemble_device(session: Session, state: Qwen4State, layer: u32, conv_dim: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
-    let hist_bytes = 3 * conv_dim.to_u64() * FWD_F32_BYTES
+priv fn device_conv_assemble(session: Session, k: LayerKernels, state: Qwen4State, layer: u32, conv_dim: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    let hist_len = state.plan.gdn_conv_hist
     let qkvz_dim = if conv_dim == 8192 {
         12288
     } else {
         conv_dim
     }
-    let qkv_bytes = tokens.to_u64() * qkvz_dim.to_u64() * FWD_F32_BYTES
     let conv_ptr = state_region_ptr(state, 0, layer, 0) catch {
         e => fail map_state_fwd(e)
     }
-    let hist_raw = memcpy_dtoh(session, hist_bytes, conv_ptr) catch {
-        e => fail map_cuda_fwd(e)
-    }
     let qkv_ptr = scratch_ptr(state, .GdnQkvz)
-    let qkv_raw = memcpy_dtoh(session, qkv_bytes, qkv_ptr) catch {
-        e => fail map_cuda_fwd(e)
+    let src_ptr = qkv_ptr
+    if qkvz_dim != conv_dim {
+        src_ptr = scratch_ptr(state, .GdnConvOut)
+        launch_copy_strided_f32(session, k.copy_strided, qkv_ptr, src_ptr, conv_dim, tokens, 1, qkvz_dim, 0, 0) catch {
+            e => fail map_cuda_fwd(e)
+        }
     }
-    let hist = decode_f32_le(hist_raw) catch {
-        CpuError.BadLength => fail .Io
-    }
-    let qkvz = decode_f32_le(qkv_raw) catch {
-        CpuError.BadLength => fail .Io
-    }
-    let qkv = gdn_qkv_pack_host(qkvz, tokens, conv_dim, qkvz_dim)
-    let sx = conv_assemble_host(hist, qkv, conv_dim, 3, tokens)
-    memcpy_htod(session, scratch_ptr(state, .GdnConvIn), encode_f32_le(sx)) catch {
+    launch_conv_history_assemble_f32(session, k.conv_hist_assemble, scratch_ptr(state, .GdnConvIn), conv_ptr, src_ptr, conv_dim, hist_len, tokens) catch {
         e => fail map_cuda_fwd(e)
     }
 }
 
-priv fn host_conv_store_device(session: Session, state: Qwen4State, layer: u32, conv_dim: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
-    let sx_bytes = (3 + tokens).to_u64() * conv_dim.to_u64() * FWD_F32_BYTES
-    let sx_raw = memcpy_dtoh(session, sx_bytes, scratch_ptr(state, .GdnConvIn)) catch {
-        e => fail map_cuda_fwd(e)
-    }
-    let sx = decode_f32_le(sx_raw) catch {
-        CpuError.BadLength => fail .Io
-    }
-    let hist = conv_store_host(sx, conv_dim, 3, tokens)
+priv fn device_conv_store(session: Session, k: LayerKernels, state: Qwen4State, layer: u32, conv_dim: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    let hist_len = state.plan.gdn_conv_hist
     let conv_ptr = state_region_ptr(state, 0, layer, 0) catch {
         e => fail map_state_fwd(e)
     }
-    memcpy_htod(session, conv_ptr, encode_f32_le(hist)) catch {
+    launch_conv_history_store_f32(session, k.conv_hist_store, conv_ptr, scratch_ptr(state, .GdnConvIn), conv_dim, hist_len, tokens) catch {
         e => fail map_cuda_fwd(e)
     }
 }
@@ -2025,7 +2018,7 @@ priv fn execute_step(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, mut
             e => fail map_cuda_fwd(e)
         }
     } else if step.op is .HostConvAssemble {
-        host_conv_assemble_device(session, state, layer, step.conv_dim, step.n)?
+        device_conv_assemble(session, k, state, layer, step.conv_dim, step.n)?
     } else if step.op is .Conv1d {
         let sx = resolve_ptr(state, weights, layer, step.src_a, 0, 0)?
         let c = resolve_ptr(state, weights, layer, step.src_b, 0, 0)?
@@ -2034,7 +2027,7 @@ priv fn execute_step(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, mut
             e => fail map_cuda_fwd(e)
         }
     } else if step.op is .HostConvStore {
-        host_conv_store_device(session, state, layer, step.conv_dim, step.n)?
+        device_conv_store(session, k, state, layer, step.conv_dim, step.n)?
     } else if step.op is .L2Norm {
         let dx = resolve_ptr(state, weights, layer, step.src_a, 0, step.off_a)?
         let dy = resolve_ptr(state, weights, layer, step.dst, 0, 0)?
@@ -2181,12 +2174,12 @@ priv fn run_gdn_block(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, we
     launch_ssm_alpha_gate_f32(session, k.alpha_gate, scratch_ptr(state, .GdnBa) + 128, dt.dptr, a.dptr, scratch_ptr(state, .GdnNormed), 1, 32) catch {
         e => fail map_cuda_fwd(e)
     }
-    host_conv_assemble_device(session, state, layer, 8192, tokens)?
+    device_conv_assemble(session, k, state, layer, 8192, tokens)?
     let conv_w = layer_weight(weights, layer, "ssm_conv1d.weight")?
     launch_ssm_conv1d_f32(session, k.conv1d, scratch_ptr(state, .GdnConvIn), conv_w.dptr, scratch_ptr(state, .GdnConvOut), 8192, 4, tokens) catch {
         e => fail map_cuda_fwd(e)
     }
-    host_conv_store_device(session, state, layer, 8192, tokens)?
+    device_conv_store(session, k, state, layer, 8192, tokens)?
     launch_silu_f32(session, k.silu, scratch_ptr(state, .GdnConvOut), scratch_ptr(state, .GdnConvOut), tokens * 8192) catch {
         e => fail map_cuda_fwd(e)
     }
@@ -2363,7 +2356,7 @@ priv struct PlePlan {
     steps: Vec<PleStep>
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 priv struct PleKernels {
     bf16_matvec: u64
     rms_norm_bcast: u64
@@ -2372,6 +2365,8 @@ priv struct PleKernels {
     silu: u64
     add: u64
     scale: u64
+    conv_hist_assemble: u64
+    conv_hist_store: u64
 }
 
 @derive(Eq, Show)
@@ -3373,6 +3368,12 @@ priv fn load_ple_kernels(session: Session, module: u64) -> PleKernels needs { st
         scale: module_function(session, module, KERNEL_SCALE_F32) catch {
             e => fail map_cuda_fwd(e)
         },
+        conv_hist_assemble: module_function(session, module, KERNEL_CONV_HISTORY_ASSEMBLE_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        conv_hist_store: module_function(session, module, KERNEL_CONV_HISTORY_STORE_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
     }
 }
 
@@ -3482,43 +3483,20 @@ priv fn alloc_live_state(session: Session, cfg: Qwen4ExpConfig, params: StatePar
     state
 }
 
-priv fn host_ple_assemble_device(session: Session, state: Qwen4State, layer: u32, channels: u32, hist_len: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
-    let hist_bytes = hist_len.to_u64() * channels.to_u64() * FWD_F32_BYTES
-    let norm_bytes = tokens.to_u64() * channels.to_u64() * FWD_F32_BYTES
+priv fn device_ple_assemble(session: Session, pk: PleKernels, state: Qwen4State, layer: u32, channels: u32, hist_len: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
     let hist_ptr = state_region_ptr(state, 0, layer, 2) catch {
         e => fail map_state_fwd(e)
     }
-    let hist_raw = memcpy_dtoh(session, hist_bytes, hist_ptr) catch {
-        e => fail map_cuda_fwd(e)
-    }
-    let norm_raw = memcpy_dtoh(session, norm_bytes, scratch_ptr(state, .PleNorm)) catch {
-        e => fail map_cuda_fwd(e)
-    }
-    let hist = decode_f32_le(hist_raw) catch {
-        CpuError.BadLength => fail .Io
-    }
-    let norm = decode_f32_le(norm_raw) catch {
-        CpuError.BadLength => fail .Io
-    }
-    let sx = ple_conv_assemble_host(hist, norm, channels, hist_len, tokens)
-    memcpy_htod(session, scratch_ptr(state, .PleConvIn), encode_f32_le(sx)) catch {
+    launch_conv_history_assemble_f32(session, pk.conv_hist_assemble, scratch_ptr(state, .PleConvIn), hist_ptr, scratch_ptr(state, .PleNorm), channels, hist_len, tokens) catch {
         e => fail map_cuda_fwd(e)
     }
 }
 
-priv fn host_ple_store_device(session: Session, state: Qwen4State, layer: u32, channels: u32, hist_len: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
-    let sx_bytes = (hist_len + tokens).to_u64() * channels.to_u64() * FWD_F32_BYTES
-    let sx_raw = memcpy_dtoh(session, sx_bytes, scratch_ptr(state, .PleConvIn)) catch {
-        e => fail map_cuda_fwd(e)
-    }
-    let sx = decode_f32_le(sx_raw) catch {
-        CpuError.BadLength => fail .Io
-    }
-    let hist = ple_conv_store_host(sx, channels, hist_len, tokens)
+priv fn device_ple_store(session: Session, pk: PleKernels, state: Qwen4State, layer: u32, channels: u32, hist_len: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
     let hist_ptr = state_region_ptr(state, 0, layer, 2) catch {
         e => fail map_state_fwd(e)
     }
-    memcpy_htod(session, hist_ptr, encode_f32_le(hist)) catch {
+    launch_conv_history_store_f32(session, pk.conv_hist_store, hist_ptr, scratch_ptr(state, .PleConvIn), channels, hist_len, tokens) catch {
         e => fail map_cuda_fwd(e)
     }
 }
@@ -3592,7 +3570,7 @@ priv fn run_ple_block(session: Session, pk: PleKernels, cfg: Qwen4ExpConfig, wei
         e => fail map_cuda_fwd(e)
     }
     let hist_len = (cfg.ple.conv_kernel - 1) * cfg.ple.ngram_size
-    host_ple_assemble_device(session, state, layer, cfg.hc_dim, hist_len, tcount)?
+    device_ple_assemble(session, pk, state, layer, cfg.hc_dim, hist_len, tcount)?
     let cw = layer_weight(weights, layer, "ple_conv1d.weight")?
     if cw.dptr == 0 {
         fail .MissingWeight { suffix: "ple_conv1d.weight" }
@@ -3600,7 +3578,7 @@ priv fn run_ple_block(session: Session, pk: PleKernels, cfg: Qwen4ExpConfig, wei
     launch_ple_conv1d_bf16_f32(session, pk.ple_conv, scratch_ptr(state, .PleConvIn), cw.dptr, scratch_ptr(state, .PleConvOut), cfg.hc_dim, tcount, 1, cfg.ple.conv_kernel, cfg.ple.ngram_size) catch {
         e => fail map_cuda_fwd(e)
     }
-    host_ple_store_device(session, state, layer, cfg.hc_dim, hist_len, tcount)?
+    device_ple_store(session, pk, state, layer, cfg.hc_dim, hist_len, tcount)?
     launch_silu_f32(session, pk.silu, scratch_ptr(state, .PleConvOut), scratch_ptr(state, .PleConvOut), tcount * cfg.hc_dim) catch {
         e => fail map_cuda_fwd(e)
     }
@@ -3722,12 +3700,12 @@ priv fn run_gdn_block_tokens(session: Session, k: LayerKernels, cfg: Qwen4ExpCon
             e => fail map_cuda_fwd(e)
         }
     }
-    host_conv_assemble_device(session, state, layer, 8192, tokens)?
+    device_conv_assemble(session, k, state, layer, 8192, tokens)?
     let conv_w = layer_weight(weights, layer, "ssm_conv1d.weight")?
     launch_ssm_conv1d_f32(session, k.conv1d, scratch_ptr(state, .GdnConvIn), conv_w.dptr, scratch_ptr(state, .GdnConvOut), 8192, 4, tokens) catch {
         e => fail map_cuda_fwd(e)
     }
-    host_conv_store_device(session, state, layer, 8192, tokens)?
+    device_conv_store(session, k, state, layer, 8192, tokens)?
     launch_silu_f32(session, k.silu, scratch_ptr(state, .GdnConvOut), scratch_ptr(state, .GdnConvOut), tokens * 8192) catch {
         e => fail map_cuda_fwd(e)
     }
