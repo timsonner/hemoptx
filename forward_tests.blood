@@ -122,7 +122,8 @@ priv fn fwd_measured_header() -> ModelHeader {
         } else {
             tensors = fwd_push(move tensors, "${p}attn_q.weight", 12, 2048, 8192, 1, 2)
             tensors = fwd_push(move tensors, "${p}attn_k.weight", 12, 2048, 512, 1, 2)
-            tensors = fwd_push(move tensors, "${p}attn_v.weight", 12, 2048, 512, 1, 2)
+            let v_ty = if il == 3 { 14 } else { 12 }
+            tensors = fwd_push(move tensors, "${p}attn_v.weight", v_ty, 2048, 512, 1, 2)
             tensors = fwd_push(move tensors, "${p}attn_output.weight", 12, 4096, 2048, 1, 2)
             tensors = fwd_push(move tensors, "${p}attn_q_norm.weight", 0, 256, 1, 1, 1)
             tensors = fwd_push(move tensors, "${p}attn_k_norm.weight", 0, 256, 1, 1, 1)
@@ -187,6 +188,8 @@ priv fn catch_plan_gdn(cfg: Qwen4ExpConfig, weights: Qwen4Weights, layer: u32, t
         ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens } => ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens },
         ForwardError.SeqUnsupported { n_seqs } => ForwardError.SeqUnsupported { n_seqs },
         ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
+        ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
+        ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
     }
 }
 
@@ -214,10 +217,15 @@ priv fn catch_decode_ids(bytes: [u8], expert_count: u32) -> ForwardError {
         ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens } => ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens },
         ForwardError.SeqUnsupported { n_seqs } => ForwardError.SeqUnsupported { n_seqs },
         ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
+        ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
+        ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
     }
 }
 
 priv fn fwd_close(a: f32, b: f32) -> bool {
+    if a == b {
+        return true
+    }
     let d = if a > b { a - b } else { b - a }
     d <= 0.0001
 }
@@ -882,6 +890,8 @@ priv fn catch_plan_ple(cfg: Qwen4ExpConfig, weights: Qwen4Weights, layer: u32, t
         ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens } => ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens },
         ForwardError.SeqUnsupported { n_seqs } => ForwardError.SeqUnsupported { n_seqs },
         ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
+        ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
+        ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
     }
 }
 
@@ -909,6 +919,8 @@ priv fn catch_scope(state: Qwen4State, seq: u32, tokens: u32) -> ForwardError {
         ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens } => ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens },
         ForwardError.SeqUnsupported { n_seqs } => ForwardError.SeqUnsupported { n_seqs },
         ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
+        ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
+        ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
     }
 }
 
@@ -936,6 +948,8 @@ priv fn catch_lookup(fd: std.os.Fd, header: ModelHeader, cfg: Qwen4ExpConfig, st
         ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens } => ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens },
         ForwardError.SeqUnsupported { n_seqs } => ForwardError.SeqUnsupported { n_seqs },
         ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
+        ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
+        ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
     }
 }
 
@@ -1673,3 +1687,1056 @@ test "n_past grows by T after a Layer 0 then Layer 1 chain" {
     host_layer1_n_past(mut state, 1, false)?
     assert state.n_past[0] == 4
 }
+
+priv fn catch_plan_attn(cfg: Qwen4ExpConfig, weights: Qwen4Weights, state: Qwen4State, layer: u32, tokens: u32) -> ForwardError {
+    try {
+        let _ = plan_attn_block(cfg, weights, state, layer, tokens)?
+        ForwardError.Io
+    } catch {
+        ForwardError.Cuda { source } => ForwardError.Cuda { source },
+        ForwardError.Weights { source } => ForwardError.Weights { source },
+        ForwardError.State { source } => ForwardError.State { source },
+        ForwardError.Load { source } => ForwardError.Load { source },
+        ForwardError.LayerOutOfRange => ForwardError.LayerOutOfRange,
+        ForwardError.NotRecurrentLayer { layer: got_layer } => ForwardError.NotRecurrentLayer { layer: got_layer },
+        ForwardError.PleLayerUnsupported { layer: got_layer } => ForwardError.PleLayerUnsupported { layer: got_layer },
+        ForwardError.UnsupportedTokens { tokens: got_tokens } => ForwardError.UnsupportedTokens { tokens: got_tokens },
+        ForwardError.MissingWeight { suffix } => ForwardError.MissingWeight { suffix },
+        ForwardError.BadWeightType { suffix, ggml_type } => ForwardError.BadWeightType { suffix, ggml_type },
+        ForwardError.BadLaunchArg { step } => ForwardError.BadLaunchArg { step },
+        ForwardError.BadExpertId { id } => ForwardError.BadExpertId { id },
+        ForwardError.StageMismatch => ForwardError.StageMismatch,
+        ForwardError.Io => ForwardError.Io,
+        ForwardError.Ple { source } => ForwardError.Ple { source },
+        ForwardError.NotPleLayer { layer: got_layer } => ForwardError.NotPleLayer { layer: got_layer },
+        ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens } => ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens },
+        ForwardError.SeqUnsupported { n_seqs } => ForwardError.SeqUnsupported { n_seqs },
+        ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
+        ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
+        ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
+    }
+}
+
+priv fn catch_plan_layer3(cfg: Qwen4ExpConfig, weights: Qwen4Weights, state: Qwen4State, tokens: u32) -> ForwardError {
+    try {
+        let _ = plan_layer3(cfg, weights, state, tokens)?
+        ForwardError.Io
+    } catch {
+        ForwardError.Cuda { source } => ForwardError.Cuda { source },
+        ForwardError.Weights { source } => ForwardError.Weights { source },
+        ForwardError.State { source } => ForwardError.State { source },
+        ForwardError.Load { source } => ForwardError.Load { source },
+        ForwardError.LayerOutOfRange => ForwardError.LayerOutOfRange,
+        ForwardError.NotRecurrentLayer { layer: got_layer } => ForwardError.NotRecurrentLayer { layer: got_layer },
+        ForwardError.PleLayerUnsupported { layer: got_layer } => ForwardError.PleLayerUnsupported { layer: got_layer },
+        ForwardError.UnsupportedTokens { tokens: got_tokens } => ForwardError.UnsupportedTokens { tokens: got_tokens },
+        ForwardError.MissingWeight { suffix } => ForwardError.MissingWeight { suffix },
+        ForwardError.BadWeightType { suffix, ggml_type } => ForwardError.BadWeightType { suffix, ggml_type },
+        ForwardError.BadLaunchArg { step } => ForwardError.BadLaunchArg { step },
+        ForwardError.BadExpertId { id } => ForwardError.BadExpertId { id },
+        ForwardError.StageMismatch => ForwardError.StageMismatch,
+        ForwardError.Io => ForwardError.Io,
+        ForwardError.Ple { source } => ForwardError.Ple { source },
+        ForwardError.NotPleLayer { layer: got_layer } => ForwardError.NotPleLayer { layer: got_layer },
+        ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens } => ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens },
+        ForwardError.SeqUnsupported { n_seqs } => ForwardError.SeqUnsupported { n_seqs },
+        ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
+        ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
+        ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
+    }
+}
+
+priv fn fwd_host_state_ex(n_seqs: u32, max_ctx: u32, max_tokens: u32) -> Qwen4State fails { StateError } {
+    let params = StateParams {
+        n_seqs: n_seqs,
+        max_ctx: max_ctx,
+        max_tokens: max_tokens,
+        n_logit_rows: 1,
+        vocab_size: 248320,
+    }
+    let plan = plan_qwen4_state(fwd_measured_cfg(), params)?
+    host_qwen4_state(move plan, fwd_measured_cfg())
+}
+
+priv fn fwd_attn_ops(plan: AttnPlan) -> Vec<AttnOp> {
+    let ops: Vec<AttnOp> = []
+    for i in 0..plan.steps.len() {
+        ops.push(plan.steps[i].op)
+    }
+    ops
+}
+
+priv fn fwd_has_op(ops: [AttnOp], op: AttnOp) -> bool {
+    for got in ops {
+        if got == op {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fwd_mask_u16(mask: [u8], i: u64) -> u16 {
+    mask[i * 2].to_u16() | (mask[i * 2 + 1].to_u16() << 8)
+}
+
+priv fn fwd_i32_eq(a: [i32], b: [i32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fwd_sel_sets_eq(a: [i32], b: [i32], rows: u32, n_sel: u32) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for r in 0..rows.to_u64() {
+        for i in 0..n_sel.to_u64() {
+            let cell = a[r * n_sel.to_u64() + i]
+            if cell >= 0 {
+                let found = false
+                for j in 0..n_sel.to_u64() {
+                    if b[r * n_sel.to_u64() + j] == cell {
+                        found = true
+                    }
+                }
+                if !found {
+                    return false
+                }
+            }
+        }
+        for i in 0..n_sel.to_u64() {
+            let cell = b[r * n_sel.to_u64() + i]
+            if cell >= 0 {
+                let found = false
+                for j in 0..n_sel.to_u64() {
+                    if a[r * n_sel.to_u64() + j] == cell {
+                        found = true
+                    }
+                }
+                if !found {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn fwd_tiny_attn_weights() -> HostAttnTinyWeights {
+    HostAttnTinyWeights {
+        attn_q: fwd_tiny_fill(32 * 8, 51),
+        attn_k: fwd_tiny_fill(8 * 8, 52),
+        attn_v: fwd_tiny_fill(8 * 8, 53),
+        attn_output: fwd_tiny_fill(8 * 16, 54),
+        attn_q_norm: fwd_tiny_fill(4, 55),
+        attn_k_norm: fwd_tiny_fill(4, 56),
+        idx_q: fwd_tiny_fill(8 * 8, 57),
+        idx_k: fwd_tiny_fill(4 * 8, 58),
+        idx_q_norm: fwd_tiny_fill(4, 59),
+        idx_k_norm: fwd_tiny_fill(4, 60),
+    }
+}
+
+priv fn fwd_ind_imrope_axis(j: u32, sec0: u32, sec1: u32, sec2: u32, sec3: u32) -> u32 {
+    let sect = sec0 + sec1 + sec2 + sec3
+    if sect == 0 {
+        return 0
+    }
+    let rem = j % sect
+    let lane = rem % 3
+    if lane == 1 {
+        if rem < sec1 * 3 {
+            return 1
+        }
+    }
+    if lane == 2 {
+        if rem < sec2 * 3 {
+            return 2
+        }
+    }
+    if lane == 0 {
+        if rem < sec0 * 3 {
+            return 0
+        }
+    }
+    3
+}
+
+priv fn fwd_ind_imrope(x: [f32], pos: [i32], tokens: u32, heads: u32, head_dim: u32, n_rot: u32, theta_scale: f32, sec0: u32, sec1: u32, sec2: u32, sec3: u32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..(tokens.to_u64() * heads.to_u64() * head_dim.to_u64()) {
+        out.push(x[i])
+    }
+    let half_rot = n_rot / 2
+    for t in 0..tokens.to_u64() {
+        for h in 0..heads.to_u64() {
+            let base = (t * heads.to_u64() + h) * head_dim.to_u64()
+            for pair in 0..(head_dim / 2).to_u64() {
+                if pair * 2 < n_rot.to_u64() {
+                    let axis = fwd_ind_imrope_axis(pair.to_u32(), sec0, sec1, sec2, sec3)
+                    let theta = pos[axis.to_u64() * tokens.to_u64() + t].to_f32()
+                    for _ in 0..pair {
+                        theta = theta * theta_scale
+                    }
+                    let s = std.f32.sin(theta)
+                    let c = std.f32.cos(theta)
+                    let a = base + pair
+                    let b = base + pair + half_rot.to_u64()
+                    out[a] = x[a] * c - x[b] * s
+                    out[b] = x[a] * s + x[b] * c
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn fwd_ind_pack_q(qg: [f32], tokens: u32, n_head: u32, head_dim: u32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for t in 0..tokens.to_u64() {
+        for h in 0..n_head.to_u64() {
+            for d in 0..head_dim.to_u64() {
+                let src = ((t * n_head.to_u64() + h) * 2) * head_dim.to_u64() + d
+                out.push(qg[src])
+            }
+        }
+    }
+    out
+}
+
+priv fn fwd_ind_matvec_rows(w: [f32], x: [f32], tokens: u32, rows: u32, cols: u32) -> Vec<f32> {
+    let y: Vec<f32> = []
+    for t in 0..tokens.to_u64() {
+        for r in 0..rows.to_u64() {
+            let acc = 0.0
+            for c in 0..cols.to_u64() {
+                acc += w[r * cols.to_u64() + c] * x[t * cols.to_u64() + c]
+            }
+            y.push(acc)
+        }
+    }
+    y
+}
+
+priv fn fwd_ind_attn_rms(x: [f32], gamma: [f32], rows: u32, n: u32, eps: f32) -> Vec<f32> {
+    let y: Vec<f32> = []
+    for r in 0..rows.to_u64() {
+        let ss = 0.0
+        for i in 0..n.to_u64() {
+            let v = x[r * n.to_u64() + i]
+            ss += v * v
+        }
+        let inv = 1.0 / std.f32.sqrt(ss / n.to_f32() + eps)
+        for i in 0..n.to_u64() {
+            y.push(x[r * n.to_u64() + i] * inv * gamma[i])
+        }
+    }
+    y
+}
+
+priv fn fwd_slice(x: [f32], off: u64, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..n {
+        out.push(x[off + i])
+    }
+    out
+}
+
+priv fn fwd_append_cache(dst: [f32], src: [f32], off: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for v in dst {
+        out.push(v)
+    }
+    for i in 0..src.len() {
+        if off + i < out.len() {
+            out[off + i] = src[i]
+        } else {
+            out.push(src[i])
+        }
+    }
+    out
+}
+
+priv fn fwd_ind_attn_block(cur: [f32], w: HostAttnTinyWeights, cache: HostAttnCache, tokens: u32) -> HostAttnTrace {
+    let n_embd: u32 = 8
+    let n_head: u32 = 4
+    let n_head_kv: u32 = 2
+    let head_dim: u32 = 4
+    let n_rot: u32 = 4
+    let idx_heads: u32 = 2
+    let idx_dim: u32 = 4
+    let ratio: u32 = 2
+    let top_k: u32 = 4
+    let eps = 0.000001
+    let theta_scale = std.f32.exp(std.f32.ln(10000.0) * (-2.0 / 4.0))
+    let pos0 = cache.n_past
+    let n_kv = pos0 + tokens
+    let n_pool = n_kv / ratio
+    let n_new = n_pool - pos0 / ratio
+    let top_lim = top_k / ratio
+    let n_top = if n_pool < top_lim { n_pool } else { top_lim }
+    let n_sel = n_top * ratio + ratio - 1
+    let raw_new = fwd_ind_matvec_rows(w.idx_k, cur, tokens, idx_dim, n_embd)
+    let raw = fwd_append_cache(cache.raw, raw_new, pos0.to_u64() * idx_dim.to_u64())
+    let pooled = cache.pooled.clone()
+    if n_new > 0 {
+        let b0 = pos0 / ratio
+        let gathered: Vec<f32> = []
+        for i in 0..n_new.to_u64() {
+            for j in 0..(ratio.to_u64() * idx_dim.to_u64()) {
+                gathered.push(raw[(b0.to_u64() + i) * ratio.to_u64() * idx_dim.to_u64() + j])
+            }
+        }
+        let mean: Vec<f32> = []
+        for b in 0..n_new.to_u64() {
+            for d in 0..idx_dim.to_u64() {
+                let acc = 0.0
+                for m in 0..ratio.to_u64() {
+                    acc += gathered[(b * ratio.to_u64() + m) * idx_dim.to_u64() + d]
+                }
+                mean.push(acc / ratio.to_f32())
+            }
+        }
+        let pn = fwd_ind_attn_rms(mean, w.idx_k_norm, n_new, idx_dim, eps)
+        let ppos: Vec<i32> = []
+        for _a in 0..3 {
+            for i in 0..n_new.to_u64() {
+                ppos.push((b0 * ratio + i.to_u32() * ratio).to_i32())
+            }
+        }
+        let prot = fwd_ind_imrope(pn, ppos, n_new, 1, idx_dim, n_rot, theta_scale, 1, 1, 0, 0)
+        pooled = fwd_append_cache(pooled, prot, b0.to_u64() * idx_dim.to_u64())
+    }
+    let iq0 = fwd_ind_matvec_rows(w.idx_q, cur, tokens, idx_heads * idx_dim, n_embd)
+    let iq_n = fwd_ind_attn_rms(iq0, w.idx_q_norm, tokens * idx_heads, idx_dim, eps)
+    let qpos: Vec<i32> = []
+    for _a in 0..3 {
+        for t in 0..tokens.to_u64() {
+            qpos.push((pos0 + t.to_u32()).to_i32())
+        }
+    }
+    let iq = fwd_ind_imrope(iq_n, qpos, tokens, idx_heads, idx_dim, n_rot, theta_scale, 1, 1, 0, 0)
+    let scores: Vec<f32> = []
+    let top: Vec<i32> = []
+    if n_pool > 0 {
+        let ww = 1.0 / std.f32.sqrt(idx_dim.to_f32())
+        for t in 0..tokens.to_u64() {
+            let vis = (pos0 + t.to_u32() + 1) / ratio
+            for b in 0..n_pool.to_u64() {
+                let acc = 0.0
+                for h in 0..idx_heads.to_u64() {
+                    let dot = 0.0
+                    for d in 0..idx_dim.to_u64() {
+                        dot += iq[(t * idx_heads.to_u64() + h) * idx_dim.to_u64() + d] * pooled[b * idx_dim.to_u64() + d]
+                    }
+                    if dot > 0.0 {
+                        acc += dot * ww
+                    }
+                }
+                if b.to_u32() >= vis {
+                    acc += std.f32.NEG_INFINITY
+                }
+                scores.push(acc)
+            }
+        }
+        for t in 0..tokens.to_u64() {
+            let ids: Vec<u32> = []
+            for _ in 0..n_top.to_u64() {
+                let best_i = 0
+                let best_v = std.f32.NEG_INFINITY
+                for c in 0..n_pool.to_u64() {
+                    let taken = false
+                    for prev in ids {
+                        if prev == c.to_u32() {
+                            taken = true
+                        }
+                    }
+                    let v = scores[t * n_pool.to_u64() + c]
+                    if !taken {
+                        if v > best_v || (v == best_v && c.to_u32() < best_i) {
+                            best_v = v
+                            best_i = c.to_u32()
+                        }
+                    }
+                }
+                ids.push(best_i)
+            }
+            for id in ids {
+                top.push(id.to_i32())
+            }
+        }
+    }
+    let sel: Vec<i32> = []
+    for t in 0..tokens.to_u64() {
+        for s in 0..(n_top * ratio).to_u64() {
+            let slot = s / ratio.to_u64()
+            let m = s % ratio.to_u64()
+            if n_top == 0 {
+                sel.push(-1)
+            } else {
+                let p = top[t * n_top.to_u64() + slot]
+                if p >= 0 && p.to_u32() < n_pool {
+                    let sc = scores[t * n_pool.to_u64() + p.to_u32().to_u64()]
+                    if sc > std.f32.NEG_INFINITY {
+                        let cell = (p.to_u32() * ratio + m.to_u32()).to_i32()
+                        if cell >= 0 && cell.to_u32() < n_kv {
+                            sel.push(cell)
+                        } else {
+                            sel.push(-1)
+                        }
+                    } else {
+                        sel.push(-1)
+                    }
+                } else {
+                    sel.push(-1)
+                }
+            }
+        }
+        let r = pos0 + t.to_u32()
+        let tail_len = (r + 1) % ratio
+        for s in 0..(ratio - 1).to_u64() {
+            if s.to_u32() < tail_len {
+                let cell = (r + 1 - tail_len + s.to_u32()).to_i32()
+                if cell.to_u32() < n_kv {
+                    sel.push(cell)
+                } else {
+                    sel.push(-1)
+                }
+            } else {
+                sel.push(-1)
+            }
+        }
+    }
+    let qg = fwd_ind_matvec_rows(w.attn_q, cur, tokens, n_head * 2 * head_dim, n_embd)
+    let k_new = fwd_ind_matvec_rows(w.attn_k, cur, tokens, n_head_kv * head_dim, n_embd)
+    let v_new = fwd_ind_matvec_rows(w.attn_v, cur, tokens, n_head_kv * head_dim, n_embd)
+    let q_packed = fwd_ind_pack_q(qg, tokens, n_head, head_dim)
+    let q_norm = fwd_ind_attn_rms(q_packed, w.attn_q_norm, tokens * n_head, head_dim, eps)
+    let k_norm = fwd_ind_attn_rms(k_new, w.attn_k_norm, tokens * n_head_kv, head_dim, eps)
+    let q_rot = fwd_ind_imrope(q_norm, qpos, tokens, n_head, head_dim, n_rot, theta_scale, 1, 1, 0, 0)
+    let k_rot = fwd_ind_imrope(k_norm, qpos, tokens, n_head_kv, head_dim, n_rot, theta_scale, 1, 1, 0, 0)
+    let k_cache = fwd_append_cache(cache.k, k_rot, pos0.to_u64() * n_head_kv.to_u64() * head_dim.to_u64())
+    let v_cache = fwd_append_cache(cache.v, v_new, pos0.to_u64() * n_head_kv.to_u64() * head_dim.to_u64())
+    let scale = 1.0 / std.f32.sqrt(head_dim.to_f32())
+    let attn_out: Vec<f32> = []
+    let group = n_head / n_head_kv
+    for t in 0..tokens.to_u64() {
+        for h in 0..n_head.to_u64() {
+            let kvh = h.to_u32() / group
+            let scs: Vec<f32> = []
+            let cells: Vec<u32> = []
+            for s in 0..n_sel.to_u64() {
+                let cell = sel[t * n_sel.to_u64() + s]
+                if cell >= 0 && cell.to_u32() < n_kv {
+                    let acc = 0.0
+                    for d in 0..head_dim.to_u64() {
+                        acc += q_rot[(t * n_head.to_u64() + h) * head_dim.to_u64() + d] * k_cache[(cell.to_u32().to_u64() * n_head_kv.to_u64() + kvh.to_u64()) * head_dim.to_u64() + d]
+                    }
+                    scs.push(acc * scale)
+                    cells.push(cell.to_u32())
+                }
+            }
+            if cells.len() == 0 {
+                for _ in 0..head_dim.to_u64() {
+                    attn_out.push(0.0)
+                }
+            } else {
+                let m = scs[0]
+                for i in 1..scs.len() {
+                    if scs[i] > m {
+                        m = scs[i]
+                    }
+                }
+                let ws: Vec<f32> = []
+                let sum = 0.0
+                for i in 0..scs.len() {
+                    let e = std.f32.exp(scs[i] - m)
+                    ws.push(e)
+                    sum += e
+                }
+                for d in 0..head_dim.to_u64() {
+                    let acc = 0.0
+                    for j in 0..cells.len() {
+                        acc += (ws[j] / sum) * v_cache[(cells[j].to_u64() * n_head_kv.to_u64() + kvh.to_u64()) * head_dim.to_u64() + d]
+                    }
+                    attn_out.push(acc)
+                }
+            }
+        }
+    }
+    let gated: Vec<f32> = []
+    for t in 0..tokens.to_u64() {
+        for h in 0..n_head.to_u64() {
+            for d in 0..head_dim.to_u64() {
+                let xv = attn_out[(t * n_head.to_u64() + h) * head_dim.to_u64() + d]
+                let gv = qg[((t * n_head.to_u64() + h) * 2 + 1) * head_dim.to_u64() + d]
+                gated.push(xv * (1.0 / (1.0 + std.f32.exp(-gv))))
+            }
+        }
+    }
+    let block_out = fwd_ind_matvec_rows(w.attn_output, gated, tokens, n_embd, n_head * head_dim)
+    HostAttnTrace {
+        qg: qg,
+        q_packed: q_packed,
+        q_norm: q_norm,
+        k_norm: k_norm,
+        q_rot: q_rot,
+        k_rot: k_rot,
+        raw_k: raw_new,
+        pooled: pooled.clone(),
+        idx_q: iq,
+        scores: scores,
+        sel: sel,
+        attn_out: attn_out,
+        gated: gated,
+        block_out: block_out,
+        cache: HostAttnCache {
+            k: k_cache,
+            v: v_cache,
+            raw: raw,
+            pooled: pooled.clone(),
+            n_past: n_kv,
+        },
+    }
+}
+
+priv fn fwd_run_decode(cur: [f32], w: HostAttnTinyWeights, tokens: u32) -> HostAttnTrace {
+    let cache = host_empty_attn_cache()
+    let last = host_attn_block_ref(fwd_slice(cur, 0, 8), w, cache, 1, 8, 4, 2, 4, 4, 1, 1, 0, 0, 2, 4, 2, 4, std.f32.exp(std.f32.ln(10000.0) * (-2.0 / 4.0)), 0.000001)
+    cache = last.cache.clone()
+    for t in 1..tokens.to_u64() {
+        last = host_attn_block_ref(fwd_slice(cur, t * 8, 8), w, cache, 1, 8, 4, 2, 4, 4, 1, 1, 0, 0, 2, 4, 2, 4, std.f32.exp(std.f32.ln(10000.0) * (-2.0 / 4.0)), 0.000001)
+        cache = last.cache.clone()
+    }
+    last
+}
+
+test "attention dispatch order for layer 3 T 1 pos0 0" {
+    let weights = fwd_plan_weights()?
+    let state = fwd_host_state(1, 1)?
+    let plan = plan_attn_block(fwd_measured_cfg(), weights, state, 3, 1)?
+    assert plan.layer == 3
+    assert plan.tokens == 1
+    assert plan.pos0 == 0
+    assert plan.n_kv == 1
+    assert plan.n_new == 0
+    assert plan.n_pool == 0
+    assert plan.sparse
+    assert validate_attn_plan(plan)
+    let ops = fwd_attn_ops(plan)
+    let expect: Vec<AttnOp> = []
+    expect.push(.IdxKMatvec)
+    expect.push(.StoreRawK)
+    expect.push(.IdxQMatvec)
+    expect.push(.IdxQNorm)
+    expect.push(.UploadPos)
+    expect.push(.IdxQRope)
+    expect.push(.UploadTailIdxs)
+    expect.push(.Select)
+    expect.push(.QgMatvec)
+    expect.push(.KMatvec)
+    expect.push(.VMatvec)
+    expect.push(.PackQ)
+    expect.push(.QNorm)
+    expect.push(.KNorm)
+    expect.push(.UploadPos)
+    expect.push(.QRope)
+    expect.push(.KRope)
+    expect.push(.StoreK)
+    expect.push(.StoreV)
+    expect.push(.SparseAttn)
+    expect.push(.OutGate)
+    expect.push(.OutMatvec)
+    assert ops.len() == expect.len()
+    for i in 0..ops.len() {
+        assert ops[i] == expect[i]
+    }
+}
+
+test "pool completion counts follow block boundaries" {
+    let weights = fwd_plan_weights()?
+    let cfg = fwd_measured_cfg()
+    let s3 = fwd_host_state_ex(1, 16, 1)?
+    s3.n_past[0] = 3
+    let p3 = plan_attn_block(cfg, weights, s3, 3, 1)?
+    assert p3.n_new == 1
+    let ops3 = fwd_attn_ops(p3)
+    assert fwd_has_op(ops3, .GatherPoolRows)
+    assert fwd_has_op(ops3, .PoolMean)
+    assert fwd_has_op(ops3, .PoolNorm)
+    assert fwd_has_op(ops3, .UploadPoolPos)
+    assert fwd_has_op(ops3, .PoolRope)
+    let s8 = fwd_host_state_ex(1, 16, 8)?
+    let p8 = plan_attn_block(cfg, weights, s8, 3, 8)?
+    assert p8.n_new == 2
+    let s53 = fwd_host_state_ex(1, 16, 3)?
+    s53.n_past[0] = 5
+    let p53 = plan_attn_block(cfg, weights, s53, 3, 3)?
+    assert p53.pos0 / 4 == 1
+    assert p53.n_kv / 4 == 2
+    assert p53.n_new == 1
+    let s43 = fwd_host_state_ex(1, 16, 3)?
+    s43.n_past[0] = 4
+    let p43 = plan_attn_block(cfg, weights, s43, 3, 3)?
+    assert p43.n_new == 0
+}
+
+test "qsa counts cover decode prefill and sparse top 512" {
+    let c1 = qsa_counts(0, 1, 4, 2048)
+    assert c1.0 == 0
+    assert c1.2 == 0
+    assert c1.3 == 3
+    let c8 = qsa_counts(0, 8, 4, 2048)
+    assert c8.0 == 2
+    assert c8.2 == 2
+    assert c8.3 == 11
+    let cs = qsa_counts(2051, 1, 4, 2048)
+    let n_kv_sparse: u32 = 2051 + 1
+    assert n_kv_sparse == 2052
+    assert cs.0 == 513
+    assert cs.2 == 512
+    assert cs.3 == 2051
+    let c512 = qsa_counts(2047, 1, 4, 2048)
+    assert c512.0 == 512
+    assert c512.2 == 512
+}
+
+test "attention launch arguments match packed QKV norms rope and gate" {
+    let weights = fwd_plan_weights()?
+    let state = fwd_host_state_ex(1, 16, 3)?
+    let plan = plan_attn_block(fwd_measured_cfg(), weights, state, 3, 3)?
+    assert validate_attn_plan(plan)
+    let qg: u32 = 0
+    let kk: u32 = 0
+    let vv: u32 = 0
+    let oo: u32 = 0
+    let iq: u32 = 0
+    let ik: u32 = 0
+    for i in 0..plan.steps.len() {
+        let step = plan.steps[i].clone()
+        if step.op is .QgMatvec {
+            assert step.rows == 8192
+            assert step.cols == 2048
+            assert step.kind is .Q4K
+            assert step.token == qg
+            qg = qg + 1
+        } else if step.op is .KMatvec {
+            assert step.rows == 512
+            assert step.kind is .Q4K
+            kk = kk + 1
+        } else if step.op is .VMatvec {
+            assert step.rows == 512
+            assert step.kind is .Q6K
+            vv = vv + 1
+        } else if step.op is .OutMatvec {
+            assert step.rows == 2048
+            assert step.cols == 4096
+            assert step.kind is .Q4K
+            oo = oo + 1
+        } else if step.op is .IdxQMatvec {
+            assert step.rows == 512
+            assert step.kind is .Bf16
+            iq = iq + 1
+        } else if step.op is .IdxKMatvec {
+            assert step.rows == 128
+            assert step.kind is .Bf16
+            ik = ik + 1
+        } else if step.op is .QNorm {
+            assert step.rows == 3 * 16
+            assert step.n == 256
+            assert step.w_rows == 1
+        } else if step.op is .KNorm {
+            assert step.rows == 3 * 2
+            assert step.n == 256
+            assert step.w_rows == 1
+        } else if step.op is .IdxQNorm {
+            assert step.rows == 3 * 4
+            assert step.n == 128
+            assert step.w_rows == 1
+        } else if step.op is .PackQ {
+            assert step.d0 == 256
+            assert step.d1 == 16
+            assert step.d2 == 3
+            assert step.s1 == 512
+            assert step.s2 == 8192
+            assert step.src_offset == 0
+        } else if step.op is .QRope {
+            assert step.n_rot == 64
+            assert step.sec0 == 11
+            assert step.sec1 == 11
+            assert step.sec2 == 10
+            assert step.sec3 == 0
+            assert step.heads == 16
+        } else if step.op is .KRope {
+            assert step.heads == 2
+            assert step.n_rot == 64
+        } else if step.op is .IdxQRope {
+            assert step.heads == 4
+        } else if step.op is .SparseAttn {
+            assert step.heads == 16
+            assert step.n_head_kv == 2
+            assert step.head_dim == 256
+            assert step.scale == 0.0625
+        } else if step.op is .OutGate {
+            assert step.rows == 3
+            assert step.heads == 16
+            assert step.head_dim == 256
+        }
+    }
+    assert qg == 3
+    assert kk == 3
+    assert vv == 3
+    assert oo == 3
+    assert iq == 3
+    assert ik == 3
+    let s4 = fwd_host_state_ex(1, 16, 4)?
+    s4.n_past[0] = 3
+    let p4 = plan_attn_block(fwd_measured_cfg(), fwd_plan_weights()?, s4, 3, 1)?
+    for i in 0..p4.steps.len() {
+        if p4.steps[i].op is .PoolNorm {
+            assert p4.steps[i].rows == 1
+            assert p4.steps[i].n == 128
+            assert p4.steps[i].w_rows == 1
+        }
+        if p4.steps[i].op is .PoolRope {
+            assert p4.steps[i].heads == 1
+        }
+    }
+}
+
+test "attention plans use broadcast head norms only" {
+    let weights = fwd_plan_weights()?
+    let state = fwd_host_state_ex(1, 16, 3)?
+    let plan = plan_attn_block(fwd_measured_cfg(), weights, state, 3, 3)?
+    for i in 0..plan.steps.len() {
+        let step = plan.steps[i].clone()
+        if step.op is .QNorm || step.op is .KNorm || step.op is .IdxQNorm || step.op is .PoolNorm {
+            assert step.w_rows == 1
+        }
+        let fwd = attn_step_to_forward(step)
+        assert !(fwd.op is .RmsNorm)
+        if fwd.op is .RmsNormBcast {
+            assert fwd.w_rows == 1
+        }
+    }
+    let bad = plan.clone()
+    for i in 0..bad.steps.len() {
+        if bad.steps[i].op is .QNorm {
+            bad.steps[i].w_rows = 0
+        }
+    }
+    assert !validate_attn_plan(bad)
+    let multi = ForwardPlan {
+        layer: 3,
+        tokens: 3,
+        steps: [],
+    }
+    let ns = empty_step()
+    ns.op = .RmsNorm
+    ns.rows = 3
+    ns.n = 256
+    multi.steps.push(move ns)
+    assert !validate_forward_plan(multi)
+}
+
+test "attention buffer wiring covers pack store sparse gate and output" {
+    let weights = fwd_plan_weights()?
+    let state = fwd_host_state(1, 1)?
+    let plan = plan_attn_block(fwd_measured_cfg(), weights, state, 3, 1)?
+    for i in 0..plan.steps.len() {
+        let step = plan.steps[i].clone()
+        assert step.dst < 100 || step.dst > 133
+        if step.op is .PackQ {
+            assert step.src_a == BUF_ATTN_QG
+            assert step.dst == BUF_ATTN_Q
+        } else if step.op is .QNorm || step.op is .QRope {
+            assert step.src_a == BUF_ATTN_Q
+            assert step.dst == BUF_ATTN_Q
+        } else if step.op is .KNorm || step.op is .KRope {
+            assert step.src_a == BUF_ATTN_K
+            assert step.dst == BUF_ATTN_K
+        } else if step.op is .StoreK {
+            assert step.dst == BUF_STATE_K
+            assert step.off_dst == 0
+        } else if step.op is .StoreV {
+            assert step.dst == BUF_STATE_V
+            assert step.off_dst == 0
+        } else if step.op is .StoreRawK {
+            assert step.dst == BUF_STATE_QSA_RAW
+            assert step.off_dst == 0
+        } else if step.op is .SparseAttn {
+            assert step.src_a == BUF_ATTN_Q
+            assert step.src_b == BUF_STATE_K
+            assert step.dst == BUF_ATTN_OUT
+        } else if step.op is .OutGate {
+            assert step.src_a == BUF_ATTN_OUT
+            assert step.src_b == BUF_ATTN_QG
+            assert step.dst == BUF_ATTN_OUT
+        } else if step.op is .OutMatvec {
+            assert step.dst == BUF_BLOCK_OUT
+        }
+    }
+    let s = fwd_host_state_ex(1, 16, 1)?
+    s.n_past[0] = 3
+    let p = plan_attn_block(fwd_measured_cfg(), fwd_plan_weights()?, s, 3, 1)?
+    for i in 0..p.steps.len() {
+        if p.steps[i].op is .StoreK {
+            assert p.steps[i].off_dst == 3 * 2048
+        }
+        if p.steps[i].op is .StoreV {
+            assert p.steps[i].off_dst == 3 * 2048
+        }
+        if p.steps[i].op is .StoreRawK {
+            assert p.steps[i].off_dst == 3 * 512
+        }
+        if p.steps[i].op is .PoolMean {
+            assert p.steps[i].dst == BUF_STATE_QSA_POOLED
+            assert p.steps[i].off_dst == 0
+        }
+    }
+}
+
+test "pool mask tail indices and pool indices match visibility formulas" {
+    let mask = qsa_pool_mask_f16(0, 8, 2, 4)
+    assert mask.len() == 32
+    for t in 0..8 {
+        let b0 = fwd_mask_u16(mask, t * 2)
+        let b1 = fwd_mask_u16(mask, t * 2 + 1)
+        if t >= 3 {
+            assert b0 == 0
+        } else {
+            assert b0 == 64512
+        }
+        if t >= 7 {
+            assert b1 == 0
+        } else {
+            assert b1 == 64512
+        }
+    }
+    let mask2 = qsa_pool_mask_f16(6, 2, 2, 4)
+    assert fwd_mask_u16(mask2, 0) == 0
+    assert fwd_mask_u16(mask2, 1) == 64512
+    assert fwd_mask_u16(mask2, 2) == 0
+    assert fwd_mask_u16(mask2, 3) == 0
+    let tail = qsa_tail_idxs(0, 5, 4, 5)
+    let expect_tail: Vec<i32> = [0, 5, 5, 0, 1, 5, 0, 1, 2, 5, 5, 5, 4, 5, 5]
+    assert fwd_i32_eq(tail, expect_tail)
+    let tail2 = qsa_tail_idxs(6, 2, 4, 8)
+    let expect_tail2: Vec<i32> = [4, 5, 6, 8, 8, 8]
+    assert fwd_i32_eq(tail2, expect_tail2)
+    let pidx = qsa_pool_idxs(3, 4)
+    let expect_p: Vec<i32> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    assert fwd_i32_eq(pidx, expect_p)
+}
+
+test "imrope text positions and rope theta scale bits" {
+    let p = imrope_text_pos(5, 3, 1)
+    assert p.len() == 9
+    for a in 0..3 {
+        assert p[a * 3] == 5
+        assert p[a * 3 + 1] == 6
+        assert p[a * 3 + 2] == 7
+    }
+    let pp = imrope_text_pos(4, 2, 4)
+    assert pp.len() == 6
+    for a in 0..3 {
+        assert pp[a * 2] == 4
+        assert pp[a * 2 + 1] == 8
+    }
+    assert std.f32.to_bits(rope_theta_scale(fwd_measured_cfg())) == 1058714411
+    assert std.f32.to_bits(IDX_WEIGHT) == 1035273459
+}
+
+test "layer 3 plan order and dtype routing" {
+    let weights = fwd_plan_weights()?
+    let state = fwd_host_state(1, 1)?
+    let plan = plan_layer3(fwd_measured_cfg(), weights, state, 1)?
+    assert plan.layer == 3
+    assert validate_forward_plan(plan)
+    assert plan.steps[0].op is .RmsNormBcast
+    let saw_sparse = false
+    let saw_moe = false
+    let saw_combine: u32 = 0
+    for i in 0..plan.steps.len() {
+        if plan.steps[i].op is .QsaAttn {
+            saw_sparse = true
+        }
+        if plan.steps[i].op is .MoeWeightedSum {
+            saw_moe = true
+        }
+        if plan.steps[i].op is .HcCombine {
+            saw_combine = saw_combine + 1
+        }
+        if plan.steps[i].op is .Matvec && plan.steps[i].src_a == BUF_W_ATTN_Q {
+            assert plan.steps[i].kind is .Q4K
+        }
+        if plan.steps[i].op is .Matvec && plan.steps[i].src_a == BUF_W_ATTN_V {
+            assert plan.steps[i].kind is .Q6K
+        }
+        if plan.steps[i].op is .Matvec && plan.steps[i].src_a == BUF_W_IDX_Q {
+            assert plan.steps[i].kind is .Bf16
+        }
+        if plan.steps[i].op is .Matvec && plan.steps[i].src_a == BUF_STAGE_DOWN {
+            assert plan.steps[i].kind is .Q6K
+        }
+        if plan.steps[i].op is .Matvec && plan.steps[i].src_a == BUF_W_FFN_DOWN_SHEXP {
+            assert plan.steps[i].kind is .Q6K
+        }
+    }
+    assert saw_sparse
+    assert saw_moe
+    assert saw_combine == 2
+    assert plan.steps[plan.steps.len() - 1].op is .HcCombine
+    let attn = plan_attn_block(fwd_measured_cfg(), weights, fwd_host_state(1, 1)?, 3, 1)?
+    assert plan.steps.len() > attn.steps.len()
+}
+
+test "attention guards reject recurrent layers tokens seqs and context" {
+    let weights = fwd_plan_weights()?
+    let cfg = fwd_measured_cfg()
+    let state = fwd_host_state(1, 1)?
+    assert catch_plan_attn(cfg, weights, state, 2, 1) is .NotAttentionLayer { layer: 2 }
+    assert catch_plan_attn(cfg, weights, state, 3, 0) is .UnsupportedTokens { tokens: 0 }
+    let st_small = fwd_host_state(1, 1)?
+    assert catch_plan_attn(cfg, weights, st_small, 3, 2) is .TokensExceedMax { tokens: 2, max_tokens: 1 }
+    let st_seq = fwd_host_state_ex(2, 16, 1)?
+    assert catch_plan_attn(cfg, weights, st_seq, 3, 1) is .SeqUnsupported { n_seqs: 2 }
+    let st_ctx = fwd_host_state_ex(1, 16, 1)?
+    st_ctx.n_past[0] = 16
+    assert catch_plan_attn(cfg, weights, st_ctx, 3, 1) is .ContextExceeded { pos0: 16, tokens: 1, max_ctx: 16 }
+    let plan = plan_attn_block(cfg, weights, fwd_host_state(1, 1)?, 3, 1)?
+    let z = plan.clone()
+    z.n_sel = 0
+    assert !validate_attn_plan(z)
+    let dense = plan.clone()
+    dense.sparse = false
+    dense.n_sel = 0
+    assert !validate_attn_plan(dense)
+}
+
+test "layer 3 subset byte math matches resident stage and device totals" {
+    let weights = fwd_plan_weights()?
+    assert weights.layers[3].resident_bytes == 39349248
+    assert weights.stage.bytes == 16318464
+    assert weights.layers[3].resident_bytes + weights.stage.bytes == 55667712
+    assert LAYER3_RESIDENT_BYTES == 39349248
+    assert LAYER3_STAGE_BYTES == 16318464
+    assert LAYER3_DEVICE_BYTES == 55667712
+    assert layer3_resident_bytes_of(weights) == 39349248
+    assert weights.layers[3].resident.len() == 21
+}
+
+test "live state budget math fits dense and sparse layer 3 footprints" {
+    let p16 = StateParams {
+        n_seqs: 1,
+        max_ctx: 16,
+        max_tokens: 1,
+        n_logit_rows: 1,
+        vocab_size: 248320,
+    }
+    let st16 = plan_qwen4_state(fwd_measured_cfg(), p16)?
+    assert st16.state_bytes == 66916352
+    assert st16.scratch_bytes == 2131200
+    assert st16.seq_layers[3].k.bytes == 32768
+    let need16 = LAYER3_DEVICE_BYTES + st16.state_bytes + st16.scratch_bytes + LIVE_STATE_RESERVE
+    assert need16 < LIVE_FREE_BYTES
+    let p2052 = StateParams {
+        n_seqs: 1,
+        max_ctx: 2052,
+        max_tokens: 1,
+        n_logit_rows: 1,
+        vocab_size: 248320,
+    }
+    let st2052 = plan_qwen4_state(fwd_measured_cfg(), p2052)?
+    assert st2052.state_bytes == 163341312
+    assert st2052.scratch_bytes == 2152448
+    assert st2052.seq_layers[3].k.bytes == 4202496
+    let need2052 = LAYER3_DEVICE_BYTES + st2052.state_bytes + st2052.scratch_bytes + LIVE_STATE_RESERVE
+    assert need2052 < LIVE_FREE_BYTES
+    let weights = fwd_plan_weights()?
+    assert live_layer3_needed(weights, st16, LIVE_STATE_RESERVE) == LAYER3_DEVICE_BYTES + st16.device_bytes + LIVE_STATE_RESERVE
+}
+
+test "synthetic small attention QSA block matches independent values" {
+    let w = fwd_tiny_attn_weights()
+    let cur = fwd_tiny_fill(56, 71)
+    let theta = std.f32.exp(std.f32.ln(10000.0) * (-2.0 / 4.0))
+    let pre = host_attn_block_ref(cur, w, host_empty_attn_cache(), 7, 8, 4, 2, 4, 4, 1, 1, 0, 0, 2, 4, 2, 4, theta, 0.000001)
+    let ind = fwd_ind_attn_block(cur, w, host_empty_attn_cache(), 7)
+    assert fwd_close_vec(pre.qg, ind.qg)
+    assert fwd_close_vec(pre.q_packed, ind.q_packed)
+    assert fwd_close_vec(pre.q_norm, ind.q_norm)
+    assert fwd_close_vec(pre.k_norm, ind.k_norm)
+    assert fwd_close_vec(pre.q_rot, ind.q_rot)
+    assert fwd_close_vec(pre.k_rot, ind.k_rot)
+    assert fwd_close_vec(pre.raw_k, ind.raw_k)
+    assert fwd_close_vec(pre.pooled, ind.pooled)
+    assert fwd_close_vec(pre.idx_q, ind.idx_q)
+    assert fwd_close_vec(pre.scores, ind.scores)
+    assert fwd_sel_sets_eq(pre.sel, ind.sel, 7, 5)
+    assert fwd_close_vec(pre.attn_out, ind.attn_out)
+    assert fwd_close_vec(pre.gated, ind.gated)
+    assert fwd_close_vec(pre.block_out, ind.block_out)
+    assert pre.cache.pooled.len() == 12
+    assert pre.cache.n_past == 7
+    let dec = fwd_run_decode(cur, w, 7)
+    assert fwd_close_vec(dec.cache.k, pre.cache.k)
+    assert fwd_close_vec(dec.cache.v, pre.cache.v)
+    assert fwd_close_vec(dec.cache.raw, pre.cache.raw)
+    assert fwd_close_vec(dec.cache.pooled, pre.cache.pooled)
+    assert fwd_close_vec(fwd_slice(pre.block_out, 48, 8), dec.block_out)
+    let mid = host_attn_block_ref(fwd_slice(cur, 0, 24), w, host_empty_attn_cache(), 3, 8, 4, 2, 4, 4, 1, 1, 0, 0, 2, 4, 2, 4, theta, 0.000001)
+    let cache = mid.cache.clone()
+    let last = mid
+    for t in 3..7 {
+        last = host_attn_block_ref(fwd_slice(cur, t * 8, 8), w, cache, 1, 8, 4, 2, 4, 4, 1, 1, 0, 0, 2, 4, 2, 4, theta, 0.000001)
+        cache = last.cache.clone()
+    }
+    assert fwd_close_vec(last.cache.k, pre.cache.k)
+    assert fwd_close_vec(last.cache.pooled, pre.cache.pooled)
+    assert fwd_close_vec(last.block_out, dec.block_out)
+    let last_scores = fwd_slice(pre.scores, 6 * 3, 3)
+    let lowest = 0
+    if last_scores[1] < last_scores[lowest] {
+        lowest = 1
+    }
+    if last_scores[2] < last_scores[lowest] {
+        lowest = 2
+    }
+    let dropped = true
+    for s in 0..5 {
+        let cell = pre.sel[6 * 5 + s]
+        if cell >= 0 {
+            let b = cell.to_u32() / 2
+            if b == lowest && cell.to_u32() < 6 {
+                dropped = false
+            }
+        }
+    }
+    assert dropped
+}
+
+test "n_past grows by T after layer 3 and failed plans leave it unchanged" {
+    let state = fwd_host_state(1, 4)?
+    assert state.n_past[0] == 0
+    host_layer3_n_past(mut state, 3, false)?
+    assert state.n_past[0] == 3
+    host_layer3_n_past(mut state, 1, true)?
+    assert state.n_past[0] == 3
+    let before = state.n_past[0]
+    let weights = fwd_plan_weights()?
+    assert catch_plan_layer3(fwd_measured_cfg(), weights, state, 0) is .UnsupportedTokens { tokens: 0 }
+    assert state.n_past[0] == before
+    let theta = std.f32.exp(std.f32.ln(10000.0) * (-2.0 / 4.0))
+    let w = fwd_tiny_attn_weights()
+    let cur = fwd_tiny_fill(24, 72)
+    let got = host_attn_block_ref(cur, w, host_empty_attn_cache(), 3, 8, 4, 2, 4, 4, 1, 1, 0, 0, 2, 4, 2, 4, theta, 0.000001)
+    assert got.cache.n_past == 3
+}
+
