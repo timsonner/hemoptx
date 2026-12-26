@@ -137,6 +137,16 @@ test "memcpy_dtod rejects null device pointers" {
                 CudaError.Alloc => -4,
             }
             assert null_src == 1
+            let both_null = try {
+                memcpy_dtod(dummy, 0, 0, 16)?
+                -1
+            } catch {
+                CudaError.Driver { code } => code,
+                CudaError.NoDriver => -2,
+                CudaError.MissingSymbol => -3,
+                CudaError.Alloc => -4,
+            }
+            assert both_null == 1
         }
     }
 }

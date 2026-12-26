@@ -471,11 +471,11 @@ pub fn memcpy_dtod(s: Session, dst: u64, src: u64, bytes: u64) needs { std.mem.A
     if bytes == 0 {
         return
     }
-    if dst == src {
-        return
-    }
     if dst == 0 || src == 0 {
         fail .Driver { code: 1 }
+    }
+    if dst == src {
+        return
     }
     let api = load_api(s.lib)?
     check(Driver.cu_memcpy_dtod(api.cu_memcpy_dtod, dst, src, bytes))?
