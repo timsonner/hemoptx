@@ -1,0 +1,421 @@
+namespace hemoptx
+
+priv fn sample_err_of(logits: [f32], recent_tokens: [u32], params: SampleParams) -> SampleError {
+    let sampler = new_sampler(1)
+    try {
+        sample_token(mut sampler, logits, recent_tokens, params)?
+        .EmptyLogits
+    } catch {
+        SampleError.EmptyLogits => .EmptyLogits,
+        SampleError.NonFiniteLogits => .NonFiniteLogits,
+        SampleError.InvalidParam => .InvalidParam,
+    }
+}
+
+priv fn argmax_err_of(logits: [f32]) -> SampleError {
+    try {
+        argmax_token(logits)?
+        .InvalidParam
+    } catch {
+        SampleError.EmptyLogits => .EmptyLogits,
+        SampleError.NonFiniteLogits => .NonFiniteLogits,
+        SampleError.InvalidParam => .InvalidParam,
+    }
+}
+
+priv fn sampling_params() -> SampleParams {
+    SampleParams {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 1.0,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    }
+}
+
+priv fn greedy_with_penalty(penalty: f32, last_n: u32) -> SampleParams {
+    SampleParams {
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        repeat_penalty: penalty,
+        repeat_last_n: last_n,
+    }
+}
+
+test "greedy argmax picks the normal max" {
+    let logits: Vec<f32> = [0.1, 2.5, 1.0]
+    assert argmax_token(logits)? == 1
+}
+
+test "greedy argmax works with negative logits" {
+    let logits: Vec<f32> = [-3.0, -0.5, -1.25]
+    assert argmax_token(logits)? == 1
+}
+
+test "greedy argmax breaks ties to the lowest token id" {
+    let logits: Vec<f32> = [1.5, 1.5, 0.2, 1.5]
+    assert argmax_token(logits)? == 0
+}
+
+test "greedy argmax ignores NaN when finite values exist" {
+    let logits: Vec<f32> = [std.f32.NAN, 0.25, std.f32.NAN, 0.1]
+    assert argmax_token(logits)? == 1
+}
+
+test "greedy argmax of all-NaN logits returns NonFiniteLogits" {
+    let logits: Vec<f32> = [std.f32.NAN, std.f32.NAN]
+    assert argmax_err_of(logits) == .NonFiniteLogits
+}
+
+test "greedy argmax of empty logits returns EmptyLogits" {
+    let logits: [f32] = []
+    assert argmax_err_of(logits) == .EmptyLogits
+}
+
+test "sample_token rejects empty logits" {
+    let logits: [f32] = []
+    let recent: [u32] = []
+    assert sample_err_of(logits, recent, default_sample_params()) == .EmptyLogits
+}
+
+test "negative temperature returns InvalidParam" {
+    let logits: Vec<f32> = [0.1, 0.2]
+    let recent: [u32] = []
+    let params = SampleParams {
+        temperature: -0.1,
+        top_k: 0,
+        top_p: 1.0,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    }
+    assert sample_err_of(logits, recent, params) == .InvalidParam
+}
+
+test "top_p at or below zero returns InvalidParam" {
+    let logits: Vec<f32> = [0.1, 0.2]
+    let recent: [u32] = []
+    let zero = SampleParams {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 0.0,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    }
+    let neg = SampleParams {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: -0.5,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    }
+    assert sample_err_of(logits, recent, zero) == .InvalidParam
+    assert sample_err_of(logits, recent, neg) == .InvalidParam
+}
+
+test "top_p above one returns InvalidParam" {
+    let logits: Vec<f32> = [0.1, 0.2]
+    let recent: [u32] = []
+    let params = SampleParams {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 1.01,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    }
+    assert sample_err_of(logits, recent, params) == .InvalidParam
+}
+
+test "repeat_penalty at or below zero returns InvalidParam" {
+    let logits: Vec<f32> = [0.1, 0.2]
+    let recent: [u32] = []
+    let zero = SampleParams {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 1.0,
+        repeat_penalty: 0.0,
+        repeat_last_n: 0,
+    }
+    let neg = SampleParams {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 1.0,
+        repeat_penalty: -1.0,
+        repeat_last_n: 0,
+    }
+    assert sample_err_of(logits, recent, zero) == .InvalidParam
+    assert sample_err_of(logits, recent, neg) == .InvalidParam
+}
+
+test "NaN sampling params return InvalidParam" {
+    let logits: Vec<f32> = [0.1, 0.2]
+    let recent: [u32] = []
+    let nan_temp = SampleParams {
+        temperature: std.f32.NAN,
+        top_k: 0,
+        top_p: 1.0,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    }
+    let nan_p = SampleParams {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: std.f32.NAN,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    }
+    let nan_penalty = SampleParams {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 1.0,
+        repeat_penalty: std.f32.NAN,
+        repeat_last_n: 0,
+    }
+    assert sample_err_of(logits, recent, nan_temp) == .InvalidParam
+    assert sample_err_of(logits, recent, nan_p) == .InvalidParam
+    assert sample_err_of(logits, recent, nan_penalty) == .InvalidParam
+}
+
+test "repeat penalty divides a positive logit" {
+    let logits: Vec<f32> = [2.0, 1.2]
+    let recent: Vec<u32> = [0]
+    let sampler = new_sampler(7)
+    let tok = sample_token(mut sampler, logits, recent, greedy_with_penalty(2.0, 4))?
+    assert tok == 1
+    assert logits[0] == 2.0
+    assert logits[1] == 1.2
+}
+
+test "repeat penalty multiplies a negative logit" {
+    let logits: Vec<f32> = [-0.4, -0.5]
+    let recent: Vec<u32> = [0]
+    let sampler = new_sampler(7)
+    let tok = sample_token(mut sampler, logits, recent, greedy_with_penalty(2.0, 4))?
+    assert tok == 1
+}
+
+test "repeat penalty applies duplicate recent ids only once" {
+    let logits: Vec<f32> = [2.0, 0.8]
+    let recent: Vec<u32> = [0, 0, 0]
+    let sampler = new_sampler(7)
+    let tok = sample_token(mut sampler, logits, recent, greedy_with_penalty(2.0, 8))?
+    assert tok == 0
+}
+
+test "repeat penalty truncates the window to repeat_last_n" {
+    let logits: Vec<f32> = [2.0, 1.8]
+    let recent: Vec<u32> = [1, 0]
+    let sampler = new_sampler(7)
+    let tok = sample_token(mut sampler, logits, recent, greedy_with_penalty(2.0, 1))?
+    assert tok == 1
+}
+
+test "repeat penalty ignores out-of-range token ids" {
+    let logits: Vec<f32> = [1.0, 0.5]
+    let recent: Vec<u32> = [99]
+    let sampler = new_sampler(7)
+    let tok = sample_token(mut sampler, logits, recent, greedy_with_penalty(2.0, 8))?
+    assert tok == 0
+}
+
+test "top_k of 1 equals greedy argmax" {
+    let logits: Vec<f32> = [0.2, 1.7, 1.7, -0.4]
+    let recent: [u32] = []
+    let params = SampleParams {
+        temperature: 1.0,
+        top_k: 1,
+        top_p: 1.0,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    }
+    let sampler = new_sampler(11)
+    let tok = sample_token(mut sampler, logits, recent, params)?
+    assert tok == argmax_token(logits)?
+    assert tok == 1
+}
+
+test "top_k of 2 never samples tokens outside the top 2" {
+    let logits: Vec<f32> = [0.1, 3.0, 2.5, 0.0, -1.0]
+    let recent: [u32] = []
+    let params = SampleParams {
+        temperature: 1.0,
+        top_k: 2,
+        top_p: 1.0,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    }
+    let sampler = new_sampler(99)
+    for _ in 0..200 {
+        let tok = sample_token(mut sampler, logits, recent, params)?
+        assert tok == 1 || tok == 2
+    }
+}
+
+test "top_k tie-breaking keeps the lowest token id" {
+    let logits: Vec<f32> = [3.0, 1.0, 1.0]
+    let recent: [u32] = []
+    let params = SampleParams {
+        temperature: 1.0,
+        top_k: 2,
+        top_p: 1.0,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    }
+    let sampler = new_sampler(123)
+    for _ in 0..200 {
+        let tok = sample_token(mut sampler, logits, recent, params)?
+        assert tok == 0 || tok == 1
+    }
+}
+
+test "top_p cuts off the low-probability tail" {
+    let logits: Vec<f32> = [4.0, 0.0, -2.0]
+    let recent: [u32] = []
+    let params = SampleParams {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 0.9,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    }
+    let sampler = new_sampler(5)
+    for _ in 0..200 {
+        let tok = sample_token(mut sampler, logits, recent, params)?
+        assert tok == 0
+    }
+}
+
+test "top_p truncates on untempered logits before temperature" {
+    let logits: Vec<f32> = [2.0, 1.5, 0.0]
+    let recent: [u32] = []
+    let e0 = std.f32.exp(2.0)
+    let e1 = std.f32.exp(1.5)
+    let e2 = std.f32.exp(0.0)
+    let untempered_p0 = e0 / (e0 + e1 + e2)
+    let t0 = std.f32.exp(2.0 / 8.0)
+    let t1 = std.f32.exp(1.5 / 8.0)
+    let t2 = std.f32.exp(0.0)
+    let tempered_p0 = t0 / (t0 + t1 + t2)
+    assert untempered_p0 >= 0.55
+    assert tempered_p0 < 0.55
+    let params = SampleParams {
+        temperature: 8.0,
+        top_k: 0,
+        top_p: 0.55,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    }
+    let sampler = new_sampler(17)
+    for _ in 0..200 {
+        let tok = sample_token(mut sampler, logits, recent, params)?
+        assert tok == 0
+    }
+}
+
+test "tiny top_p still keeps at least one token" {
+    let logits: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    let recent: [u32] = []
+    let params = SampleParams {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 0.0001,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    }
+    let sampler = new_sampler(5)
+    let tok = sample_token(mut sampler, logits, recent, params)?
+    assert tok == 0
+}
+
+test "same sampler seed produces identical multi-step sequences" {
+    let logits: Vec<f32> = [0.2, 0.5, 0.1, 0.8, 0.3]
+    let recent: [u32] = []
+    let params = sampling_params()
+    let a = new_sampler(42)
+    let b = new_sampler(42)
+    for _ in 0..32 {
+        let ta = sample_token(mut a, logits, recent, params)?
+        let tb = sample_token(mut b, logits, recent, params)?
+        assert ta == tb
+    }
+}
+
+test "different seeds produce distinct draws on flat logits" {
+    let logits: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let recent: [u32] = []
+    let params = sampling_params()
+    let a = new_sampler(1)
+    let b = new_sampler(2)
+    let seq_a: Vec<u32> = []
+    let seq_b: Vec<u32> = []
+    for _ in 0..16 {
+        seq_a.push(sample_token(mut a, logits, recent, params)?)
+        seq_b.push(sample_token(mut b, logits, recent, params)?)
+    }
+    let same = true
+    for i in 0..seq_a.len() {
+        if seq_a[i] != seq_b[i] {
+            same = false
+        }
+    }
+    assert !same
+}
+
+test "empirical frequencies match softmax probabilities" {
+    let logits: Vec<f32> = [2.0, 1.0, 0.0]
+    let recent: [u32] = []
+    let params = sampling_params()
+    let max_logit = 2.0
+    let e0 = std.f32.exp(logits[0] - max_logit)
+    let e1 = std.f32.exp(logits[1] - max_logit)
+    let e2 = std.f32.exp(logits[2] - max_logit)
+    let denom = e0 + e1 + e2
+    let p0 = e0 / denom
+    let p1 = e1 / denom
+    let p2 = e2 / denom
+    let sampler = new_sampler(2026)
+    let c0: u32 = 0
+    let c1: u32 = 0
+    let c2: u32 = 0
+    let n: u32 = 2000
+    for _ in 0..n {
+        let tok = sample_token(mut sampler, logits, recent, params)?
+        if tok == 0 {
+            c0 += 1
+        } else if tok == 1 {
+            c1 += 1
+        } else if tok == 2 {
+            c2 += 1
+        } else {
+            assert false
+        }
+    }
+    let f0 = c0.to_f32() / n.to_f32()
+    let f1 = c1.to_f32() / n.to_f32()
+    let f2 = c2.to_f32() / n.to_f32()
+    assert std.f32.abs(f0 - p0) < 0.05
+    assert std.f32.abs(f1 - p1) < 0.05
+    assert std.f32.abs(f2 - p2) < 0.05
+}
+
+test "default and greedy sample params match the documented values" {
+    let d = default_sample_params()
+    assert d.temperature == 1.0
+    assert d.top_k == 20
+    assert d.top_p == 0.95
+    assert d.repeat_penalty == 1.0
+    assert d.repeat_last_n == 64
+    let g = greedy_sample_params()
+    assert g.temperature == 0.0
+    assert g.top_k == 0
+    assert g.top_p == 1.0
+    assert g.repeat_penalty == 1.0
+    assert g.repeat_last_n == 0
+}
+
+test "sample_token all-NaN logits return NonFiniteLogits" {
+    let logits: Vec<f32> = [std.f32.NAN, std.f32.NAN]
+    let recent: [u32] = []
+    assert sample_err_of(logits, recent, sampling_params()) == .NonFiniteLogits
+    assert sample_err_of(logits, recent, greedy_sample_params()) == .NonFiniteLogits
+}

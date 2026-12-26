@@ -1,0 +1,301 @@
+namespace hemoptx
+
+@derive(Copy, Eq, Show)
+pub enum SampleError {
+    EmptyLogits
+    NonFiniteLogits
+    InvalidParam
+}
+
+@derive(Copy, Eq, Show)
+pub struct SampleParams {
+    pub temperature: f32
+    pub top_k: i32
+    pub top_p: f32
+    pub repeat_penalty: f32
+    pub repeat_last_n: u32
+}
+
+pub struct Sampler {
+    rng: std.rand.Rng
+}
+
+@derive(Copy)
+priv struct SampleCandidate {
+    id: u32
+    logit: f32
+    prob: f32
+}
+
+pub fn default_sample_params() -> SampleParams {
+    SampleParams {
+        temperature: 1.0,
+        top_k: 20,
+        top_p: 0.95,
+        repeat_penalty: 1.0,
+        repeat_last_n: 64,
+    }
+}
+
+pub fn greedy_sample_params() -> SampleParams {
+    SampleParams {
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+    }
+}
+
+pub fn new_sampler(seed: u64) -> Sampler {
+    Sampler { rng: std.rand.seeded(seed) }
+}
+
+priv fn validate_sample_params(params: SampleParams) fails { SampleError } {
+    if std.f32.is_nan(params.temperature) || params.temperature < 0.0 {
+        fail .InvalidParam
+    }
+    if std.f32.is_nan(params.top_p) || params.top_p <= 0.0 || params.top_p > 1.0 {
+        fail .InvalidParam
+    }
+    if std.f32.is_nan(params.repeat_penalty) || params.repeat_penalty <= 0.0 {
+        fail .InvalidParam
+    }
+}
+
+priv fn copy_logits(logits: [f32]) -> Vec<f32> {
+    let work: Vec<f32> = []
+    for v in logits {
+        work.push(v)
+    }
+    work
+}
+
+pub fn argmax_token(logits: [f32]) -> u32 fails { SampleError } {
+    if logits.len() == 0 {
+        fail .EmptyLogits
+    }
+    let found = false
+    let best_id: u32 = 0
+    let best_v: f32 = 0.0
+    for i in 0..logits.len() {
+        let v = logits[i]
+        if std.f32.is_finite(v) {
+            if !found || v > best_v || (v == best_v && i.to_u32() < best_id) {
+                found = true
+                best_id = i.to_u32()
+                best_v = v
+            }
+        }
+    }
+    if !found {
+        fail .NonFiniteLogits
+    }
+    best_id
+}
+
+priv fn recent_window_ids(recent_tokens: [u32], repeat_last_n: u32) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    if recent_tokens.len() == 0 || repeat_last_n == 0 {
+        return ids
+    }
+    let take = repeat_last_n.to_u64()
+    let start = if take < recent_tokens.len() {
+        recent_tokens.len() - take
+    } else {
+        0
+    }
+    for i in start..recent_tokens.len() {
+        let id = recent_tokens[i]
+        if !ids.contains(id) {
+            ids.push(id)
+        }
+    }
+    ids
+}
+
+priv fn apply_repeat_penalty(mut logits: Vec<f32>, recent_tokens: [u32], params: SampleParams) {
+    if params.repeat_penalty == 1.0 || params.repeat_last_n == 0 || recent_tokens.len() == 0 {
+        return
+    }
+    let ids = recent_window_ids(recent_tokens, params.repeat_last_n)
+    for id in ids {
+        let idx = id.to_u64()
+        if idx < logits.len() {
+            let logit = logits[idx]
+            if std.f32.is_finite(logit) {
+                if logit <= 0.0 {
+                    logits[idx] = logit * params.repeat_penalty
+                } else {
+                    logits[idx] = logit / params.repeat_penalty
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_temperature_candidates(move cands: Vec<SampleCandidate>, temperature: f32) -> Vec<SampleCandidate> {
+    for c in mut cands {
+        if std.f32.is_finite(c.logit) {
+            c.logit = c.logit / temperature
+        }
+    }
+    cands
+}
+
+priv fn better_candidate(a: SampleCandidate, b: SampleCandidate) -> bool {
+    a.logit > b.logit || (a.logit == b.logit && a.id < b.id)
+}
+
+priv fn collect_finite_candidates(logits: [f32]) -> Vec<SampleCandidate> {
+    let cands: Vec<SampleCandidate> = []
+    for i in 0..logits.len() {
+        if std.f32.is_finite(logits[i]) {
+            cands.push(SampleCandidate { id: i.to_u32(), logit: logits[i], prob: 0.0 })
+        }
+    }
+    cands
+}
+
+priv fn retain_top_k(move cands: Vec<SampleCandidate>, top_k: i32, vocab: u64) -> Vec<SampleCandidate> {
+    if top_k <= 0 || top_k.to_u64() >= vocab {
+        return cands
+    }
+    let k = top_k.to_u64()
+    if cands.len() <= k {
+        return cands
+    }
+    let used: Vec<bool> = []
+    for _ in 0..cands.len() {
+        used.push(false)
+    }
+    let kept: Vec<SampleCandidate> = []
+    for _r in 0..k {
+        let found = false
+        let best_i: u64 = 0
+        for i in 0..cands.len() {
+            if !used[i] {
+                if !found || better_candidate(cands[i], cands[best_i]) {
+                    found = true
+                    best_i = i
+                }
+            }
+        }
+        if !found {
+            break
+        }
+        used[best_i] = true
+        kept.push(cands[best_i])
+    }
+    kept
+}
+
+priv fn softmax_candidates(move cands: Vec<SampleCandidate>) -> Vec<SampleCandidate> fails { SampleError } {
+    if cands.len() == 0 {
+        fail .NonFiniteLogits
+    }
+    let max_logit = cands[0].logit
+    for i in 1..cands.len() {
+        if cands[i].logit > max_logit {
+            max_logit = cands[i].logit
+        }
+    }
+    let sum = 0.0
+    for c in mut cands {
+        let e = std.f32.exp(c.logit - max_logit)
+        c.prob = e
+        sum += e
+    }
+    if !(sum > 0.0) || !std.f32.is_finite(sum) {
+        fail .NonFiniteLogits
+    }
+    for c in mut cands {
+        c.prob = c.prob / sum
+    }
+    cands
+}
+
+priv fn better_prob(a: SampleCandidate, b: SampleCandidate) -> bool {
+    a.prob > b.prob || (a.prob == b.prob && a.id < b.id)
+}
+
+priv fn sort_candidates_by_prob(mut cands: Vec<SampleCandidate>) {
+    for i in 0..cands.len() {
+        let best = i
+        for j in (i + 1)..cands.len() {
+            if better_prob(cands[j], cands[best]) {
+                best = j
+            }
+        }
+        if best != i {
+            cands.swap(i, best)
+        }
+    }
+}
+
+priv fn apply_top_p(move cands: Vec<SampleCandidate>, top_p: f32) -> Vec<SampleCandidate> fails { SampleError } {
+    if cands.len() == 0 {
+        fail .NonFiniteLogits
+    }
+    if top_p >= 1.0 {
+        return cands
+    }
+    sort_candidates_by_prob(mut cands)
+    let kept: Vec<SampleCandidate> = []
+    let cum = 0.0
+    for c in cands {
+        kept.push(c)
+        cum += c.prob
+        if cum >= top_p {
+            break
+        }
+    }
+    if kept.len() == 0 {
+        fail .NonFiniteLogits
+    }
+    let sum = 0.0
+    for c in kept {
+        sum += c.prob
+    }
+    if !(sum > 0.0) || !std.f32.is_finite(sum) {
+        fail .NonFiniteLogits
+    }
+    for c in mut kept {
+        c.prob = c.prob / sum
+    }
+    kept
+}
+
+priv fn draw_candidate(mut sampler: Sampler, cands: [SampleCandidate]) -> u32 fails { SampleError } {
+    if cands.len() == 0 {
+        fail .NonFiniteLogits
+    }
+    let u = sampler.rng.unit_f32()
+    let cum = 0.0
+    for c in cands {
+        cum += c.prob
+        if cum > u {
+            return c.id
+        }
+    }
+    cands[cands.len() - 1].id
+}
+
+pub fn sample_token(mut sampler: Sampler, logits: [f32], recent_tokens: [u32], params: SampleParams) -> u32 fails { SampleError } {
+    if logits.len() == 0 {
+        fail .EmptyLogits
+    }
+    validate_sample_params(params)?
+    let work = copy_logits(logits)
+    apply_repeat_penalty(mut work, recent_tokens, params)
+    if params.temperature == 0.0 || params.top_k == 1 {
+        return argmax_token(work)?
+    }
+    let finite = collect_finite_candidates(work)
+    let ranked = retain_top_k(move finite, params.top_k, logits.len())
+    let untempered = softmax_candidates(move ranked)?
+    let kept = apply_top_p(move untempered, params.top_p)?
+    let tempered = apply_temperature_candidates(move kept, params.temperature)
+    let probs = softmax_candidates(move tempered)?
+    draw_candidate(mut sampler, probs)?
+}
