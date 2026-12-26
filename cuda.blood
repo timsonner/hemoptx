@@ -2617,6 +2617,120 @@ pub fn launch_qsa_pool_mean_f32(s: Session, func: u64, d_rows: u64, d_out: u64, 
     let _ = launched
 }
 
+priv fn free_lightning_indexer_f32_slots(p_q: u64, p_k: u64, p_w: u64, p_mask: u64, p_out: u64, p_nq: u64, p_np: u64, p_nh: u64, p_dim: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_q)
+    free_ptr(p_k)
+    free_ptr(p_w)
+    free_ptr(p_mask)
+    free_ptr(p_out)
+    free_ptr(p_nq)
+    free_ptr(p_np)
+    free_ptr(p_nh)
+    free_ptr(p_dim)
+}
+
+pub fn launch_lightning_indexer_f32(s: Session, func: u64, d_q: u64, d_k: u64, d_w: u64, d_mask: u64, d_out: u64, n_q: u32, n_pool: u32, n_head: u32, idx_dim: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if n_q == 0 {
+        return
+    }
+    if n_pool == 0 {
+        return
+    }
+    if n_head == 0 {
+        return
+    }
+    if idx_dim == 0 {
+        return
+    }
+    let out_elems = n_q.to_u64() * n_pool.to_u64()
+    if out_elems > 4294967295 {
+        return
+    }
+    let qh = n_q.to_u64() * n_head.to_u64()
+    if qh > 4294967295 {
+        return
+    }
+    let q_elems = qh * idx_dim.to_u64()
+    if q_elems > 4294967295 {
+        return
+    }
+    let k_elems = n_pool.to_u64() * idx_dim.to_u64()
+    if k_elems > 4294967295 {
+        return
+    }
+    let span = q_elems
+    if k_elems > span {
+        span = k_elems
+    }
+    if out_elems > span {
+        span = out_elems
+    }
+    if qh > span {
+        span = qh
+    }
+    if span - 1 > 4611686018427387903 {
+        return
+    }
+    let api = load_api(s.lib)?
+    let p_q: u64 = 0
+    let p_k: u64 = 0
+    let p_w: u64 = 0
+    let p_mask: u64 = 0
+    let p_out: u64 = 0
+    let p_nq: u64 = 0
+    let p_np: u64 = 0
+    let p_nh: u64 = 0
+    let p_dim: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_q = slot_u64()?
+        p_k = slot_u64()?
+        p_w = slot_u64()?
+        p_mask = slot_u64()?
+        p_out = slot_u64()?
+        p_nq = slot_i32()?
+        p_np = slot_i32()?
+        p_nh = slot_i32()?
+        p_dim = slot_i32()?
+        write_u64(p_q, d_q)
+        write_u64(p_k, d_k)
+        write_u64(p_w, d_w)
+        write_u64(p_mask, d_mask)
+        write_u64(p_out, d_out)
+        std.ffi.MutPtr.from_raw<u32>(p_nq).write(n_q)
+        std.ffi.MutPtr.from_raw<u32>(p_np).write(n_pool)
+        std.ffi.MutPtr.from_raw<u32>(p_nh).write(n_head)
+        std.ffi.MutPtr.from_raw<u32>(p_dim).write(idx_dim)
+        params = malloc_bytes(72)?
+        write_u64(params, p_q)
+        write_u64(params + 8, p_k)
+        write_u64(params + 16, p_w)
+        write_u64(params + 24, p_mask)
+        write_u64(params + 32, p_out)
+        write_u64(params + 40, p_nq)
+        write_u64(params + 48, p_np)
+        write_u64(params + 56, p_nh)
+        write_u64(params + 64, p_dim)
+        let warps: u32 = out_elems.to_u32()
+        let block: u32 = 128
+        let grid = ((warps - 1) / 4) + 1
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_lightning_indexer_f32_slots(p_q, p_k, p_w, p_mask, p_out, p_nq, p_np, p_nh, p_dim, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_lightning_indexer_f32_slots(p_q, p_k, p_w, p_mask, p_out, p_nq, p_np, p_nh, p_dim, params)
+    let _ = launched
+}
+
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?

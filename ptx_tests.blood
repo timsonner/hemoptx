@@ -129,7 +129,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 29
+    assert opens == 30
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -3927,6 +3927,222 @@ test "emitted qsa_pool_mean_f32 PTX is indexer key block mean pooling" {
     assert saw_cvt
     assert saw_divrn
     assert saw_mulrn
+    assert saw_st
+    assert saw_done
+}
+
+test "emitted lightning_indexer_f32 PTX is QSA pooled block scoring" {
+    let ptx = emit_module()
+    assert KERNEL_LIGHTNING_INDEXER_F32 == "lightning_indexer_f32"
+    assert ptx.contains(".visible .entry lightning_indexer_f32")
+    assert ptx.contains(".visible .entry qsa_pool_mean_f32")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_lidx = false
+    let saw_pq = false
+    let saw_pk = false
+    let saw_pw = false
+    let saw_pmask = false
+    let saw_pout = false
+    let saw_pnq = false
+    let saw_pnp = false
+    let saw_pnh = false
+    let saw_pdim = false
+    let saw_zero_nq = false
+    let saw_zero_np = false
+    let saw_zero_nh = false
+    let saw_zero_dim = false
+    let saw_out_limit = false
+    let saw_span = false
+    let saw_mad = false
+    let saw_mad_u64_addend = false
+    let saw_tid_widen = false
+    let saw_wide = false
+    let saw_shr = false
+    let saw_and = false
+    let saw_div = false
+    let saw_rem = false
+    let saw_mulrn = false
+    let saw_add = false
+    let saw_shfl = false
+    let saw_setpgt = false
+    let saw_selp = false
+    let saw_ldb16 = false
+    let saw_cvtf16 = false
+    let saw_ld = false
+    let saw_st = false
+    let saw_done = false
+    let n_param: u64 = 0
+    for line in ptx.lines() {
+        if line.contains(".visible .entry lightning_indexer_f32") {
+            in_lidx = true
+        }
+        if in_lidx {
+            if line.contains(".param ") {
+                n_param += 1
+            }
+            if line.contains(".param .u64 p_q,") {
+                assert !saw_pk
+                saw_pq = true
+            }
+            if line.contains(".param .u64 p_k,") {
+                assert saw_pq
+                assert !saw_pw
+                saw_pk = true
+            }
+            if line.contains(".param .u64 p_w,") {
+                assert saw_pk
+                assert !saw_pmask
+                saw_pw = true
+            }
+            if line.contains(".param .u64 p_mask,") {
+                assert saw_pw
+                assert !saw_pout
+                saw_pmask = true
+            }
+            if line.contains(".param .u64 p_out,") {
+                assert saw_pmask
+                assert !saw_pnq
+                saw_pout = true
+            }
+            if line.contains(".param .u32 p_nq,") {
+                assert saw_pout
+                assert !saw_pnp
+                saw_pnq = true
+            }
+            if line.contains(".param .u32 p_np,") {
+                assert saw_pnq
+                assert !saw_pnh
+                saw_pnp = true
+            }
+            if line.contains(".param .u32 p_nh,") {
+                assert saw_pnp
+                assert !saw_pdim
+                saw_pnh = true
+            }
+            if line.contains(".param .u32 p_dim") {
+                assert saw_pnh
+                saw_pdim = true
+            }
+            if line.contains("setp.eq.u32 %p0, %r0, 0;") {
+                saw_zero_nq = true
+            }
+            if line.contains("setp.eq.u32 %p1, %r1, 0;") {
+                saw_zero_np = true
+            }
+            if line.contains("setp.eq.u32 %p2, %r2, 0;") {
+                saw_zero_nh = true
+            }
+            if line.contains("setp.eq.u32 %p3, %r3, 0;") {
+                saw_zero_dim = true
+            }
+            if line.contains("4294967295") {
+                saw_out_limit = true
+            }
+            if line.contains("4611686018427387903") {
+                saw_span = true
+            }
+            if line.contains("mad.wide.u32") {
+                saw_mad = true
+                assert line.contains("mad.wide.u32 %rd12, %r4, %r5, %rd30;")
+                assert !line.contains("%r6")
+                saw_mad_u64_addend = true
+            }
+            if line.contains("cvt.u64.u32 %rd30, %r6;") {
+                saw_tid_widen = true
+            }
+            if line.contains("mul.wide.u32") {
+                saw_wide = true
+            }
+            if line.contains("shr.u64") || line.contains("shr.u32") {
+                saw_shr = true
+            }
+            if line.contains("and.b64") || line.contains("and.b32") {
+                saw_and = true
+            }
+            if line.contains("div.u64") || line.contains("div.u32") {
+                saw_div = true
+            }
+            if line.contains("rem.u64") || line.contains("rem.u32") {
+                saw_rem = true
+            }
+            if line.contains("mul.rn.f32") {
+                saw_mulrn = true
+            }
+            if line.contains("add.rn.f32") {
+                saw_add = true
+            }
+            if line.contains("shfl.sync.bfly.b32") {
+                saw_shfl = true
+            }
+            if line.contains("setp.gt.f32") {
+                saw_setpgt = true
+            }
+            if line.contains("selp.f32") {
+                saw_selp = true
+            }
+            if line.contains("ld.global.b16") {
+                saw_ldb16 = true
+            }
+            if line.contains("cvt.f32.f16") {
+                saw_cvtf16 = true
+            }
+            if line.contains("ld.global.f32") {
+                saw_ld = true
+            }
+            if line.contains("st.global.f32") {
+                saw_st = true
+            }
+            if line.contains("LIDX_DONE:") {
+                saw_done = true
+            }
+            assert !line.contains("fma")
+            assert !line.contains(".ftz")
+            assert !line.contains(".local")
+            assert !line.contains(".shared")
+            assert !line.contains("bar.")
+            assert !line.contains("atom")
+            assert !line.contains("max.f32")
+            assert !line.contains("ctaid.y")
+            if line.trim() == "}" {
+                in_lidx = false
+            }
+        }
+    }
+    assert !in_lidx
+    assert saw_pq
+    assert saw_pk
+    assert saw_pw
+    assert saw_pmask
+    assert saw_pout
+    assert saw_pnq
+    assert saw_pnp
+    assert saw_pnh
+    assert saw_pdim
+    assert n_param == 9
+    assert saw_zero_nq
+    assert saw_zero_np
+    assert saw_zero_nh
+    assert saw_zero_dim
+    assert saw_out_limit
+    assert saw_span
+    assert saw_mad
+    assert saw_mad_u64_addend
+    assert saw_tid_widen
+    assert saw_wide
+    assert saw_shr
+    assert saw_and
+    assert saw_div
+    assert saw_rem
+    assert saw_mulrn
+    assert saw_add
+    assert saw_shfl
+    assert saw_setpgt
+    assert saw_selp
+    assert saw_ldb16
+    assert saw_cvtf16
+    assert saw_ld
     assert saw_st
     assert saw_done
 }
