@@ -129,7 +129,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 32
+    assert opens == 33
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -4484,6 +4484,280 @@ test "emitted qsa_select_f32 PTX is block and tail cell selection" {
     assert saw_loop
     assert saw_tail
     assert saw_store
+    assert saw_done
+}
+
+test "emitted qsa_attn_f32 PTX is one warp per query row sparse QSA attention" {
+    let ptx = emit_module()
+    assert KERNEL_QSA_ATTN_F32 == "qsa_attn_f32"
+    assert ptx.contains(".visible .entry qsa_attn_f32")
+    assert ptx.contains(".visible .entry qsa_select_f32")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_attn = false
+    let saw_pq = false
+    let saw_pk = false
+    let saw_pv = false
+    let saw_psel = false
+    let saw_pout = false
+    let saw_pnq = false
+    let saw_pnkv = false
+    let saw_pnsel = false
+    let saw_pnh = false
+    let saw_pnhkv = false
+    let saw_phd = false
+    let saw_pscale = false
+    let saw_qsh = false
+    let saw_ash = false
+    let saw_ldsh = false
+    let saw_stsh = false
+    let saw_div32 = false
+    let saw_rem = false
+    let saw_wide = false
+    let saw_shfl = false
+    let saw_max = false
+    let saw_ex2 = false
+    let saw_log2e = false
+    let saw_mul = false
+    let saw_add = false
+    let saw_sub = false
+    let saw_div = false
+    let saw_ldu = false
+    let saw_ld = false
+    let saw_st = false
+    let saw_grid = false
+    let saw_out_limit = false
+    let saw_span = false
+    let saw_hd_cap = false
+    let saw_qloop = false
+    let saw_sloop = false
+    let saw_dot = false
+    let saw_first = false
+    let saw_upd = false
+    let saw_next = false
+    let saw_zero = false
+    let saw_out = false
+    let saw_done = false
+    let n_param: u64 = 0
+    let n_shfl: u64 = 0
+    for line in ptx.lines() {
+        if line.contains(".visible .entry qsa_attn_f32") {
+            in_attn = true
+        }
+        if in_attn {
+            if line.contains(".param ") {
+                n_param += 1
+            }
+            if line.contains(".param .u64 p_q,") {
+                assert !saw_pk
+                saw_pq = true
+            }
+            if line.contains(".param .u64 p_k,") {
+                assert saw_pq
+                assert !saw_pv
+                saw_pk = true
+            }
+            if line.contains(".param .u64 p_v,") {
+                assert saw_pk
+                assert !saw_psel
+                saw_pv = true
+            }
+            if line.contains(".param .u64 p_sel,") {
+                assert saw_pv
+                assert !saw_pout
+                saw_psel = true
+            }
+            if line.contains(".param .u64 p_out,") {
+                assert saw_psel
+                assert !saw_pnq
+                saw_pout = true
+            }
+            if line.contains(".param .u32 p_nq,") {
+                assert saw_pout
+                assert !saw_pnkv
+                saw_pnq = true
+            }
+            if line.contains(".param .u32 p_nkv,") {
+                assert saw_pnq
+                assert !saw_pnsel
+                saw_pnkv = true
+            }
+            if line.contains(".param .u32 p_nsel,") {
+                assert saw_pnkv
+                assert !saw_pnh
+                saw_pnsel = true
+            }
+            if line.contains(".param .u32 p_nh,") {
+                assert saw_pnsel
+                assert !saw_pnhkv
+                saw_pnh = true
+            }
+            if line.contains(".param .u32 p_nhkv,") {
+                assert saw_pnh
+                assert !saw_phd
+                saw_pnhkv = true
+            }
+            if line.contains(".param .u32 p_hd,") {
+                assert saw_pnhkv
+                assert !saw_pscale
+                saw_phd = true
+            }
+            if line.contains(".param .f32 p_scale") {
+                assert saw_phd
+                saw_pscale = true
+            }
+            if line.contains(".shared .align 4 .f32 qsa_qsh[1024];") {
+                saw_qsh = true
+            }
+            if line.contains(".shared .align 4 .f32 qsa_ash[1024];") {
+                saw_ash = true
+            }
+            if line.contains("ld.shared.f32") {
+                saw_ldsh = true
+            }
+            if line.contains("st.shared.f32") {
+                saw_stsh = true
+            }
+            if line.contains("div.u32") {
+                saw_div32 = true
+            }
+            if line.contains("rem.u32") {
+                saw_rem = true
+            }
+            if line.contains("mul.wide.u32") {
+                saw_wide = true
+            }
+            if line.contains("shfl.sync.bfly.b32") {
+                saw_shfl = true
+                n_shfl += 1
+            }
+            if line.contains("max.f32") {
+                saw_max = true
+            }
+            if line.contains("ex2.approx.f32") {
+                saw_ex2 = true
+            }
+            if line.contains("0f3FB8AA3B") {
+                saw_log2e = true
+            }
+            if line.contains("mul.rn.f32") {
+                saw_mul = true
+            }
+            if line.contains("add.rn.f32") {
+                saw_add = true
+            }
+            if line.contains("sub.rn.f32") {
+                saw_sub = true
+            }
+            if line.contains("div.rn.f32") {
+                saw_div = true
+            }
+            if line.contains("ld.global.u32") {
+                saw_ldu = true
+            }
+            if line.contains("ld.global.f32") {
+                saw_ld = true
+            }
+            if line.contains("st.global.f32") {
+                saw_st = true
+            }
+            if line.contains("2147483647") {
+                saw_grid = true
+            }
+            if line.contains("4294967295") {
+                saw_out_limit = true
+            }
+            if line.contains("4611686018427387903") {
+                saw_span = true
+            }
+            if line.contains("1024") {
+                saw_hd_cap = true
+            }
+            if line.contains("QSA_Q_LOOP:") {
+                saw_qloop = true
+            }
+            if line.contains("QSA_S_LOOP:") {
+                saw_sloop = true
+            }
+            if line.contains("QSA_DOT_LOOP:") {
+                saw_dot = true
+            }
+            if line.contains("QSA_FIRST_LOOP:") {
+                saw_first = true
+            }
+            if line.contains("QSA_UPD_LOOP:") {
+                saw_upd = true
+            }
+            if line.contains("QSA_NEXT_S:") {
+                saw_next = true
+            }
+            if line.contains("QSA_ZERO_LOOP:") {
+                saw_zero = true
+            }
+            if line.contains("QSA_OUT_LOOP:") {
+                saw_out = true
+            }
+            if line.contains("QSA_DONE:") {
+                saw_done = true
+            }
+            assert !line.contains(".local")
+            assert !line.contains("mad.wide.u32")
+            assert !line.contains("fma")
+            assert !line.contains(".ftz")
+            assert !line.contains("bar.")
+            assert !line.contains("atom")
+            assert !line.contains("ctaid.y")
+            if line.trim() == "}" {
+                in_attn = false
+            }
+        }
+    }
+    assert !in_attn
+    assert saw_pq
+    assert saw_pk
+    assert saw_pv
+    assert saw_psel
+    assert saw_pout
+    assert saw_pnq
+    assert saw_pnkv
+    assert saw_pnsel
+    assert saw_pnh
+    assert saw_pnhkv
+    assert saw_phd
+    assert saw_pscale
+    assert n_param == 12
+    assert saw_qsh
+    assert saw_ash
+    assert saw_ldsh
+    assert saw_stsh
+    assert saw_div32
+    assert saw_rem
+    assert saw_wide
+    assert saw_shfl
+    assert n_shfl == 5
+    assert saw_max
+    assert saw_ex2
+    assert saw_log2e
+    assert saw_mul
+    assert saw_add
+    assert saw_sub
+    assert saw_div
+    assert saw_ldu
+    assert saw_ld
+    assert saw_st
+    assert saw_grid
+    assert saw_out_limit
+    assert saw_span
+    assert saw_hd_cap
+    assert saw_qloop
+    assert saw_sloop
+    assert saw_dot
+    assert saw_first
+    assert saw_upd
+    assert saw_next
+    assert saw_zero
+    assert saw_out
     assert saw_done
 }
 
