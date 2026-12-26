@@ -36,6 +36,42 @@ priv struct ExpertStage {
     valid: bool
 }
 
+@derive(Copy)
+priv struct ExpertLruSlot {
+    occupied: bool
+    layer: u32
+    expert_id: u32
+    recency: u64
+}
+
+priv struct ExpertCacheIndex {
+    capacity: u32
+    filled: u32
+    clock: u64
+    slots: Vec<ExpertLruSlot>
+    hits: u64
+    misses: u64
+    evictions: u64
+}
+
+@derive(Copy)
+priv struct ExpertCacheAccess {
+    slot: u32
+    hit: bool
+}
+
+priv struct ExpertCache {
+    dptr: u64
+    bytes: u64
+    capacity: u32
+    slot_total_bytes: u64
+    gate_slot_bytes: u64
+    up_slot_bytes: u64
+    down_slot_bytes: u64
+    index: ExpertCacheIndex
+    host: Vec<u8>
+}
+
 priv struct Qwen4Weights {
     header: ModelHeader
     token_embd: ResidentTensor
@@ -45,6 +81,7 @@ priv struct Qwen4Weights {
     layers: Vec<LayerWeights>
     ple_table: TensorMeta
     stage: ExpertStage
+    cache: ExpertCache
     resident_bytes: u64
     resident_count: u64
     device_bytes: u64
@@ -68,6 +105,8 @@ priv enum WeightsError {
 }
 
 priv const BUDGET_MARGIN: u64 = 268435456
+priv const CACHE_MAX_BYTES: u64 = 2147483648
+priv const CACHE_STATE_HEADROOM: u64 = 1073741824
 priv const GGML_F32: u32 = 0
 priv const GGML_Q5_1: u32 = 7
 priv const GGML_Q4_K: u32 = 12
@@ -841,6 +880,7 @@ priv fn plan_qwen4_weights(header: ModelHeader, cfg: Qwen4ExpConfig) -> Qwen4Wei
             staged_ids: [],
             valid: false,
         },
+        cache: empty_expert_cache(gate_slot, up_slot, down_slot, slot_sum),
         resident_bytes: resident_bytes,
         resident_count: resident_count,
         device_bytes: device_bytes,
@@ -860,6 +900,218 @@ priv fn expert_slot_offset(stage: ExpertStage, part: u32, slot: u32) -> u64 {
         return stage.down_base + slot.to_u64() * stage.down_slot_bytes
     }
     0
+}
+
+priv fn empty_lru_slot() -> ExpertLruSlot {
+    ExpertLruSlot {
+        occupied: false,
+        layer: 0,
+        expert_id: 0,
+        recency: 0,
+    }
+}
+
+priv fn empty_cache_index() -> ExpertCacheIndex {
+    ExpertCacheIndex {
+        capacity: 0,
+        filled: 0,
+        clock: 0,
+        slots: [],
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+    }
+}
+
+priv fn make_cache_index(capacity: u32) -> ExpertCacheIndex {
+    let slots: Vec<ExpertLruSlot> = []
+    for _ in 0..capacity.to_u64() {
+        slots.push(empty_lru_slot())
+    }
+    ExpertCacheIndex {
+        capacity: capacity,
+        filled: 0,
+        clock: 0,
+        slots: move slots,
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+    }
+}
+
+priv fn empty_expert_cache(gate_slot_bytes: u64, up_slot_bytes: u64, down_slot_bytes: u64, slot_total_bytes: u64) -> ExpertCache {
+    ExpertCache {
+        dptr: 0,
+        bytes: 0,
+        capacity: 0,
+        slot_total_bytes: slot_total_bytes,
+        gate_slot_bytes: gate_slot_bytes,
+        up_slot_bytes: up_slot_bytes,
+        down_slot_bytes: down_slot_bytes,
+        index: empty_cache_index(),
+        host: [],
+    }
+}
+
+priv fn cache_slot_bytes(capacity: u32, slot_total_bytes: u64) -> u64 fails { WeightsError } {
+    checked_mul(capacity.to_u64(), slot_total_bytes, "cache")?
+}
+
+priv fn cache_slot_offset(cache: ExpertCache, slot: u32) -> u64 fails { WeightsError } {
+    if slot >= cache.capacity {
+        fail .BadShape { name: "cache" }
+    }
+    checked_mul(slot.to_u64(), cache.slot_total_bytes, "cache")?
+}
+
+priv fn cache_part_offset(cache: ExpertCache, slot: u32, part: u32) -> u64 fails { WeightsError } {
+    let base = cache_slot_offset(cache, slot)?
+    if part == 0 {
+        return base
+    }
+    if part == 1 {
+        return checked_add(base, cache.gate_slot_bytes, "cache")?
+    }
+    if part == 2 {
+        let up = checked_add(cache.gate_slot_bytes, cache.up_slot_bytes, "cache")?
+        return checked_add(base, up, "cache")?
+    }
+    fail .BadShape { name: "cache" }
+}
+
+priv fn cache_part_bytes(cache: ExpertCache, part: u32) -> u64 {
+    if part == 0 {
+        return cache.gate_slot_bytes
+    }
+    if part == 1 {
+        return cache.up_slot_bytes
+    }
+    if part == 2 {
+        return cache.down_slot_bytes
+    }
+    0
+}
+
+priv fn expert_cache_slots(free_bytes: u64, reserved_bytes: u64, slot_total_bytes: u64, max_cache_bytes: u64) -> u32 {
+    if slot_total_bytes == 0 {
+        return 0
+    }
+    if free_bytes <= reserved_bytes {
+        return 0
+    }
+    let available = free_bytes - reserved_bytes
+    let capped = if available < max_cache_bytes {
+        available
+    } else {
+        max_cache_bytes
+    }
+    let slots = capped / slot_total_bytes
+    if slots > 4294967295 {
+        return 4294967295
+    }
+    slots.to_u32()
+}
+
+priv fn cache_reserved_bytes() -> u64 {
+    BUDGET_MARGIN + CACHE_STATE_HEADROOM
+}
+
+priv fn cache_find_slot(index: ExpertCacheIndex, layer: u32, expert_id: u32) -> Option<u32> {
+    for i in 0..index.slots.len() {
+        let slot = index.slots[i]
+        if slot.occupied && slot.layer == layer && slot.expert_id == expert_id {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn cache_touch(mut index: ExpertCacheIndex, slot: u32) {
+    if slot.to_u64() >= index.slots.len() {
+        return
+    }
+    index.clock = index.clock + 1
+    index.slots[slot.to_u64()].recency = index.clock
+}
+
+priv fn cache_lru_slot(index: ExpertCacheIndex) -> u32 {
+    let found = false
+    let best: u32 = 0
+    let best_recency: u64 = 0
+    for i in 0..index.slots.len() {
+        let slot = index.slots[i]
+        if !slot.occupied {
+            continue
+        }
+        if !found || slot.recency < best_recency {
+            found = true
+            best = i.to_u32()
+            best_recency = slot.recency
+        }
+    }
+    best
+}
+
+priv fn cache_empty_slot(index: ExpertCacheIndex) -> Option<u32> {
+    for i in 0..index.slots.len() {
+        if !index.slots[i].occupied {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn cache_access(mut index: ExpertCacheIndex, layer: u32, expert_id: u32) -> ExpertCacheAccess {
+    if index.capacity == 0 {
+        return ExpertCacheAccess { slot: 0, hit: false }
+    }
+    let .Some(found) = cache_find_slot(index, layer, expert_id) else {
+        index.misses = index.misses + 1
+        let assigned = 0
+        if index.filled < index.capacity {
+            let empty = cache_empty_slot(index)
+            if empty is .Some(slot) {
+                assigned = slot
+                index.filled = index.filled + 1
+            } else {
+                assigned = cache_lru_slot(index)
+                index.evictions = index.evictions + 1
+            }
+        } else {
+            index.evictions = index.evictions + 1
+            assigned = cache_lru_slot(index)
+        }
+        index.slots[assigned.to_u64()].occupied = true
+        index.slots[assigned.to_u64()].layer = layer
+        index.slots[assigned.to_u64()].expert_id = expert_id
+        cache_touch(mut index, assigned)
+        return ExpertCacheAccess { slot: assigned, hit: false }
+    }
+    index.hits = index.hits + 1
+    cache_touch(mut index, found)
+    ExpertCacheAccess { slot: found, hit: true }
+}
+
+priv fn cache_enabled(cache: ExpertCache) -> bool {
+    cache.capacity > 0 && cache.dptr != 0
+}
+
+priv fn host_store_cache_part(mut cache_host: Vec<u8>, cache: ExpertCache, slot: u32, part: u32, src: [u8]) fails { WeightsError } {
+    let dst = cache_part_offset(cache, slot, part)?
+    copy_into(mut cache_host, dst, src)?
+}
+
+priv fn host_copy_cache_part_to_stage(cache_host: [u8], cache: ExpertCache, slot: u32, part: u32, nbytes: u64, mut stage_host: Vec<u8>, stage: ExpertStage, stage_slot: u32) fails { WeightsError } {
+    let src_off = cache_part_offset(cache, slot, part)?
+    if src_off > cache_host.len() || nbytes > cache_host.len() - src_off {
+        fail .Load { source: LoadError.OutOfBounds }
+    }
+    let piece: Vec<u8> = []
+    for i in 0..nbytes {
+        piece.push(cache_host[src_off + i])
+    }
+    let dst = expert_slot_offset(stage, part, stage_slot)
+    copy_into(mut stage_host, dst, piece)?
 }
 
 priv fn check_stage_request(weights: Qwen4Weights, layer: u32, expert_ids: [u32]) fails { WeightsError } {
@@ -933,6 +1185,12 @@ priv fn free_qwen4_weights(session: Session, mut weights: Qwen4Weights) needs { 
     weights.stage.host.clear()
     weights.stage.staged_ids.clear()
     weights.stage.valid = false
+    free_dptr(session, weights.cache.dptr)
+    weights.cache.dptr = 0
+    weights.cache.bytes = 0
+    weights.cache.capacity = 0
+    weights.cache.host.clear()
+    weights.cache.index = empty_cache_index()
 }
 
 priv fn finish_upload(session: Session, dptr: u64, bytes: [u8]) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
@@ -1012,6 +1270,25 @@ priv fn load_qwen4_weights(session: Session, path: str, cfg: Qwen4ExpConfig) -> 
     }
     weights.stage.host = zero_bytes(weights.stage.bytes)
     weights.stage.valid = false
+    let after = mem_info(session) catch {
+        e => fail map_cuda(e)
+    }
+    let slots = expert_cache_slots(after.free_bytes, cache_reserved_bytes(), weights.cache.slot_total_bytes, CACHE_MAX_BYTES)
+    if slots > 0 {
+        let cache_bytes = cache_slot_bytes(slots, weights.cache.slot_total_bytes)?
+        let cache_ptr = mem_alloc(session, cache_bytes) catch {
+            e => fail map_cuda(e)
+        }
+        weights.cache.dptr = cache_ptr
+        weights.cache.bytes = cache_bytes
+        weights.cache.capacity = slots
+        weights.cache.index = make_cache_index(slots)
+        weights.cache.host = zero_bytes(weights.cache.slot_total_bytes)
+        memset_zero(session, cache_ptr, cache_bytes) catch {
+            e => fail map_cuda(e)
+        }
+        weights.device_bytes = checked_add(weights.device_bytes, cache_bytes, "device")?
+    }
     weights
 }
 
@@ -1027,15 +1304,75 @@ priv fn stage_part(fd: std.os.Fd, header: ModelHeader, expert: ExpertTensor, exp
     }
 }
 
+priv fn expert_part_tensor(layer: LayerWeights, part: u32) -> ExpertTensor {
+    if part == 0 {
+        return layer.gate_exps.clone()
+    }
+    if part == 1 {
+        return layer.up_exps.clone()
+    }
+    layer.down_exps.clone()
+}
+
+priv fn read_expert_part(fd: std.os.Fd, header: ModelHeader, expert: ExpertTensor, expert_id: u32) -> Vec<u8> needs { std.sys.Fs } fails { WeightsError } {
+    let offset = checked_mul(expert_id.to_u64(), expert.expert_stride, expert.meta.name)?
+    read_tensor_slice_from_fd(fd, header, expert.meta, offset, expert.expert_stride) catch {
+        e => fail map_load(e)
+    }
+}
+
+priv fn copy_cache_part_to_stage(session: Session, weights: Qwen4Weights, cache_slot: u32, part: u32, stage_slot: u32, nbytes: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+    let src = checked_add(weights.cache.dptr, cache_part_offset(weights.cache, cache_slot, part)?, "cache")?
+    let dst = checked_add(weights.stage.dptr, expert_slot_offset(weights.stage, part, stage_slot), "stage")?
+    memcpy_dtod(session, dst, src, nbytes) catch {
+        e => fail map_cuda(e)
+    }
+}
+
+priv fn fill_cache_part_from_disk(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: LayerWeights, expert_id: u32, cache_slot: u32, part: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+    let expert = expert_part_tensor(layer, part)
+    let bytes = read_expert_part(fd, weights.header, expert, expert_id)?
+    if bytes.len() > weights.cache.host.len() {
+        fail .BadShape { name: "cache" }
+    }
+    copy_into(mut weights.cache.host, 0, bytes)?
+    let piece = weights.cache.host.slice(0, bytes.len())
+    let dst = checked_add(weights.cache.dptr, cache_part_offset(weights.cache, cache_slot, part)?, "cache")?
+    memcpy_htod(session, dst, piece) catch {
+        e => fail map_cuda(e)
+    }
+}
+
+priv fn stage_layer_experts_cached(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, expert_ids: [u32]) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+    let layer_w = weights.layers[layer.to_u64()].clone()
+    for s in 0..expert_ids.len() {
+        let id = expert_ids[s]
+        let accessed = cache_access(mut weights.cache.index, layer, id)
+        let slot = accessed.slot
+        if !accessed.hit {
+            fill_cache_part_from_disk(session, mut weights, fd, layer_w, id, slot, 0)?
+            fill_cache_part_from_disk(session, mut weights, fd, layer_w, id, slot, 1)?
+            fill_cache_part_from_disk(session, mut weights, fd, layer_w, id, slot, 2)?
+        }
+        copy_cache_part_to_stage(session, weights, slot, 0, s.to_u32(), layer_w.gate_exps.expert_stride)?
+        copy_cache_part_to_stage(session, weights, slot, 1, s.to_u32(), layer_w.up_exps.expert_stride)?
+        copy_cache_part_to_stage(session, weights, slot, 2, s.to_u32(), layer_w.down_exps.expert_stride)?
+    }
+}
+
 priv fn stage_layer_experts(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, expert_ids: [u32]) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
     check_stage_request(weights, layer, expert_ids)?
     weights.stage.valid = false
-    let layer_w = weights.layers[layer.to_u64()].clone()
-    stage_part(fd, weights.header, layer_w.gate_exps, expert_ids, weights.stage.gate_slot_bytes, weights.stage.gate_base, mut weights.stage.host)?
-    stage_part(fd, weights.header, layer_w.up_exps, expert_ids, weights.stage.up_slot_bytes, weights.stage.up_base, mut weights.stage.host)?
-    stage_part(fd, weights.header, layer_w.down_exps, expert_ids, weights.stage.down_slot_bytes, weights.stage.down_base, mut weights.stage.host)?
-    memcpy_htod(session, weights.stage.dptr, weights.stage.host) catch {
-        e => fail map_cuda(e)
+    if cache_enabled(weights.cache) {
+        stage_layer_experts_cached(session, mut weights, fd, layer, expert_ids)?
+    } else {
+        let layer_w = weights.layers[layer.to_u64()].clone()
+        stage_part(fd, weights.header, layer_w.gate_exps, expert_ids, weights.stage.gate_slot_bytes, weights.stage.gate_base, mut weights.stage.host)?
+        stage_part(fd, weights.header, layer_w.up_exps, expert_ids, weights.stage.up_slot_bytes, weights.stage.up_base, mut weights.stage.host)?
+        stage_part(fd, weights.header, layer_w.down_exps, expert_ids, weights.stage.down_slot_bytes, weights.stage.down_base, mut weights.stage.host)?
+        memcpy_htod(session, weights.stage.dptr, weights.stage.host) catch {
+            e => fail map_cuda(e)
+        }
     }
     let ids: Vec<u32> = []
     for id in expert_ids {
