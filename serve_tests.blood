@@ -127,6 +127,16 @@ priv fn serve_chat_dispatch(body: str) -> HttpResponse {
     dispatch_serve_chat_stub(serve_req_body("POST", "/v1/chat/completions", body), serve_chat_host(), 1, 0, serve_stub_result("hello", 4, 1, .StopToken))
 }
 
+priv fn serve_repeat_a(n: u64) -> str {
+    let out = std.text.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push("a")
+        i += 1
+    }
+    out
+}
+
 test "serve defaults bind loopback 8081 with thinking medium" {
     let cli = serve_cli_of(["serve", "model.gguf"])
     assert cli.model_path == "model.gguf"
@@ -322,6 +332,18 @@ test "chat request rejects malformed JSON missing messages and invalid types" {
     let typed = serve_chat_dispatch("{\"messages\":[{\"role\":\"user\",\"content\":1}]}")
     assert typed.status == 400
     assert serve_body(typed).contains("invalid_request_error")
+}
+
+test "chat request rejects a single message longer than the char bound" {
+    let content = serve_repeat_a(SERVE_MAX_MESSAGE_CHARS + 1)
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"messages\":[{\"role\":\"user\",\"content\":\"")
+    body.push_str(content)
+    body.push_str("\"}]}")
+    let resp = serve_chat_dispatch(serve_json_text(move body))
+    assert resp.status == 400
+    assert serve_header(resp, "Content-Type") is .Some(v) && v == "application/json"
+    assert serve_body(resp) == "{\"error\":{\"message\":\"messages too large\",\"type\":\"invalid_request_error\",\"code\":400}}"
 }
 
 test "POST chat completions stream true returns 501" {

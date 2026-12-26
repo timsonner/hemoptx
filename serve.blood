@@ -505,7 +505,7 @@ priv fn parse_chat_completions_request(body: [u8], max_ctx: u32, default_thinkin
             NotFound => fail .Invalid { message: "invalid messages" },
         }
         let msg = parse_chat_message(item)?
-        if total_chars > SERVE_MAX_MESSAGE_CHARS - msg.content.len() {
+        if msg.content.len() > SERVE_MAX_MESSAGE_CHARS || total_chars > SERVE_MAX_MESSAGE_CHARS - msg.content.len() {
             fail .Invalid { message: "messages too large" }
         }
         total_chars += msg.content.len()
