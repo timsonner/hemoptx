@@ -3275,6 +3275,56 @@ pub fn launch_scale_f32(s: Session, func: u64, d_x: u64, d_out: u64, n: u32, sca
     let _ = launched
 }
 
+priv fn free_add_f32_slots(p_a: u64, p_b: u64, p_out: u64, p_n: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_a)
+    free_ptr(p_b)
+    free_ptr(p_out)
+    free_ptr(p_n)
+}
+
+pub fn launch_add_f32(s: Session, func: u64, d_a: u64, d_b: u64, d_out: u64, n: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if n == 0 {
+        return
+    }
+    let api = load_api(s.lib)?
+    let p_a: u64 = 0
+    let p_b: u64 = 0
+    let p_out: u64 = 0
+    let p_n: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_a = slot_u64()?
+        p_b = slot_u64()?
+        p_out = slot_u64()?
+        p_n = slot_i32()?
+        write_u64(p_a, d_a)
+        write_u64(p_b, d_b)
+        write_u64(p_out, d_out)
+        std.ffi.MutPtr.from_raw<u32>(p_n).write(n)
+        params = malloc_bytes(32)?
+        write_u64(params, p_a)
+        write_u64(params + 8, p_b)
+        write_u64(params + 16, p_out)
+        write_u64(params + 24, p_n)
+        let block: u32 = 256
+        let grid = ((n - 1) / block) + 1
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_add_f32_slots(p_a, p_b, p_out, p_n, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_add_f32_slots(p_a, p_b, p_out, p_n, params)
+    let _ = launched
+}
+
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?
