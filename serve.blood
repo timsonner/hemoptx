@@ -11,10 +11,45 @@ priv struct ServeConfig {
     limits: HttpLimits
 }
 
+@derive(Eq, Show)
+priv struct ChatCompletionsRequest {
+    model: Option<str>
+    messages: Vec<ChatMessage>
+    stream: bool
+    temperature: Option<f32>
+    top_p: Option<f32>
+    top_k: Option<i32>
+    repeat_penalty: f32
+    max_tokens: u32
+    stop: Vec<str>
+    seed: u64
+    thinking: ThinkingLevel
+}
+
+priv struct ChatHost {
+    model_id: str
+    max_ctx: u32
+    default_thinking: ThinkingLevel
+    sampling_defaults: SamplingDefaults
+    index: TokenizerIndex
+}
+
+@derive(Eq, Show)
+priv enum ChatRequestError {
+    BadJson
+    Invalid { message: str }
+}
+
 priv const SERVE_DEFAULT_HOST: str = "127.0.0.1"
 priv const SERVE_DEFAULT_PORT: u16 = 8081
 priv const SERVE_DEFAULT_MAX_CTX: u32 = 4096
 priv const SERVE_FALLBACK_MODEL_ID: str = "hemoptx"
+priv const SERVE_DEFAULT_MAX_TOKENS: u32 = 256
+priv const SERVE_DEFAULT_SEED: u64 = 42
+priv const SERVE_MAX_MESSAGES: u64 = 256
+priv const SERVE_MAX_MESSAGE_CHARS: u64 = 1048576
+priv const SERVE_MAX_STOPS: u64 = 16
+priv const SERVE_MAX_STOP_CHARS: u64 = 4096
 
 priv fn serve_substr(text: str, from: u64, to: u64) -> str {
     if from >= to || from >= text.len() {
@@ -194,7 +229,546 @@ priv fn serve_routes() -> Vec<Route> {
     let routes: Vec<Route> = []
     routes.push(Route { method: "GET", path: "/health" })
     routes.push(Route { method: "GET", path: "/v1/models" })
+    routes.push(Route { method: "POST", path: "/v1/chat/completions" })
     routes
+}
+
+priv fn json_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !obj.is_object() {
+        return .None
+    }
+    try {
+        .Some(obj.get(key)?)
+    } catch {
+        NotFound => .None,
+    }
+}
+
+priv fn json_number_f32(v: std.json.Value) -> Option<f32> {
+    if v.as_f64() is .Some(n) {
+        let f = n.to_f32()
+        if std.f32.is_finite(f) {
+            return .Some(f)
+        }
+    }
+    .None
+}
+
+priv fn json_whole_u64(v: std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(n) {
+        return .Some(n)
+    }
+    if v.as_i64() is .Some(n) {
+        if n >= 0 {
+            return .Some(n.to_u64())
+        }
+        return .None
+    }
+    if v.as_f64() is .Some(n) {
+        if std.f64.is_finite(n) && n >= 0.0 {
+            let whole = n.to_u64()
+            if whole.to_f64() == n {
+                return .Some(whole)
+            }
+        }
+    }
+    .None
+}
+
+priv fn json_whole_i64(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(n) {
+        return .Some(n)
+    }
+    if v.as_u64() is .Some(n) {
+        if n <= 9223372036854775807 {
+            return .Some(n.to_i64())
+        }
+        return .None
+    }
+    if v.as_f64() is .Some(n) {
+        if std.f64.is_finite(n) {
+            let whole = n.to_i64()
+            if whole.to_f64() == n {
+                return .Some(whole)
+            }
+        }
+    }
+    .None
+}
+
+priv fn serve_parse_thinking(s: str) -> ThinkingLevel fails { ChatRequestError } {
+    let key = std.text.ascii_lower_str(s)
+    if key == "none" || key == "off" {
+        return .Off
+    }
+    if key == "low" {
+        return .Low
+    }
+    if key == "medium" {
+        return .Medium
+    }
+    if key == "high" {
+        return .High
+    }
+    if key == "xhigh" {
+        return .XHigh
+    }
+    fail .Invalid { message: "invalid reasoning_effort" }
+}
+
+priv fn parse_message_content(v: std.json.Value) -> str fails { ChatRequestError } {
+    if v.is_null() {
+        return ""
+    }
+    if v.as_str() is .Some(text) {
+        return text
+    }
+    if v.is_array() {
+        let out = ""
+        for i in 0..v.len() {
+            let part = v.at(i) catch {
+                NotFound => fail .Invalid { message: "invalid messages" },
+            }
+            if !part.is_object() {
+                fail .Invalid { message: "invalid messages" }
+            }
+            if json_get(part, "type") is .Some(kind) {
+                if kind.as_str() is .Some(name) {
+                    if name == "text" {
+                        if json_get(part, "text") is .Some(text_val) {
+                            if text_val.as_str() is .Some(text) {
+                                out.push(text)
+                            } else {
+                                fail .Invalid { message: "invalid messages" }
+                            }
+                        } else {
+                            fail .Invalid { message: "invalid messages" }
+                        }
+                    }
+                } else {
+                    fail .Invalid { message: "invalid messages" }
+                }
+            }
+        }
+        return out
+    }
+    fail .Invalid { message: "invalid messages" }
+}
+
+priv fn parse_chat_message(v: std.json.Value) -> ChatMessage fails { ChatRequestError } {
+    if !v.is_object() {
+        fail .Invalid { message: "invalid messages" }
+    }
+    let .Some(role_val) = json_get(v, "role") else {
+        fail .Invalid { message: "invalid messages" }
+    }
+    let .Some(role) = role_val.as_str() else {
+        fail .Invalid { message: "invalid messages" }
+    }
+    if role.len() == 0 {
+        fail .Invalid { message: "invalid messages" }
+    }
+    let content = if json_get(v, "content") is .Some(content_val) {
+        parse_message_content(content_val)?
+    } else {
+        ""
+    }
+    ChatMessage {
+        role: role,
+        content: content,
+        reasoning_content: .None,
+        tool_calls: [],
+        tool_call_id: .None,
+        name: .None,
+    }
+}
+
+priv fn parse_stop_field(v: std.json.Value) -> Vec<str> fails { ChatRequestError } {
+    let stops: Vec<str> = []
+    if v.as_str() is .Some(text) {
+        if text.len() > SERVE_MAX_STOP_CHARS {
+            fail .Invalid { message: "invalid stop" }
+        }
+        stops.push(text)
+        return stops
+    }
+    if !v.is_array() {
+        fail .Invalid { message: "invalid stop" }
+    }
+    if v.len() > SERVE_MAX_STOPS {
+        fail .Invalid { message: "invalid stop" }
+    }
+    for i in 0..v.len() {
+        let item = v.at(i) catch {
+            NotFound => fail .Invalid { message: "invalid stop" },
+        }
+        let .Some(text) = item.as_str() else {
+            fail .Invalid { message: "invalid stop" }
+        }
+        if text.len() > SERVE_MAX_STOP_CHARS {
+            fail .Invalid { message: "invalid stop" }
+        }
+        stops.push(text)
+    }
+    stops
+}
+
+priv fn default_chat_max_tokens(max_ctx: u32) -> u32 {
+    if SERVE_DEFAULT_MAX_TOKENS < max_ctx {
+        SERVE_DEFAULT_MAX_TOKENS
+    } else {
+        max_ctx
+    }
+}
+
+priv fn clamp_chat_max_tokens(n: u64, max_ctx: u32) -> u32 fails { ChatRequestError } {
+    if n == 0 {
+        fail .Invalid { message: "invalid max_tokens" }
+    }
+    if n > max_ctx.to_u64() {
+        return max_ctx
+    }
+    n.to_u32()
+}
+
+priv fn parse_optional_max_tokens(obj: std.json.Value, max_ctx: u32) -> u32 fails { ChatRequestError } {
+    if json_get(obj, "max_completion_tokens") is .Some(v) {
+        let .Some(n) = json_whole_u64(v) else {
+            fail .Invalid { message: "invalid max_completion_tokens" }
+        }
+        return clamp_chat_max_tokens(n, max_ctx)?
+    }
+    if json_get(obj, "max_tokens") is .Some(v) {
+        let .Some(n) = json_whole_u64(v) else {
+            fail .Invalid { message: "invalid max_tokens" }
+        }
+        return clamp_chat_max_tokens(n, max_ctx)?
+    }
+    default_chat_max_tokens(max_ctx)
+}
+
+priv fn parse_chat_template_kwargs(v: std.json.Value, mut thinking: ThinkingLevel, default_thinking: ThinkingLevel) -> ThinkingLevel fails { ChatRequestError } {
+    if v.is_null() {
+        return thinking
+    }
+    if !v.is_object() {
+        fail .Invalid { message: "invalid chat_template_kwargs" }
+    }
+    if json_get(v, "enable_thinking") is .Some(flag) {
+        let .Some(on) = flag.as_bool() else {
+            fail .Invalid { message: "invalid chat_template_kwargs" }
+        }
+        if on {
+            if thinking == ThinkingLevel.Off {
+                thinking = if default_thinking == ThinkingLevel.Off {
+                    .Medium
+                } else {
+                    default_thinking
+                }
+            }
+        } else {
+            thinking = .Off
+        }
+    }
+    if json_get(v, "thinking_level") is .Some(level) {
+        let .Some(text) = level.as_str() else {
+            fail .Invalid { message: "invalid chat_template_kwargs" }
+        }
+        thinking = serve_parse_thinking(text)?
+    }
+    thinking
+}
+
+priv fn parse_chat_completions_request(body: [u8], max_ctx: u32, default_thinking: ThinkingLevel) -> ChatCompletionsRequest fails { ChatRequestError } {
+    let parsed = std.json.Value.parse_bytes(body) catch {
+        std.json.Bad { .. } => fail .BadJson,
+    }
+    if !parsed.is_object() {
+        fail .BadJson
+    }
+    let .Some(messages_val) = json_get(parsed, "messages") else {
+        fail .Invalid { message: "messages is required" }
+    }
+    if !messages_val.is_array() {
+        fail .Invalid { message: "messages must be a non-empty array" }
+    }
+    if messages_val.len() == 0 {
+        fail .Invalid { message: "messages must be a non-empty array" }
+    }
+    if messages_val.len() > SERVE_MAX_MESSAGES {
+        fail .Invalid { message: "too many messages" }
+    }
+    let messages: Vec<ChatMessage> = []
+    let total_chars: u64 = 0
+    for i in 0..messages_val.len() {
+        let item = messages_val.at(i) catch {
+            NotFound => fail .Invalid { message: "invalid messages" },
+        }
+        let msg = parse_chat_message(item)?
+        if total_chars > SERVE_MAX_MESSAGE_CHARS - msg.content.len() {
+            fail .Invalid { message: "messages too large" }
+        }
+        total_chars += msg.content.len()
+        messages.push(msg)
+    }
+    let model: Option<str> = if json_get(parsed, "model") is .Some(model_val) {
+        let .Some(text) = model_val.as_str() else {
+            fail .Invalid { message: "invalid model" }
+        }
+        if text.len() == 0 {
+            .None
+        } else {
+            .Some(text)
+        }
+    } else {
+        .None
+    }
+    let stream = if json_get(parsed, "stream") is .Some(stream_val) {
+        let .Some(flag) = stream_val.as_bool() else {
+            fail .Invalid { message: "invalid stream" }
+        }
+        flag
+    } else {
+        false
+    }
+    let temperature: Option<f32> = if json_get(parsed, "temperature") is .Some(temp_val) {
+        let .Some(temp) = json_number_f32(temp_val) else {
+            fail .Invalid { message: "invalid temperature" }
+        }
+        if temp < 0.0 {
+            fail .Invalid { message: "invalid temperature" }
+        }
+        .Some(temp)
+    } else {
+        .None
+    }
+    let top_p: Option<f32> = if json_get(parsed, "top_p") is .Some(p_val) {
+        let .Some(p) = json_number_f32(p_val) else {
+            fail .Invalid { message: "invalid top_p" }
+        }
+        if p <= 0.0 || p > 1.0 {
+            fail .Invalid { message: "invalid top_p" }
+        }
+        .Some(p)
+    } else {
+        .None
+    }
+    let top_k: Option<i32> = if json_get(parsed, "top_k") is .Some(k_val) {
+        let .Some(k) = json_whole_i64(k_val) else {
+            fail .Invalid { message: "invalid top_k" }
+        }
+        if k < 0 || k > 2147483647 {
+            fail .Invalid { message: "invalid top_k" }
+        }
+        .Some(k.to_i32())
+    } else {
+        .None
+    }
+    let repeat_penalty = 1.0
+    if json_get(parsed, "repeat_penalty") is .Some(rp_val) {
+        let .Some(rp) = json_number_f32(rp_val) else {
+            fail .Invalid { message: "invalid repeat_penalty" }
+        }
+        if rp <= 0.0 {
+            fail .Invalid { message: "invalid repeat_penalty" }
+        }
+        repeat_penalty = rp
+    }
+    if json_get(parsed, "repetition_penalty") is .Some(rp_val) {
+        let .Some(rp) = json_number_f32(rp_val) else {
+            fail .Invalid { message: "invalid repetition_penalty" }
+        }
+        if rp <= 0.0 {
+            fail .Invalid { message: "invalid repetition_penalty" }
+        }
+        repeat_penalty = rp
+    }
+    let max_tokens = parse_optional_max_tokens(parsed, max_ctx)?
+    let stop: Vec<str> = if json_get(parsed, "stop") is .Some(stop_val) {
+        parse_stop_field(stop_val)?
+    } else {
+        []
+    }
+    let seed = if json_get(parsed, "seed") is .Some(seed_val) {
+        let .Some(n) = json_whole_u64(seed_val) else {
+            fail .Invalid { message: "invalid seed" }
+        }
+        n
+    } else {
+        SERVE_DEFAULT_SEED
+    }
+    let thinking = default_thinking
+    if json_get(parsed, "reasoning_effort") is .Some(effort_val) {
+        let .Some(text) = effort_val.as_str() else {
+            fail .Invalid { message: "invalid reasoning_effort" }
+        }
+        thinking = serve_parse_thinking(text)?
+    }
+    if json_get(parsed, "chat_template_kwargs") is .Some(kwargs) {
+        thinking = parse_chat_template_kwargs(kwargs, mut thinking, default_thinking)?
+    }
+    ChatCompletionsRequest {
+        model: model,
+        messages: messages,
+        stream: stream,
+        temperature: temperature,
+        top_p: top_p,
+        top_k: top_k,
+        repeat_penalty: repeat_penalty,
+        max_tokens: max_tokens,
+        stop: stop,
+        seed: seed,
+        thinking: thinking,
+    }
+}
+
+priv fn catch_parse_chat_request(body: str) -> bool {
+    try {
+        let _ = parse_chat_completions_request(std.bytes.of_str(body), 4096, .Medium)?
+        false
+    } catch {
+        ChatRequestError.BadJson => true,
+        ChatRequestError.Invalid { message: _ } => true,
+    }
+}
+
+priv fn openai_finish_reason(reason: FinishReason) -> str {
+    match reason {
+        .StopToken => "stop",
+        .StopString => "stop",
+        .Length => "length",
+        .ContextFull => "length",
+        .Cancelled => "stop",
+    }
+}
+
+priv fn chat_completion_json(id_seq: u64, created: u64, model_id: str, content: str, finish_reason: str, prompt_tokens: u32, completion_tokens: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":\"chatcmpl-")
+    out.push_u64(id_seq)
+    out.push_str("\",\"object\":\"chat.completion\",\"created\":")
+    out.push_u64(created)
+    out.push_str(",\"model\":")
+    json_escape_into(mut out, model_id)
+    out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+    json_escape_into(mut out, content)
+    out.push_str("},\"finish_reason\":")
+    json_escape_into(mut out, finish_reason)
+    out.push_str("}],\"usage\":{\"prompt_tokens\":")
+    out.push_u64(prompt_tokens.to_u64())
+    out.push_str(",\"completion_tokens\":")
+    out.push_u64(completion_tokens.to_u64())
+    out.push_str(",\"total_tokens\":")
+    out.push_u64(prompt_tokens.to_u64() + completion_tokens.to_u64())
+    out.push_str("}}")
+    serve_json_text(move out)
+}
+
+priv fn response_status_error(status: u16, reason: str, err_type: str, message: str) -> HttpResponse {
+    let headers: Vec<HttpHeader> = []
+    push_header(mut headers, "Content-Type", "application/json")
+    HttpResponse {
+        status: status,
+        reason: reason.clone(),
+        headers: headers,
+        body: error_json_body(status, err_type, message),
+    }
+}
+
+priv fn chat_request_error_response(err: ChatRequestError) -> HttpResponse {
+    match err {
+        .BadJson => response_error(400, "invalid_request_error", "malformed JSON"),
+        .Invalid { message } => response_error(400, "invalid_request_error", message),
+    }
+}
+
+priv fn encode_serve_chat_prompt(index: TokenizerIndex, messages: [ChatMessage], thinking: ThinkingLevel) -> Vec<u32> fails { ChatTemplateError } {
+    encode_chat_turn(index, messages, thinking)?
+}
+
+priv fn chat_decode_config(host: ChatHost, req: ChatCompletionsRequest) -> DecodeConfig fails { ChatRequestError } {
+    let sample_params = resolve_sample_params(req.temperature, req.top_k, req.top_p, false, req.repeat_penalty, 64, host.sampling_defaults) catch {
+        CliError.BadArgs { message: _ } => fail .Invalid { message: "invalid sampling parameters" },
+    }
+    decode_config_of(req.max_tokens, host.max_ctx, sample_params, req.seed, stop_token_ids_of(host.index), copy_stop_strings(req.stop))
+}
+
+priv enum ChatPrep {
+    Done { resp: HttpResponse }
+    Ready { prompt_ids: Vec<u32>, decode_cfg: DecodeConfig }
+}
+
+priv fn chat_template_error_response(err: ChatTemplateError) -> HttpResponse {
+    match err {
+        .Lex { message: _ } => response_error(500, "server_error", "chat template failed"),
+        .Parse { message: _ } => response_error(500, "server_error", "chat template failed"),
+        .Eval { message: _ } => response_error(500, "server_error", "chat template failed"),
+        .TemplateException { message: _ } => response_error(500, "server_error", "chat template failed"),
+        .EvalLimit => response_error(500, "server_error", "chat template failed"),
+        .Tokenize => response_error(400, "invalid_request_error", "failed to tokenize messages"),
+    }
+}
+
+priv fn decode_error_response(err: DecodeError) -> HttpResponse {
+    match err {
+        .EmptyPrompt => response_error(400, "invalid_request_error", "empty prompt"),
+        .InvalidConfig => response_error(500, "server_error", "decode failed"),
+        .ContextTooSmall => response_error(400, "invalid_request_error", "prompt exceeds max_ctx"),
+        .Forward { err: _ } => response_error(500, "server_error", "decode failed"),
+        .Sample { err: _ } => response_error(500, "server_error", "decode failed"),
+        .Tokenizer { err: _ } => response_error(500, "server_error", "decode failed"),
+        .StepperFailed { message: _ } => response_error(500, "server_error", "decode failed"),
+    }
+}
+
+priv fn prepare_chat_completions(req: HttpRequest, host: ChatHost) -> ChatPrep {
+    let parsed = try {
+        parse_chat_completions_request(req.body, host.max_ctx, host.default_thinking)?
+    } catch {
+        e => {
+            return .Done { resp: chat_request_error_response(e) }
+        }
+    }
+    if parsed.stream {
+        return .Done { resp: response_status_error(501, "Not Implemented", "invalid_request_error", "SSE streaming is not enabled yet") }
+    }
+    let prompt_ids = try {
+        encode_serve_chat_prompt(host.index, parsed.messages, parsed.thinking)?
+    } catch {
+        e => {
+            return .Done { resp: chat_template_error_response(e) }
+        }
+    }
+    if prompt_ids.len() == 0 {
+        return .Done { resp: response_error(400, "invalid_request_error", "empty prompt") }
+    }
+    if prompt_ids.len() > host.max_ctx.to_u64() {
+        return .Done { resp: response_error(400, "invalid_request_error", "prompt exceeds max_ctx") }
+    }
+    let decode_cfg = try {
+        chat_decode_config(host, parsed)?
+    } catch {
+        e => {
+            return .Done { resp: chat_request_error_response(e) }
+        }
+    }
+    .Ready { prompt_ids: prompt_ids, decode_cfg: decode_cfg }
+}
+
+priv fn finish_chat_completions(seq: u64, created: u64, model_id: str, prompt_ids: [u32], result: DecodeResult) -> HttpResponse {
+    let prompt_tokens = if result.prompt_tokens == 0 {
+        prompt_ids.len().to_u32()
+    } else {
+        result.prompt_tokens
+    }
+    response_json(200, chat_completion_json(seq, created, model_id, result.text, openai_finish_reason(result.finish_reason), prompt_tokens, result.generated_tokens))
+}
+
+priv fn complete_chat_stub(req: HttpRequest, host: ChatHost, seq: u64, created: u64, result: DecodeResult) -> HttpResponse {
+    match prepare_chat_completions(req, host) {
+        .Done { resp } => resp,
+        .Ready { prompt_ids, decode_cfg: _ } => finish_chat_completions(seq, created, host.model_id, prompt_ids, result),
+    }
 }
 
 priv fn dispatch_serve_request(req: HttpRequest, model_id: str) -> HttpResponse {
@@ -202,8 +776,26 @@ priv fn dispatch_serve_request(req: HttpRequest, model_id: str) -> HttpResponse 
         .Found { index } => {
             if index == 0 {
                 response_json(200, health_json(model_id))
-            } else {
+            } else if index == 1 {
                 response_json(200, models_json(model_id))
+            } else {
+                response_error(500, "server_error", "chat completions require a loaded model")
+            }
+        },
+        .MethodNotAllowed => response_error(405, "invalid_request_error", "method not allowed"),
+        .NotFound => response_error(404, "invalid_request_error", "unknown path"),
+    }
+}
+
+priv fn dispatch_serve_chat_stub(req: HttpRequest, host: ChatHost, seq: u64, created: u64, result: DecodeResult) -> HttpResponse {
+    match route_request(serve_routes(), req) {
+        .Found { index } => {
+            if index == 0 {
+                response_json(200, health_json(host.model_id))
+            } else if index == 1 {
+                response_json(200, models_json(host.model_id))
+            } else {
+                complete_chat_stub(req, host, seq, created, result)
             }
         },
         .MethodNotAllowed => response_error(405, "invalid_request_error", "method not allowed"),
@@ -216,50 +808,119 @@ priv fn write_serve_parse_error(conn: std.os.Fd, err: HttpParseError, limits: Ht
     write_http_response(conn, response_error(status, "invalid_request_error", "bad request"), limits)?
 }
 
-priv fn serve_one_dispatch(listener: HttpListener, model_id: str) needs { std.os.Libc } fails { HttpIoError } {
-    let conn = accept_one(listener)?
-    defer close_http_conn(move conn)
-    let req = try {
-        read_http_request(conn, listener.limits)?
+priv fn read_serve_request(conn: std.os.Fd, limits: HttpLimits) -> Option<HttpRequest> needs { std.os.Libc } fails { HttpIoError } {
+    try {
+        .Some(read_http_request(conn, limits)?)
     } catch {
-        HttpParseError.UnexpectedEof => return,
+        HttpParseError.UnexpectedEof => .None,
         HttpParseError.BadRequest => {
-            write_serve_parse_error(conn, .BadRequest, listener.limits)?
-            return
+            write_serve_parse_error(conn, .BadRequest, limits)?
+            .None
         },
         HttpParseError.PayloadTooLarge => {
-            write_serve_parse_error(conn, .PayloadTooLarge, listener.limits)?
-            return
+            write_serve_parse_error(conn, .PayloadTooLarge, limits)?
+            .None
         },
         HttpParseError.HeadersTooLarge => {
-            write_serve_parse_error(conn, .HeadersTooLarge, listener.limits)?
-            return
+            write_serve_parse_error(conn, .HeadersTooLarge, limits)?
+            .None
         },
         HttpParseError.LengthRequired => {
-            write_serve_parse_error(conn, .LengthRequired, listener.limits)?
-            return
+            write_serve_parse_error(conn, .LengthRequired, limits)?
+            .None
         },
         HttpParseError.UnsupportedVersion => {
-            write_serve_parse_error(conn, .UnsupportedVersion, listener.limits)?
-            return
+            write_serve_parse_error(conn, .UnsupportedVersion, limits)?
+            .None
         },
         HttpParseError.MalformedChunked => {
-            write_serve_parse_error(conn, .MalformedChunked, listener.limits)?
-            return
+            write_serve_parse_error(conn, .MalformedChunked, limits)?
+            .None
         },
-        HttpIoError.Timeout => return,
-        HttpIoError.Closed => return,
-        HttpIoError.Read => return,
+        HttpIoError.Timeout => .None,
+        HttpIoError.Closed => .None,
+        HttpIoError.Read => .None,
         HttpIoError.Write => fail .Write,
         HttpIoError.Bind => fail .Bind,
         HttpIoError.Accept => fail .Accept,
     }
+}
+
+priv fn serve_one_dispatch(listener: HttpListener, model_id: str) needs { std.os.Libc } fails { HttpIoError } {
+    let conn = accept_one(listener)?
+    defer close_http_conn(move conn)
+    let .Some(req) = read_serve_request(conn, listener.limits)? else {
+        return
+    }
     write_http_response(conn, dispatch_serve_request(req, model_id), listener.limits)?
 }
 
-priv fn serve_loop_continue(listener: HttpListener, model_id: str) -> bool needs { std.os.Libc } {
+priv fn serve_one_chat_stub(listener: HttpListener, host: ChatHost, seq: u64, result: DecodeResult) needs { std.os.Libc } fails { HttpIoError } {
+    let conn = accept_one(listener)?
+    defer close_http_conn(move conn)
+    let .Some(req) = read_serve_request(conn, listener.limits)? else {
+        return
+    }
+    write_http_response(conn, dispatch_serve_chat_stub(req, host, seq, 0, result), listener.limits)?
+}
+
+priv fn serve_reset_state(session: Session, mut state: Qwen4State) -> bool needs { std.mem.Arena, Dyn, std.Unsafe, Driver } {
     try {
-        serve_one_dispatch(listener, model_id)?
+        reset_qwen4_state(session, mut state)?
+        true
+    } catch {
+        StateError.Cuda { source: _ } => false,
+        StateError.ZeroDim { what: _ } => false,
+        StateError.TooLarge { what: _ } => false,
+        StateError.ContextTooLong { max_ctx: _, context_length: _ } => false,
+        StateError.TokensExceedCtx { max_tokens: _, max_ctx: _ } => false,
+        StateError.LogitRowsExceedTokens { n_logit_rows: _, max_tokens: _ } => false,
+        StateError.UnsupportedConvKernel { kernel: _ } => false,
+        StateError.BadConfig { what: _ } => false,
+        StateError.SeqOutOfRange => false,
+        StateError.LayerOutOfRange => false,
+        StateError.WrongLayerKind => false,
+        StateError.Overflow => false,
+        StateError.Budget { needed: _, free_bytes: _ } => false,
+    }
+}
+
+priv fn serve_one_live(listener: HttpListener, host: ChatHost, mut seq: u64, session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg_model: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { HttpIoError } {
+    let conn = accept_one(listener)?
+    defer close_http_conn(move conn)
+    let .Some(req) = read_serve_request(conn, listener.limits)? else {
+        return
+    }
+    let resp = if req.method == "POST" && req.path == "/v1/chat/completions" {
+        if !serve_reset_state(session, mut state) {
+            response_error(500, "server_error", "decode state reset failed")
+        } else {
+            seq += 1
+            let out = match prepare_chat_completions(req, host) {
+                .Done { resp } => resp,
+                .Ready { prompt_ids, decode_cfg } => {
+                    try {
+                        let result = run_decode_gpu(session, k, pk, ak, cfg_model, mut weights, mut state, fd, host.index, prompt_ids, decode_cfg, { _chunk =>
+                            true
+                        })?
+                        finish_chat_completions(seq, 0, host.model_id, prompt_ids, result)
+                    } catch {
+                        e => decode_error_response(e),
+                    }
+                },
+            }
+            let _ = serve_reset_state(session, mut state)
+            out
+        }
+    } else {
+        dispatch_serve_request(req, host.model_id)
+    }
+    write_http_response(conn, resp, listener.limits)?
+}
+
+priv fn serve_loop_live(listener: HttpListener, host: ChatHost, mut seq: u64, session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg_model: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd) -> bool needs { std.os.Libc, std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+    try {
+        serve_one_live(listener, host, mut seq, session, k, pk, ak, cfg_model, mut weights, mut state, fd)?
         true
     } catch {
         HttpIoError.Timeout => true,
@@ -297,6 +958,10 @@ priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     let index = build_tokenizer_index(meta)
     if index.meta.tokens.len() == 0 {
         let _ = say("empty tokenizer\n")
+        return 1
+    }
+    if index.meta.chat_template is .None {
+        let _ = say("missing tokenizer.chat_template\n")
         return 1
     }
     let model_id = resolve_model_id(cli.model_id, cli.model_path, cfg.name)
@@ -347,36 +1012,60 @@ priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
             return 1
         }
     }
+    let vocab = weights.token_embd.meta.dims[1].to_u32()
+    let chunk = prefill_chunk_of(cli.max_ctx)
+    let params = StateParams {
+        n_seqs: 1,
+        max_ctx: cli.max_ctx,
+        max_tokens: chunk,
+        n_logit_rows: 1,
+        vocab_size: vocab,
+    }
+    let state = try {
+        alloc_qwen4_state(session, cfg, params)?
+    } catch {
+        e => {
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say_state_error(e)
+            return 1
+        }
+    }
     let fd = try {
         std.sys.Fs.open(cli.model_path, .Read) catch {
             std.sys.IoError { .. } => fail LoadError.Io
         }
     } catch {
         LoadError.Io => {
+            free_qwen4_state(session, mut state)
             free_qwen4_weights(session, mut weights)
             unload_forward(session, k.module)
             let _ = say("failed to read ${cli.model_path}\n")
             return 1
         },
         LoadError.BadGguf { status: _ } => {
+            free_qwen4_state(session, mut state)
             free_qwen4_weights(session, mut weights)
             unload_forward(session, k.module)
             let _ = say("failed to read ${cli.model_path}\n")
             return 1
         },
         LoadError.RejectedQuant { ggml_type: _, message: _ } => {
+            free_qwen4_state(session, mut state)
             free_qwen4_weights(session, mut weights)
             unload_forward(session, k.module)
             let _ = say("failed to read ${cli.model_path}\n")
             return 1
         },
         LoadError.MissingTensor => {
+            free_qwen4_state(session, mut state)
             free_qwen4_weights(session, mut weights)
             unload_forward(session, k.module)
             let _ = say("failed to read ${cli.model_path}\n")
             return 1
         },
         LoadError.OutOfBounds => {
+            free_qwen4_state(session, mut state)
             free_qwen4_weights(session, mut weights)
             unload_forward(session, k.module)
             let _ = say("failed to read ${cli.model_path}\n")
@@ -388,6 +1077,7 @@ priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     } catch {
         HttpIoError.Bind => {
             std.sys.Fs.close_quiet(move fd)
+            free_qwen4_state(session, mut state)
             free_qwen4_weights(session, mut weights)
             unload_forward(session, k.module)
             let _ = say("failed to bind ${cli.host}:${cli.port}\n")
@@ -395,6 +1085,7 @@ priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         },
         HttpIoError.Accept => {
             std.sys.Fs.close_quiet(move fd)
+            free_qwen4_state(session, mut state)
             free_qwen4_weights(session, mut weights)
             unload_forward(session, k.module)
             let _ = say("failed to bind ${cli.host}:${cli.port}\n")
@@ -402,6 +1093,7 @@ priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         },
         HttpIoError.Read => {
             std.sys.Fs.close_quiet(move fd)
+            free_qwen4_state(session, mut state)
             free_qwen4_weights(session, mut weights)
             unload_forward(session, k.module)
             let _ = say("failed to bind ${cli.host}:${cli.port}\n")
@@ -409,6 +1101,7 @@ priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         },
         HttpIoError.Write => {
             std.sys.Fs.close_quiet(move fd)
+            free_qwen4_state(session, mut state)
             free_qwen4_weights(session, mut weights)
             unload_forward(session, k.module)
             let _ = say("failed to bind ${cli.host}:${cli.port}\n")
@@ -416,6 +1109,7 @@ priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         },
         HttpIoError.Timeout => {
             std.sys.Fs.close_quiet(move fd)
+            free_qwen4_state(session, mut state)
             free_qwen4_weights(session, mut weights)
             unload_forward(session, k.module)
             let _ = say("failed to bind ${cli.host}:${cli.port}\n")
@@ -423,6 +1117,7 @@ priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         },
         HttpIoError.Closed => {
             std.sys.Fs.close_quiet(move fd)
+            free_qwen4_state(session, mut state)
             free_qwen4_weights(session, mut weights)
             unload_forward(session, k.module)
             let _ = say("failed to bind ${cli.host}:${cli.port}\n")
@@ -432,6 +1127,7 @@ priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     if k.module == 0 || pk.bf16_matvec == 0 || ak.imrope == 0 {
         close_http_listener(move listener)
         std.sys.Fs.close_quiet(move fd)
+        free_qwen4_state(session, mut state)
         free_qwen4_weights(session, mut weights)
         unload_forward(session, k.module)
         let _ = say("failed to load kernels\n")
@@ -440,18 +1136,28 @@ priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     if say("serving $model_id on ${listener.host}:${listener.port}\n") != 0 {
         close_http_listener(move listener)
         std.sys.Fs.close_quiet(move fd)
+        free_qwen4_state(session, mut state)
         free_qwen4_weights(session, mut weights)
         unload_forward(session, k.module)
         return 1
     }
+    let host = ChatHost {
+        model_id: model_id.clone(),
+        max_ctx: cli.max_ctx,
+        default_thinking: cli.default_thinking,
+        sampling_defaults: index.meta.sampling_defaults,
+        index: index,
+    }
+    let seq: u64 = 0
     let running = true
     while running {
-        if !serve_loop_continue(listener, model_id) {
+        if !serve_loop_live(listener, host, mut seq, session, k, pk, ak, cfg, mut weights, mut state, fd) {
             running = false
         }
     }
     close_http_listener(move listener)
     std.sys.Fs.close_quiet(move fd)
+    free_qwen4_state(session, mut state)
     free_qwen4_weights(session, mut weights)
     unload_forward(session, k.module)
     1
