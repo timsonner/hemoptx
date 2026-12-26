@@ -1,0 +1,501 @@
+namespace hemoptx
+
+priv fn fill_u32s_state(value: u32, n: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _ in 0..n {
+        out.push(value)
+    }
+    out
+}
+
+priv fn measured_state_ple() -> PleConfig {
+    PleConfig {
+        enabled: true,
+        layer: 1,
+        ngram_size: 3,
+        heads_per_ngram: 8,
+        n_heads: 16,
+        conv_kernel: 4,
+        eos_token_id: 248044,
+        image_token_id: .Some(248056),
+        embd_token: 248056,
+        head_dim: 128,
+        layer_multipliers: [23703573157769, 20109073645365, 8052911324071],
+        head_offsets: [0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747],
+        head_vocab_sizes: [10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339],
+        table_rows: 160003086,
+    }
+}
+
+priv fn measured_state_cfg() -> Qwen4ExpConfig {
+    let recurrent: Vec<bool> = []
+    let compress: Vec<u32> = []
+    for i in 0..40 {
+        if (i + 1) % 4 == 0 {
+            recurrent.push(false)
+            compress.push(4)
+        } else {
+            recurrent.push(true)
+            compress.push(0)
+        }
+    }
+    Qwen4ExpConfig {
+        name: .Some("Qwen4-35B-A3B"),
+        block_count: 40,
+        context_length: 1048576,
+        embedding_length: 2048,
+        head_count: fill_u32s_state(16, 40),
+        head_count_kv: fill_u32s_state(2, 40),
+        key_length: 256,
+        value_length: 256,
+        rms_epsilon: 0.000001,
+        rope_dimension_count: 64,
+        rope_sections: [11, 11, 10, 0],
+        rope_freq_base: 10000000.0,
+        expert_count: 256,
+        expert_used_count: fill_u32s_state(8, 40),
+        expert_feed_forward_length: fill_u32s_state(512, 40),
+        expert_shared_feed_forward_length: 512,
+        ssm_conv_kernel: 4,
+        ssm_state_size: 128,
+        ssm_group_count: 16,
+        ssm_time_step_rank: 32,
+        ssm_inner_size: 4096,
+        hc_count: 4,
+        hc_low_rank: 256,
+        hc_dim: 8192,
+        indexer_head_count: 4,
+        indexer_key_length: 128,
+        indexer_top_k: 2048,
+        compress_ratios: move compress,
+        indexer_compress_ratio: 4,
+        full_attention_interval: 4,
+        recurrent_layers: move recurrent,
+        ple: measured_state_ple(),
+    }
+}
+
+priv fn decode_params() -> StateParams {
+    StateParams {
+        n_seqs: 1,
+        max_ctx: 4096,
+        max_tokens: 1,
+        n_logit_rows: 1,
+        vocab_size: 248320,
+    }
+}
+
+priv fn catch_plan_state(cfg: Qwen4ExpConfig, params: StateParams) -> StateError {
+    try {
+        let _ = plan_qwen4_state(cfg, params)?
+        StateError.Overflow
+    } catch {
+        StateError.Cuda { source } => StateError.Cuda { source },
+        StateError.ZeroDim { what } => StateError.ZeroDim { what },
+        StateError.TooLarge { what } => StateError.TooLarge { what },
+        StateError.ContextTooLong { max_ctx, context_length } => StateError.ContextTooLong { max_ctx, context_length },
+        StateError.TokensExceedCtx { max_tokens, max_ctx } => StateError.TokensExceedCtx { max_tokens, max_ctx },
+        StateError.LogitRowsExceedTokens { n_logit_rows, max_tokens } => StateError.LogitRowsExceedTokens { n_logit_rows, max_tokens },
+        StateError.UnsupportedConvKernel { kernel } => StateError.UnsupportedConvKernel { kernel },
+        StateError.BadConfig { what } => StateError.BadConfig { what },
+        StateError.SeqOutOfRange => StateError.SeqOutOfRange,
+        StateError.LayerOutOfRange => StateError.LayerOutOfRange,
+        StateError.WrongLayerKind => StateError.WrongLayerKind,
+        StateError.Overflow => StateError.Overflow,
+        StateError.Budget { needed, free_bytes } => StateError.Budget { needed, free_bytes },
+    }
+}
+
+priv fn catch_state_checked_mul(a: u64, b: u64) -> StateError {
+    try {
+        let _ = state_checked_mul(a, b)?
+        StateError.SeqOutOfRange
+    } catch {
+        StateError.Cuda { source } => StateError.Cuda { source },
+        StateError.ZeroDim { what } => StateError.ZeroDim { what },
+        StateError.TooLarge { what } => StateError.TooLarge { what },
+        StateError.ContextTooLong { max_ctx, context_length } => StateError.ContextTooLong { max_ctx, context_length },
+        StateError.TokensExceedCtx { max_tokens, max_ctx } => StateError.TokensExceedCtx { max_tokens, max_ctx },
+        StateError.LogitRowsExceedTokens { n_logit_rows, max_tokens } => StateError.LogitRowsExceedTokens { n_logit_rows, max_tokens },
+        StateError.UnsupportedConvKernel { kernel } => StateError.UnsupportedConvKernel { kernel },
+        StateError.BadConfig { what } => StateError.BadConfig { what },
+        StateError.SeqOutOfRange => StateError.SeqOutOfRange,
+        StateError.LayerOutOfRange => StateError.LayerOutOfRange,
+        StateError.WrongLayerKind => StateError.WrongLayerKind,
+        StateError.Overflow => StateError.Overflow,
+        StateError.Budget { needed, free_bytes } => StateError.Budget { needed, free_bytes },
+    }
+}
+
+priv fn catch_state_checked_add(a: u64, b: u64) -> StateError {
+    try {
+        let _ = state_checked_add(a, b)?
+        StateError.SeqOutOfRange
+    } catch {
+        StateError.Cuda { source } => StateError.Cuda { source },
+        StateError.ZeroDim { what } => StateError.ZeroDim { what },
+        StateError.TooLarge { what } => StateError.TooLarge { what },
+        StateError.ContextTooLong { max_ctx, context_length } => StateError.ContextTooLong { max_ctx, context_length },
+        StateError.TokensExceedCtx { max_tokens, max_ctx } => StateError.TokensExceedCtx { max_tokens, max_ctx },
+        StateError.LogitRowsExceedTokens { n_logit_rows, max_tokens } => StateError.LogitRowsExceedTokens { n_logit_rows, max_tokens },
+        StateError.UnsupportedConvKernel { kernel } => StateError.UnsupportedConvKernel { kernel },
+        StateError.BadConfig { what } => StateError.BadConfig { what },
+        StateError.SeqOutOfRange => StateError.SeqOutOfRange,
+        StateError.LayerOutOfRange => StateError.LayerOutOfRange,
+        StateError.WrongLayerKind => StateError.WrongLayerKind,
+        StateError.Overflow => StateError.Overflow,
+        StateError.Budget { needed, free_bytes } => StateError.Budget { needed, free_bytes },
+    }
+}
+
+priv fn catch_align_state(x: u64) -> StateError {
+    try {
+        let _ = align_state(x)?
+        StateError.SeqOutOfRange
+    } catch {
+        StateError.Cuda { source } => StateError.Cuda { source },
+        StateError.ZeroDim { what } => StateError.ZeroDim { what },
+        StateError.TooLarge { what } => StateError.TooLarge { what },
+        StateError.ContextTooLong { max_ctx, context_length } => StateError.ContextTooLong { max_ctx, context_length },
+        StateError.TokensExceedCtx { max_tokens, max_ctx } => StateError.TokensExceedCtx { max_tokens, max_ctx },
+        StateError.LogitRowsExceedTokens { n_logit_rows, max_tokens } => StateError.LogitRowsExceedTokens { n_logit_rows, max_tokens },
+        StateError.UnsupportedConvKernel { kernel } => StateError.UnsupportedConvKernel { kernel },
+        StateError.BadConfig { what } => StateError.BadConfig { what },
+        StateError.SeqOutOfRange => StateError.SeqOutOfRange,
+        StateError.LayerOutOfRange => StateError.LayerOutOfRange,
+        StateError.WrongLayerKind => StateError.WrongLayerKind,
+        StateError.Overflow => StateError.Overflow,
+        StateError.Budget { needed, free_bytes } => StateError.Budget { needed, free_bytes },
+    }
+}
+
+priv fn catch_slot_ptr(state: Qwen4State, seq: u32, layer: u32, which: u32) -> StateError {
+    try {
+        let _ = state_slot_ptr(state, seq, layer, which)?
+        StateError.Overflow
+    } catch {
+        StateError.Cuda { source } => StateError.Cuda { source },
+        StateError.ZeroDim { what } => StateError.ZeroDim { what },
+        StateError.TooLarge { what } => StateError.TooLarge { what },
+        StateError.ContextTooLong { max_ctx, context_length } => StateError.ContextTooLong { max_ctx, context_length },
+        StateError.TokensExceedCtx { max_tokens, max_ctx } => StateError.TokensExceedCtx { max_tokens, max_ctx },
+        StateError.LogitRowsExceedTokens { n_logit_rows, max_tokens } => StateError.LogitRowsExceedTokens { n_logit_rows, max_tokens },
+        StateError.UnsupportedConvKernel { kernel } => StateError.UnsupportedConvKernel { kernel },
+        StateError.BadConfig { what } => StateError.BadConfig { what },
+        StateError.SeqOutOfRange => StateError.SeqOutOfRange,
+        StateError.LayerOutOfRange => StateError.LayerOutOfRange,
+        StateError.WrongLayerKind => StateError.WrongLayerKind,
+        StateError.Overflow => StateError.Overflow,
+        StateError.Budget { needed, free_bytes } => StateError.Budget { needed, free_bytes },
+    }
+}
+
+priv fn count_persistent(plan: StatePlan) -> u64 {
+    let n = 0
+    for layer in plan.seq_layers {
+        if layer.conv.bytes > 0 {
+            n = n + 1
+        }
+        if layer.ssm.bytes > 0 {
+            n = n + 1
+        }
+        if layer.ple_conv.bytes > 0 {
+            n = n + 1
+        }
+        if layer.k.bytes > 0 {
+            n = n + 1
+        }
+        if layer.v.bytes > 0 {
+            n = n + 1
+        }
+        if layer.qsa_raw.bytes > 0 {
+            n = n + 1
+        }
+        if layer.qsa_pooled.bytes > 0 {
+            n = n + 1
+        }
+    }
+    n
+}
+
+priv fn slot_end(slot: StateRegion) -> u64 {
+    slot.offset + slot.bytes
+}
+
+test "real config decode plan matches ctx 4096 byte budgets" {
+    let plan = plan_qwen4_state(measured_state_cfg(), decode_params())?
+    assert plan.state_bytes == 260145152
+    assert plan.scratch_bytes == 2162944
+    assert plan.device_bytes == 262308096
+    assert plan.seq_stride == 260145152
+    assert count_persistent(plan) == 101
+    assert plan.scratch.len() == 59
+    assert plan.n_recurrent == 30
+    assert plan.n_full_attention == 10
+    assert plan.n_ple == 1
+    assert plan.gdn_conv_hist == 3
+    assert plan.gdn_conv_dim == 8192
+    assert plan.ple_conv_hist == 9
+    assert plan.qsa_pool_cap == 1024
+    assert plan.qsa_top_cap == 512
+    assert plan.qsa_sel_cap == 2051
+}
+
+test "real config decode plan matches ctx 2048 byte budgets" {
+    let params = decode_params()
+    params.max_ctx = 2048
+    let plan = plan_qwen4_state(measured_state_cfg(), params)?
+    assert plan.state_bytes == 163151872
+    assert plan.scratch_bytes == 2151680
+}
+
+test "prefill scratch sizes match ctx 4096 and 2048" {
+    let cfg = measured_state_cfg()
+    let p64 = decode_params()
+    p64.max_tokens = 64
+    let plan64 = plan_qwen4_state(cfg, p64)?
+    assert plan64.scratch_bytes == 49380096
+    p64.max_ctx = 2048
+    let plan64b = plan_qwen4_state(cfg, p64)?
+    assert plan64b.scratch_bytes == 49175296
+    let p512 = decode_params()
+    p512.max_tokens = 512
+    let plan512 = plan_qwen4_state(cfg, p512)?
+    assert plan512.scratch_bytes == 385163264
+    p512.max_ctx = 2048
+    let plan512b = plan_qwen4_state(cfg, p512)?
+    assert plan512b.scratch_bytes == 383582208
+}
+
+test "per layer persistent sizes match GDN PLE KV and QSA contracts" {
+    let plan = plan_qwen4_state(measured_state_cfg(), decode_params())?
+    assert plan.seq_layers[0].conv.bytes == 98304
+    assert plan.seq_layers[0].ssm.bytes == 2097152
+    assert plan.seq_layers[0].ple_conv.bytes == 0
+    assert plan.seq_layers[1].ple_conv.bytes == 294912
+    assert plan.seq_layers[1].ple
+    for i in 0..40 {
+        if i != 1 {
+            assert plan.seq_layers[i].ple_conv.bytes == 0
+        }
+        if plan.seq_layers[i].kind is .Recurrent {
+            assert plan.seq_layers[i].k.bytes == 0
+            assert plan.seq_layers[i].v.bytes == 0
+            assert plan.seq_layers[i].qsa_raw.bytes == 0
+            assert plan.seq_layers[i].qsa_pooled.bytes == 0
+            assert plan.seq_layers[i].conv.bytes == 98304
+            assert plan.seq_layers[i].ssm.bytes == 2097152
+        } else {
+            assert plan.seq_layers[i].conv.bytes == 0
+            assert plan.seq_layers[i].ssm.bytes == 0
+            assert plan.seq_layers[i].k.bytes == 8388608
+            assert plan.seq_layers[i].v.bytes == 8388608
+            assert plan.seq_layers[i].qsa_raw.bytes == 2097152
+            assert plan.seq_layers[i].qsa_pooled.bytes == 524288
+        }
+    }
+    assert plan.seq_layers[3].kind is .FullAttention
+}
+
+test "persistent and scratch slots stay 256 byte aligned" {
+    let plan = plan_qwen4_state(measured_state_cfg(), decode_params())?
+    assert plan.seq_stride % 256 == 0
+    let prev_end = 0
+    for layer in plan.seq_layers {
+        let slots = [layer.conv, layer.ssm, layer.ple_conv, layer.k, layer.v, layer.qsa_raw, layer.qsa_pooled]
+        for slot in slots {
+            if slot.bytes == 0 {
+                assert slot.offset == 0
+                continue
+            }
+            assert slot.offset % 256 == 0
+            assert slot.offset >= prev_end
+            prev_end = slot_end(slot)
+        }
+    }
+    assert prev_end <= plan.seq_stride
+    let scratch_prev = 0
+    for slot in plan.scratch {
+        assert slot.bytes > 0
+        assert slot.offset % 256 == 0
+        assert slot.offset >= scratch_prev
+        scratch_prev = slot_end(slot)
+    }
+    let aligned = align_state(scratch_prev)?
+    assert plan.scratch_bytes == aligned
+}
+
+test "sequence and scratch slots are disjoint and ordered" {
+    let plan = plan_qwen4_state(measured_state_cfg(), decode_params())?
+    let prev_end = 0
+    for layer in plan.seq_layers {
+        let slots = [layer.conv, layer.ssm, layer.ple_conv, layer.k, layer.v, layer.qsa_raw, layer.qsa_pooled]
+        for slot in slots {
+            if slot.bytes == 0 {
+                continue
+            }
+            assert slot.offset >= prev_end
+            prev_end = slot_end(slot)
+        }
+    }
+    let scratch_prev = 0
+    for i in 0..plan.scratch.len() {
+        let slot = plan.scratch[i]
+        if i > 0 {
+            assert slot.offset >= scratch_prev
+        }
+        scratch_prev = slot_end(slot)
+    }
+    assert plan.scratch_bytes == align_state(scratch_prev)?
+    assert plan.state_bytes == plan.seq_stride * plan.params.n_seqs.to_u64()
+}
+
+test "n_seqs 4 scales persistent state linearly" {
+    let params = decode_params()
+    params.n_seqs = 4
+    let plan = plan_qwen4_state(measured_state_cfg(), params)?
+    assert plan.state_bytes == 1040580608
+    assert plan.seq_stride == 260145152
+}
+
+test "zero dimensions fail ZeroDim" {
+    let cfg = measured_state_cfg()
+    let p0 = decode_params()
+    p0.n_seqs = 0
+    assert catch_plan_state(cfg, p0) is .ZeroDim { what: "n_seqs" }
+    let p1 = decode_params()
+    p1.max_ctx = 0
+    assert catch_plan_state(cfg, p1) is .ZeroDim { what: "max_ctx" }
+    let p2 = decode_params()
+    p2.max_tokens = 0
+    assert catch_plan_state(cfg, p2) is .ZeroDim { what: "max_tokens" }
+    let p3 = decode_params()
+    p3.n_logit_rows = 0
+    assert catch_plan_state(cfg, p3) is .ZeroDim { what: "n_logit_rows" }
+    let p4 = decode_params()
+    p4.vocab_size = 0
+    assert catch_plan_state(cfg, p4) is .ZeroDim { what: "vocab_size" }
+}
+
+test "range guards reject ctx tokens and logit rows" {
+    let cfg = measured_state_cfg()
+    let p0 = decode_params()
+    p0.max_ctx = cfg.context_length + 1
+    p0.max_tokens = 1
+    assert catch_plan_state(cfg, p0) is .ContextTooLong
+    let p1 = decode_params()
+    p1.max_tokens = p1.max_ctx + 1
+    assert catch_plan_state(cfg, p1) is .TokensExceedCtx
+    let p2 = decode_params()
+    p2.n_logit_rows = 2
+    assert catch_plan_state(cfg, p2) is .LogitRowsExceedTokens
+}
+
+test "overflow guards reject wrapping arithmetic and keep cap plans finite" {
+    let cfg = measured_state_cfg()
+    let params = StateParams {
+        n_seqs: 1024,
+        max_ctx: cfg.context_length,
+        max_tokens: 1,
+        n_logit_rows: 1,
+        vocab_size: 16777216,
+    }
+    let plan = plan_qwen4_state(cfg, params)?
+    assert plan.state_bytes > 0
+    assert plan.scratch_bytes > 0
+    assert plan.device_bytes == plan.state_bytes + plan.scratch_bytes
+    let too_seqs = decode_params()
+    too_seqs.n_seqs = 1025
+    assert catch_plan_state(cfg, too_seqs) is .TooLarge { what: "n_seqs" }
+    let too_vocab = decode_params()
+    too_vocab.vocab_size = 16777217
+    assert catch_plan_state(cfg, too_vocab) is .TooLarge { what: "vocab_size" }
+    assert catch_state_checked_mul(std.u64.MAX, 2) is .Overflow
+    assert catch_state_checked_add(std.u64.MAX, 1) is .Overflow
+    assert catch_align_state(std.u64.MAX) is .Overflow
+    assert align_state(0)? == 0
+    assert align_state(1)? == 256
+    assert align_state(256)? == 256
+}
+
+test "unsupported GDN conv kernel fails when recurrent layers exist" {
+    let cfg = measured_state_cfg()
+    cfg.ssm_conv_kernel = 3
+    assert catch_plan_state(cfg, decode_params()) is .UnsupportedConvKernel { kernel: 3 }
+}
+
+test "bad config rejects inner size and zero compress ratio" {
+    let cfg = measured_state_cfg()
+    cfg.ssm_inner_size = 4095
+    assert catch_plan_state(cfg, decode_params()) is .BadConfig { what: "ssm_inner_size" }
+    let bad = measured_state_cfg()
+    bad.compress_ratios[3] = 0
+    assert catch_plan_state(bad, decode_params()) is .BadConfig { what: "compress_ratios" }
+}
+
+test "lookup helpers use plan offsets and reject wrong kinds" {
+    let cfg = measured_state_cfg()
+    let plan = plan_qwen4_state(cfg, decode_params())?
+    let conv_off = plan.seq_layers[0].conv.offset
+    let k_off = plan.seq_layers[3].k.offset
+    let tok_off = plan.scratch[0].offset
+    let logits_off = plan.scratch[58].offset
+    let state = host_qwen4_state(move plan, cfg)
+    state.state_dptr = 4096
+    state.scratch_dptr = 8192
+    assert state_slot_ptr(state, 0, 0, 0)? == 4096 + conv_off
+    assert state_slot_ptr(state, 0, 3, 3)? == 4096 + k_off
+    assert catch_slot_ptr(state, 0, 0, 3) is .WrongLayerKind
+    assert catch_slot_ptr(state, 1, 0, 0) is .SeqOutOfRange
+    assert catch_slot_ptr(state, 0, 40, 0) is .LayerOutOfRange
+    assert scratch_ptr(state, .Tokens) == 8192 + tok_off
+    assert scratch_ptr(state, .Logits) == 8192 + logits_off
+}
+
+test "host reset metadata clears n_past and restores PLE EOS history" {
+    let cfg = measured_state_cfg()
+    let params = decode_params()
+    params.n_seqs = 2
+    let plan = plan_qwen4_state(cfg, params)?
+    let state = host_qwen4_state(move plan, cfg)
+    assert state.n_past.len() == 2
+    assert state.ple_prev.len() == 4
+    assert state.ple_prev_len == 2
+    assert state.ple_eos == 248044
+    for i in 0..state.ple_prev.len() {
+        assert state.ple_prev[i] == 248044
+    }
+    state.n_past[0] = 7
+    state.n_past[1] = 9
+    state.ple_prev[0] = 1
+    state.ple_prev[1] = 2
+    state.ple_prev[2] = 3
+    state.ple_prev[3] = 4
+    reset_seq_host_meta(mut state, 1)?
+    assert state.n_past[0] == 7
+    assert state.n_past[1] == 0
+    assert state.ple_prev[0] == 1
+    assert state.ple_prev[1] == 2
+    assert state.ple_prev[2] == 248044
+    assert state.ple_prev[3] == 248044
+    reset_state_host_meta(mut state)
+    assert state.n_past[0] == 0
+    assert state.n_past[1] == 0
+    for i in 0..state.ple_prev.len() {
+        assert state.ple_prev[i] == 248044
+    }
+}
+
+test "logit rows 512 grow scratch with the output head" {
+    let cfg = measured_state_cfg()
+    let base = decode_params()
+    base.max_tokens = 512
+    let plan1 = plan_qwen4_state(cfg, base)?
+    let wide = base
+    wide.n_logit_rows = 512
+    let plan512 = plan_qwen4_state(cfg, wide)?
+    assert plan1.scratch_bytes == 385163264
+    assert plan512.scratch_bytes == 896915456
+    assert plan512.scratch_bytes - plan1.scratch_bytes == 511752192
+    assert plan512.scratch[58].bytes - plan1.scratch[58].bytes == 507566080
+}
