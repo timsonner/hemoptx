@@ -95,7 +95,7 @@ priv fn ple_is_eos(ple: PleConfig, token: i32) -> bool {
     token >= 0 && token.to_u32() == ple.eos_token_id
 }
 
-pub fn ple_prev_tokens(ple: PleConfig, tokens: [i32]) -> Vec<i32> {
+priv fn ple_prev_tokens(ple: PleConfig, tokens: [i32]) -> Vec<i32> {
     let n_prev = ple_n_prev(ple)
     let prev: Vec<i32> = []
     if n_prev == 0 {
@@ -234,7 +234,7 @@ pub fn ple_gather_rows_from_fd(fd: std.os.Fd, header: ModelHeader, ple: PleConfi
     out
 }
 
-pub fn ple_gather_rows(path: str, header: ModelHeader, ple: PleConfig, rows: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { PleError } {
+priv fn ple_gather_rows(path: str, header: ModelHeader, ple: PleConfig, rows: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { PleError } {
     let fd = std.sys.Fs.open(path, .Read) catch {
         std.sys.IoError { .. } => fail .Io
     }

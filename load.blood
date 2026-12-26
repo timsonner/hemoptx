@@ -280,7 +280,7 @@ pub fn read_tensor_slice_from_fd(fd: std.os.Fd, header: ModelHeader, tensor: Ten
     std.bytes.Bytes.into_vec(move buf)
 }
 
-pub fn read_tensor_slice(path: str, header: ModelHeader, tensor: TensorMeta, byte_offset: u64, byte_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
+priv fn read_tensor_slice(path: str, header: ModelHeader, tensor: TensorMeta, byte_offset: u64, byte_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
     let fd = std.sys.Fs.open(path, .Read) catch {
         std.sys.IoError { .. } => fail .Io
     }
@@ -288,18 +288,18 @@ pub fn read_tensor_slice(path: str, header: ModelHeader, tensor: TensorMeta, byt
     read_tensor_slice_from_fd(fd, header, tensor, byte_offset, byte_len)?
 }
 
-pub fn read_tensor_bytes(path: str, header: ModelHeader, tensor: TensorMeta) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
+priv fn read_tensor_bytes(path: str, header: ModelHeader, tensor: TensorMeta) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
     read_tensor_slice(path, header, tensor, 0, tensor.byte_len)?
 }
 
-pub fn read_named_tensor_slice(path: str, header: ModelHeader, name: str, byte_offset: u64, byte_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
+priv fn read_named_tensor_slice(path: str, header: ModelHeader, name: str, byte_offset: u64, byte_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
     let .Some(tensor) = find_tensor(header, name) else {
         fail .MissingTensor
     }
     read_tensor_slice(path, header, tensor, byte_offset, byte_len)?
 }
 
-pub fn read_named_tensor_bytes(path: str, header: ModelHeader, name: str) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
+priv fn read_named_tensor_bytes(path: str, header: ModelHeader, name: str) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
     let .Some(tensor) = find_tensor(header, name) else {
         fail .MissingTensor
     }

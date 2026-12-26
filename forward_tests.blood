@@ -190,6 +190,8 @@ priv fn catch_plan_gdn(cfg: Qwen4ExpConfig, weights: Qwen4Weights, layer: u32, t
         ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
         ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
         ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
+        ForwardError.BadTokenId { index, token } => ForwardError.BadTokenId { index, token },
+        ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens } => ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens },
     }
 }
 
@@ -219,6 +221,8 @@ priv fn catch_decode_ids(bytes: [u8], expert_count: u32) -> ForwardError {
         ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
         ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
         ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
+        ForwardError.BadTokenId { index, token } => ForwardError.BadTokenId { index, token },
+        ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens } => ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens },
     }
 }
 
@@ -892,6 +896,8 @@ priv fn catch_plan_ple(cfg: Qwen4ExpConfig, weights: Qwen4Weights, layer: u32, t
         ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
         ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
         ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
+        ForwardError.BadTokenId { index, token } => ForwardError.BadTokenId { index, token },
+        ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens } => ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens },
     }
 }
 
@@ -921,6 +927,8 @@ priv fn catch_scope(state: Qwen4State, seq: u32, tokens: u32) -> ForwardError {
         ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
         ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
         ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
+        ForwardError.BadTokenId { index, token } => ForwardError.BadTokenId { index, token },
+        ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens } => ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens },
     }
 }
 
@@ -950,6 +958,8 @@ priv fn catch_lookup(fd: std.os.Fd, header: ModelHeader, cfg: Qwen4ExpConfig, st
         ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
         ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
         ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
+        ForwardError.BadTokenId { index, token } => ForwardError.BadTokenId { index, token },
+        ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens } => ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens },
     }
 }
 
@@ -1714,6 +1724,8 @@ priv fn catch_plan_attn(cfg: Qwen4ExpConfig, weights: Qwen4Weights, state: Qwen4
         ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
         ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
         ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
+        ForwardError.BadTokenId { index, token } => ForwardError.BadTokenId { index, token },
+        ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens } => ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens },
     }
 }
 
@@ -1743,6 +1755,8 @@ priv fn catch_plan_layer3(cfg: Qwen4ExpConfig, weights: Qwen4Weights, state: Qwe
         ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
         ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
         ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
+        ForwardError.BadTokenId { index, token } => ForwardError.BadTokenId { index, token },
+        ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens } => ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens },
     }
 }
 
@@ -2738,5 +2752,427 @@ test "n_past grows by T after layer 3 and failed plans leave it unchanged" {
     let cur = fwd_tiny_fill(24, 72)
     let got = host_attn_block_ref(cur, w, host_empty_attn_cache(), 3, 8, 4, 2, 4, 4, 1, 1, 0, 0, 2, 4, 2, 4, theta, 0.000001)
     assert got.cache.n_past == 3
+}
+
+priv fn catch_plan_full(cfg: Qwen4ExpConfig, weights: Qwen4Weights, state: Qwen4State, tokens: u32, logit_rows: u32) -> ForwardError {
+    try {
+        let _ = plan_full_forward(cfg, weights, state, tokens, logit_rows)?
+        ForwardError.Io
+    } catch {
+        ForwardError.Cuda { source } => ForwardError.Cuda { source },
+        ForwardError.Weights { source } => ForwardError.Weights { source },
+        ForwardError.State { source } => ForwardError.State { source },
+        ForwardError.Load { source } => ForwardError.Load { source },
+        ForwardError.LayerOutOfRange => ForwardError.LayerOutOfRange,
+        ForwardError.NotRecurrentLayer { layer: got_layer } => ForwardError.NotRecurrentLayer { layer: got_layer },
+        ForwardError.PleLayerUnsupported { layer: got_layer } => ForwardError.PleLayerUnsupported { layer: got_layer },
+        ForwardError.UnsupportedTokens { tokens: got_tokens } => ForwardError.UnsupportedTokens { tokens: got_tokens },
+        ForwardError.MissingWeight { suffix } => ForwardError.MissingWeight { suffix },
+        ForwardError.BadWeightType { suffix, ggml_type } => ForwardError.BadWeightType { suffix, ggml_type },
+        ForwardError.BadLaunchArg { step } => ForwardError.BadLaunchArg { step },
+        ForwardError.BadExpertId { id } => ForwardError.BadExpertId { id },
+        ForwardError.StageMismatch => ForwardError.StageMismatch,
+        ForwardError.Io => ForwardError.Io,
+        ForwardError.Ple { source } => ForwardError.Ple { source },
+        ForwardError.NotPleLayer { layer: got_layer } => ForwardError.NotPleLayer { layer: got_layer },
+        ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens } => ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens },
+        ForwardError.SeqUnsupported { n_seqs } => ForwardError.SeqUnsupported { n_seqs },
+        ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
+        ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
+        ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
+        ForwardError.BadTokenId { index, token } => ForwardError.BadTokenId { index, token },
+        ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens } => ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens },
+    }
+}
+
+priv fn catch_token_ids(tokens: [i32], vocab: u32) -> ForwardError {
+    try {
+        require_token_ids(tokens, vocab)?
+        ForwardError.Io
+    } catch {
+        ForwardError.Cuda { source } => ForwardError.Cuda { source },
+        ForwardError.Weights { source } => ForwardError.Weights { source },
+        ForwardError.State { source } => ForwardError.State { source },
+        ForwardError.Load { source } => ForwardError.Load { source },
+        ForwardError.LayerOutOfRange => ForwardError.LayerOutOfRange,
+        ForwardError.NotRecurrentLayer { layer: got_layer } => ForwardError.NotRecurrentLayer { layer: got_layer },
+        ForwardError.PleLayerUnsupported { layer: got_layer } => ForwardError.PleLayerUnsupported { layer: got_layer },
+        ForwardError.UnsupportedTokens { tokens: got_tokens } => ForwardError.UnsupportedTokens { tokens: got_tokens },
+        ForwardError.MissingWeight { suffix } => ForwardError.MissingWeight { suffix },
+        ForwardError.BadWeightType { suffix, ggml_type } => ForwardError.BadWeightType { suffix, ggml_type },
+        ForwardError.BadLaunchArg { step } => ForwardError.BadLaunchArg { step },
+        ForwardError.BadExpertId { id } => ForwardError.BadExpertId { id },
+        ForwardError.StageMismatch => ForwardError.StageMismatch,
+        ForwardError.Io => ForwardError.Io,
+        ForwardError.Ple { source } => ForwardError.Ple { source },
+        ForwardError.NotPleLayer { layer: got_layer } => ForwardError.NotPleLayer { layer: got_layer },
+        ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens } => ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens },
+        ForwardError.SeqUnsupported { n_seqs } => ForwardError.SeqUnsupported { n_seqs },
+        ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
+        ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
+        ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
+        ForwardError.BadTokenId { index, token } => ForwardError.BadTokenId { index, token },
+        ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens } => ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens },
+    }
+}
+
+priv fn catch_global_weight(weights: Qwen4Weights, name: str) -> ForwardError {
+    try {
+        let _ = global_weight(weights, name)?
+        ForwardError.Io
+    } catch {
+        ForwardError.Cuda { source } => ForwardError.Cuda { source },
+        ForwardError.Weights { source } => ForwardError.Weights { source },
+        ForwardError.State { source } => ForwardError.State { source },
+        ForwardError.Load { source } => ForwardError.Load { source },
+        ForwardError.LayerOutOfRange => ForwardError.LayerOutOfRange,
+        ForwardError.NotRecurrentLayer { layer: got_layer } => ForwardError.NotRecurrentLayer { layer: got_layer },
+        ForwardError.PleLayerUnsupported { layer: got_layer } => ForwardError.PleLayerUnsupported { layer: got_layer },
+        ForwardError.UnsupportedTokens { tokens: got_tokens } => ForwardError.UnsupportedTokens { tokens: got_tokens },
+        ForwardError.MissingWeight { suffix } => ForwardError.MissingWeight { suffix },
+        ForwardError.BadWeightType { suffix, ggml_type } => ForwardError.BadWeightType { suffix, ggml_type },
+        ForwardError.BadLaunchArg { step } => ForwardError.BadLaunchArg { step },
+        ForwardError.BadExpertId { id } => ForwardError.BadExpertId { id },
+        ForwardError.StageMismatch => ForwardError.StageMismatch,
+        ForwardError.Io => ForwardError.Io,
+        ForwardError.Ple { source } => ForwardError.Ple { source },
+        ForwardError.NotPleLayer { layer: got_layer } => ForwardError.NotPleLayer { layer: got_layer },
+        ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens } => ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens },
+        ForwardError.SeqUnsupported { n_seqs } => ForwardError.SeqUnsupported { n_seqs },
+        ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
+        ForwardError.NotAttentionLayer { layer: got_layer } => ForwardError.NotAttentionLayer { layer: got_layer },
+        ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx } => ForwardError.ContextExceeded { pos0, tokens: got_tokens, max_ctx },
+        ForwardError.BadTokenId { index, token } => ForwardError.BadTokenId { index, token },
+        ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens } => ForwardError.LogitRowsOutOfRange { rows, tokens: row_tokens },
+    }
+}
+
+priv fn fwd_full_state(max_tokens: u32, logit_rows: u32) -> Qwen4State fails { StateError } {
+    let params = StateParams {
+        n_seqs: 1,
+        max_ctx: 16,
+        max_tokens: max_tokens,
+        n_logit_rows: logit_rows,
+        vocab_size: 248320,
+    }
+    let plan = plan_qwen4_state(fwd_measured_cfg(), params)?
+    host_qwen4_state(move plan, fwd_measured_cfg())
+}
+
+priv fn fwd_tiny_head_fill(n: u64, seed: u32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..n {
+        out.push(((seed + i.to_u32() * 3) % 17).to_f32() * 0.1 - 0.4)
+    }
+    out
+}
+
+test "full forward schedule lists 40 layers with attention and PLE slots" {
+    let weights = fwd_plan_weights()?
+    let state = fwd_full_state(4, 1)?
+    let plan = plan_full_forward(fwd_measured_cfg(), weights, state, 2, 1)?
+    assert plan.layers.len() == 40
+    assert plan.ple_layers.len() == 1
+    assert plan.ple_layers[0] == 1
+    let rec: u32 = 0
+    let attn: u32 = 0
+    for i in 0..40 {
+        if plan.layers[i] is .FullAttention {
+            attn = attn + 1
+            assert i == 3 || i == 7 || i == 11 || i == 15 || i == 19 || i == 23 || i == 27 || i == 31 || i == 35 || i == 39
+        } else {
+            rec = rec + 1
+        }
+    }
+    assert rec == 30
+    assert attn == 10
+    assert plan.tokens == 2
+    assert plan.logit_rows == 1
+    assert plan.steps.len() > 0
+    let expect_steps: u32 = 2 * 2 + 1 + 40 * 6 + 7 + 1
+    assert plan.steps.len() == expect_steps.to_u64()
+    assert validate_full_plan(plan)
+}
+
+test "full forward step order covers embed layers and head" {
+    let weights = fwd_plan_weights()?
+    let state = fwd_full_state(4, 1)?
+    let plan = plan_full_forward(fwd_measured_cfg(), weights, state, 2, 1)?
+    assert plan.steps[0].op is .EmbedRow
+    assert plan.steps[1].op is .TileStreams
+    assert plan.steps[2].op is .EmbedRow
+    assert plan.steps[3].op is .TileStreams
+    let layer1 = full_layer_ops(plan, 1)
+    assert layer1[0] is .PleBlock
+    assert layer1[1] is .HcAttnMix
+    assert layer1[2] is .GdnBlock
+    assert layer1[3] is .HcAttnCombine
+    assert layer1[4] is .HcFfnMix
+    assert layer1[5] is .MoeFfn
+    assert layer1[6] is .HcFfnCombine
+    let layer0 = full_layer_ops(plan, 0)
+    assert layer0.len() == 6
+    assert layer0[0] is .HcAttnMix
+    assert layer0[1] is .GdnBlock
+    assert layer0[2] is .HcAttnCombine
+    assert layer0[3] is .HcFfnMix
+    assert layer0[4] is .MoeFfn
+    assert layer0[5] is .HcFfnCombine
+    let layer3 = full_layer_ops(plan, 3)
+    assert layer3[1] is .AttnBlock
+    let gdn = plan_gdn_layer(fwd_measured_cfg(), weights, 0, 1)?
+    assert gdn.steps[0].op is .RmsNormBcast
+    assert gdn.steps[gdn.steps.len() - 1].op is .HcCombine
+    assert gdn.steps[gdn.steps.len() - 1].dst == BUF_HC_RES
+    let last = plan.steps.len() - 1
+    assert plan.steps[last].op is .LogitsMatvec
+    assert plan.steps[last - 1].op is .HeadMix
+    assert plan.steps[last - 7].op is .HeadNorm
+}
+
+test "head mixer arguments use grouped norm and 256-row down" {
+    let weights = fwd_plan_weights()?
+    let state = fwd_full_state(4, 1)?
+    let plan = plan_full_forward(fwd_measured_cfg(), weights, state, 3, 1)?
+    let saw_rms = false
+    let saw_inject = false
+    let hn = 0
+    for i in 0..plan.steps.len() {
+        if plan.steps[i].op is .HeadNorm {
+            hn = i
+            assert plan.steps[i].rows == 12
+            assert plan.steps[i].n == 2048
+            assert plan.steps[i].w_rows == 4
+        }
+        if plan.steps[i].op is .HeadDown {
+            assert plan.steps[i].rows == 256
+            assert plan.steps[i].cols == 8192
+        }
+        if plan.steps[i].op is .HeadScale {
+            assert plan.steps[i].n == 768
+        }
+        if plan.steps[i].op is .HeadUp {
+            assert plan.steps[i].rows == 8192
+            assert plan.steps[i].cols == 256
+        }
+        if plan.steps[i].op is .HeadMix {
+            assert plan.steps[i].n == 2048
+            assert plan.steps[i].cols == 2048
+        }
+    }
+    assert hn > 0
+    assert !saw_rms
+    assert !saw_inject
+    let norm = global_weight(weights, "output_hc_norm.weight")?
+    assert norm.meta.name == "output_hc_norm.weight"
+    assert norm.meta.ggml_type == 0
+    let down = global_weight(weights, "output_hc_down.weight")?
+    assert down.meta.ggml_type == 30
+    assert down.meta.dims[1] == 256
+}
+
+test "logits matvec selects last rows in order" {
+    let weights = fwd_plan_weights()?
+    let state = fwd_full_state(5, 3)?
+    let plan1 = plan_full_forward(fwd_measured_cfg(), weights, state, 5, 1)?
+    let last = plan1.steps[plan1.steps.len() - 1]
+    assert last.op is .LogitsMatvec
+    assert last.rows == 248320
+    assert last.cols == 2048
+    assert last.token == 4
+    let plan3 = plan_full_forward(fwd_measured_cfg(), weights, state, 5, 3)?
+    let n = plan3.steps.len()
+    assert plan3.steps[n - 3].op is .LogitsMatvec
+    assert plan3.steps[n - 3].token == 2
+    assert plan3.steps[n - 2].token == 3
+    assert plan3.steps[n - 1].token == 4
+    assert weights.output.meta.ggml_type == 14
+}
+
+test "global_weight finds head tensors and rejects unknown names" {
+    let weights = fwd_plan_weights()?
+    let n = global_weight(weights, "output_hc_norm.weight")?
+    let d = global_weight(weights, "output_hc_down.weight")?
+    let u = global_weight(weights, "output_hc_up.weight")?
+    assert n.meta.byte_len == 32768
+    assert d.meta.byte_len == 4194304
+    assert u.meta.byte_len == 4194304
+    assert catch_global_weight(weights, "output_norm.weight") is .MissingWeight { suffix: "output_norm.weight" }
+}
+
+test "embedding addressing rejects bad tokens and token counts" {
+    assert token_embd_row_bytes() == 1680
+    let row_bytes: u64 = (2048 / 256) * 210
+    assert row_bytes == 1680
+    let ok: Vec<i32> = [0]
+    require_token_ids(ok, 248320)?
+    let bad_neg: Vec<i32> = [-1]
+    assert catch_token_ids(bad_neg, 248320) is .BadTokenId { index: 0, token: -1 }
+    let bad_hi: Vec<i32> = [248320]
+    assert catch_token_ids(bad_hi, 248320) is .BadTokenId { index: 0, token: 248320 }
+    let weights = fwd_plan_weights()?
+    let state = fwd_full_state(2, 1)?
+    assert catch_plan_full(fwd_measured_cfg(), weights, state, 0, 1) is .UnsupportedTokens { tokens: 0 }
+    let state2 = fwd_full_state(2, 1)?
+    assert catch_plan_full(fwd_measured_cfg(), weights, state2, 3, 1) is .TokensExceedMax { tokens: 3, max_tokens: 2 }
+    let plan = plan_full_forward(fwd_measured_cfg(), weights, fwd_full_state(1, 1)?, 1, 1)?
+    assert plan.steps[0].op is .EmbedRow
+    assert plan.steps[0].n == 2048
+    assert plan.steps[1].op is .TileStreams
+    assert plan.steps[1].rows == 4
+}
+
+test "full forward commits n_past and ple_prev once after success" {
+    let state = fwd_full_state(4, 1)?
+    assert state.n_past[0] == 0
+    let tokens: Vec<i32> = [100, 200]
+    host_full_forward_commit(mut state, tokens, true)?
+    assert state.n_past[0] == 2
+    assert state.ple_prev[0] == 100
+    assert state.ple_prev[1] == 200
+    let before_past = state.n_past[0]
+    let before0 = state.ple_prev[0]
+    let before1 = state.ple_prev[1]
+    host_full_forward_commit(mut state, tokens, false)?
+    assert state.n_past[0] == before_past
+    assert state.ple_prev[0] == before0
+    assert state.ple_prev[1] == before1
+    let weights = fwd_plan_weights()?
+    assert catch_plan_full(fwd_measured_cfg(), weights, state, 0, 1) is .UnsupportedTokens { tokens: 0 }
+    assert state.n_past[0] == before_past
+    assert state.ple_prev[0] == before0
+}
+
+test "full forward context overflow fails ContextExceeded" {
+    let weights = fwd_plan_weights()?
+    let state = fwd_full_state(4, 1)?
+    state.n_past[0] = 15
+    assert catch_plan_full(fwd_measured_cfg(), weights, state, 2, 1) is .ContextExceeded { pos0: 15, tokens: 2, max_ctx: 16 }
+}
+
+test "full model byte math matches fixture layers and real embeddings" {
+    let weights = fwd_plan_weights()?
+    assert full_layer_resident_sum(weights) == 1730212352
+    assert full_globals_bytes(weights) == 8421376
+    assert weights.stage.bytes == 16318464
+    assert FULL_LAYER_RESIDENT_SUM == 1730212352
+    assert FULL_GLOBALS_BYTES == 8421376
+    assert FULL_STAGE_BYTES == 16318464
+    let real_resident: u64 = 1730212352 + 8421376 + 417177600 + 417177600
+    assert real_resident == 2572988928
+    assert FULL_RESIDENT_BYTES == 2572988928
+    let real_device: u64 = real_resident + 16318464
+    assert real_device == 2589307392
+    assert FULL_DEVICE_BYTES == 2589307392
+    assert FULL_EMBED_BYTES == 417177600
+    assert 417177600 > LIVE_FREE_BYTES
+}
+
+test "full load budget exceeds live free bytes beside the server" {
+    assert FULL_LOAD_NEEDED == 2857742848
+    assert FULL_DEVICE_BYTES + FORWARD_BUDGET_MARGIN == 2857742848
+    assert FULL_LOAD_NEEDED > LIVE_FREE_BYTES
+}
+
+test "top-k host orders by logit then id and counts finite values" {
+    let logits: Vec<f32> = [0.5, 1.5, 1.5, 0.1, std.f32.NAN]
+    let top = top_k_logits_host(logits, 3)
+    assert top.0.len() == 3
+    assert top.0[0] == 1
+    assert top.0[1] == 2
+    assert top.0[2] == 0
+    assert top.1[0] == 1.5
+    assert count_finite_f32(logits) == 4
+    let wide = top_k_logits_host(logits, 99)
+    assert wide.0.len() == 4
+}
+
+test "synthetic small head mixer matches independent grouped math" {
+    let n_embd: u32 = 8
+    let hc: u32 = 4
+    let hc_lo: u32 = 4
+    let hc_dim = n_embd * hc
+    let x = fwd_tiny_head_fill(hc_dim.to_u64(), 3)
+    let gamma = fwd_tiny_head_fill(hc_dim.to_u64(), 5)
+    let down = fwd_tiny_head_fill(hc_lo.to_u64() * hc_dim.to_u64(), 7)
+    let up = fwd_tiny_head_fill(hc_dim.to_u64() * hc_lo.to_u64(), 11)
+    let output = fwd_tiny_head_fill(5 * n_embd.to_u64(), 13)
+    let got = host_head_mix_ref(x, gamma, down, up, n_embd, hc, hc_lo, 0.000001)
+    let xn: Vec<f32> = []
+    for r in 0..hc.to_u64() {
+        let ss = 0.0
+        for i in 0..n_embd.to_u64() {
+            let v = x[r * n_embd.to_u64() + i]
+            ss += v * v
+        }
+        let inv = 1.0 / std.f32.sqrt(ss / n_embd.to_f32() + 0.000001)
+        for i in 0..n_embd.to_u64() {
+            xn.push(x[r * n_embd.to_u64() + i] * inv * gamma[r * n_embd.to_u64() + i])
+        }
+    }
+    let lo: Vec<f32> = []
+    for r in 0..hc_lo.to_u64() {
+        let acc = 0.0
+        for c in 0..hc_dim.to_u64() {
+            acc += down[r * hc_dim.to_u64() + c] * xn[c]
+        }
+        lo.push(acc * 0.25)
+    }
+    let act: Vec<f32> = []
+    for v in lo {
+        act.push(v / (1.0 + std.f32.exp(-v)))
+    }
+    let gate: Vec<f32> = []
+    for r in 0..hc_dim.to_u64() {
+        let acc = 0.0
+        for c in 0..hc_lo.to_u64() {
+            acc += up[r * hc_lo.to_u64() + c] * act[c]
+        }
+        gate.push(1.0 / (1.0 + std.f32.exp(-acc)))
+    }
+    let mixed: Vec<f32> = []
+    for i in 0..n_embd.to_u64() {
+        let acc = 0.0
+        for s in 0..hc.to_u64() {
+            acc += xn[s * n_embd.to_u64() + i] * gate[s * n_embd.to_u64() + i]
+        }
+        mixed.push(acc * 0.25)
+    }
+    assert fwd_close_vec(got, mixed)
+    let logits = host_head_logits_ref(got, output, 5, n_embd)
+    let expect_logits: Vec<f32> = []
+    for r in 0..5 {
+        let acc = 0.0
+        for c in 0..n_embd.to_u64() {
+            acc += output[r * n_embd.to_u64() + c] * mixed[c]
+        }
+        expect_logits.push(acc)
+    }
+    assert fwd_close_vec(logits, expect_logits)
+}
+
+test "CLI token list and flag defaults parse and reject bad flags" {
+    let toks = parse_token_csv("100,200")?
+    assert toks.len() == 2
+    assert toks[0] == 100
+    assert toks[1] == 200
+    let args: Vec<str> = ["forward", "model.gguf", "--tokens", "100,200"]
+    let cli = parse_forward_cli(args)?
+    assert cli.path == "model.gguf"
+    assert cli.tokens.len() == 2
+    assert cli.max_ctx == 4096
+    assert cli.top_k == 5
+    assert cli.logit_rows == 1
+    let args2: Vec<str> = ["forward", "model.gguf", "--tokens", "7", "--max-ctx", "64", "--top-k", "3", "--logit-rows", "1"]
+    let cli2 = parse_forward_cli(args2)?
+    assert cli2.max_ctx == 64
+    assert cli2.top_k == 3
+    assert catch_parse_tokens("1,,2")
+    assert catch_parse_tokens("-1")
+    assert catch_parse_tokens("1,a")
+    let bad: Vec<str> = ["forward", "model.gguf", "--tokens", "1", "--unknown", "2"]
+    assert catch_parse_cli(bad)
+    let missing: Vec<str> = ["forward", "model.gguf"]
+    assert catch_parse_cli(missing)
 }
 
