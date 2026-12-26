@@ -246,6 +246,19 @@ priv fn cmd_probe() -> u8 needs { std.mem.Arena, std.sys.Stdio, Dyn, std.Unsafe,
     try {
         let session = open_session()?
         let module = load_module(session, .Ptx(emit_module()))?
+        let _ = try {
+            memcpy_dtod(session, 0, 0, 0)?
+            memset_zero(session, 0, 0)?
+            let lint_info = mem_info(session)?
+            let _ = lint_info.free_bytes
+            let _ = lint_info.total_bytes
+            true
+        } catch {
+            CudaError.NoDriver => true,
+            CudaError.MissingSymbol => true,
+            CudaError.Alloc => true,
+            CudaError.Driver { code: _ } => true,
+        }
         unload_module(session, module)?
         close_session(session)?
         0
