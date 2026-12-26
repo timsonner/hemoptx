@@ -58,3 +58,167 @@ test "open_session fails cleanly without a driver" {
         }
     }
 }
+
+test "MemInfo holds free and total bytes" {
+    let a = MemInfo { free_bytes: 3, total_bytes: 5 }
+    assert a.free_bytes == 3
+    assert a.total_bytes == 5
+    let b = MemInfo { free_bytes: 3, total_bytes: 5 }
+    assert a == b
+}
+
+test "memcpy_dtod zero bytes is a no-op without a driver" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let dummy = Session { lib: 0, ctx: 0, device: 0 }
+            let zero_ok = try {
+                memcpy_dtod(dummy, 0, 0, 0)?
+                true
+            } catch {
+                CudaError.NoDriver => false,
+                CudaError.MissingSymbol => false,
+                CudaError.Alloc => false,
+                CudaError.Driver { code: _ } => false,
+            }
+            assert zero_ok
+            let identity_ok = try {
+                memcpy_dtod(dummy, 4096, 4096, 16)?
+                true
+            } catch {
+                CudaError.NoDriver => false,
+                CudaError.MissingSymbol => false,
+                CudaError.Alloc => false,
+                CudaError.Driver { code: _ } => false,
+            }
+            assert identity_ok
+        }
+    }
+}
+
+test "memset_zero zero bytes is a no-op without a driver" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let dummy = Session { lib: 0, ctx: 0, device: 0 }
+            let zero_ok = try {
+                memset_zero(dummy, 0, 0)?
+                true
+            } catch {
+                CudaError.NoDriver => false,
+                CudaError.MissingSymbol => false,
+                CudaError.Alloc => false,
+                CudaError.Driver { code: _ } => false,
+            }
+            assert zero_ok
+        }
+    }
+}
+
+test "memcpy_dtod rejects null device pointers" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let dummy = Session { lib: 0, ctx: 0, device: 0 }
+            let null_dst = try {
+                memcpy_dtod(dummy, 0, 4096, 16)?
+                -1
+            } catch {
+                CudaError.Driver { code } => code,
+                CudaError.NoDriver => -2,
+                CudaError.MissingSymbol => -3,
+                CudaError.Alloc => -4,
+            }
+            assert null_dst == 1
+            let null_src = try {
+                memcpy_dtod(dummy, 4096, 0, 16)?
+                -1
+            } catch {
+                CudaError.Driver { code } => code,
+                CudaError.NoDriver => -2,
+                CudaError.MissingSymbol => -3,
+                CudaError.Alloc => -4,
+            }
+            assert null_src == 1
+        }
+    }
+}
+
+test "memset_zero rejects a null device pointer" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let dummy = Session { lib: 0, ctx: 0, device: 0 }
+            let null_dst = try {
+                memset_zero(dummy, 0, 16)?
+                -1
+            } catch {
+                CudaError.Driver { code } => code,
+                CudaError.NoDriver => -2,
+                CudaError.MissingSymbol => -3,
+                CudaError.Alloc => -4,
+            }
+            assert null_dst == 1
+        }
+    }
+}
+
+test "mem_info fails cleanly without a driver" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let p = probe()
+            if p is .Ready {
+                let session = try {
+                    open_session()?
+                } catch {
+                    CudaError.NoDriver => {
+                        assert false
+                        Session { lib: 0, ctx: 0, device: 0 }
+                    },
+                    CudaError.MissingSymbol => {
+                        assert false
+                        Session { lib: 0, ctx: 0, device: 0 }
+                    },
+                    CudaError.Alloc => {
+                        assert false
+                        Session { lib: 0, ctx: 0, device: 0 }
+                    },
+                    CudaError.Driver { code: _ } => {
+                        assert false
+                        Session { lib: 0, ctx: 0, device: 0 }
+                    },
+                }
+                let info_ok = try {
+                    let info = mem_info(session)?
+                    assert info.free_bytes > 0
+                    assert info.free_bytes <= info.total_bytes
+                    true
+                } catch {
+                    CudaError.NoDriver => false,
+                    CudaError.MissingSymbol => false,
+                    CudaError.Alloc => false,
+                    CudaError.Driver { code: _ } => false,
+                }
+                assert info_ok
+                let closed = try {
+                    close_session(session)?
+                    true
+                } catch {
+                    CudaError.NoDriver => false,
+                    CudaError.MissingSymbol => false,
+                    CudaError.Alloc => false,
+                    CudaError.Driver { code: _ } => false,
+                }
+                assert closed
+            } else {
+                let dummy = Session { lib: 0, ctx: 0, device: 0 }
+                let failed = try {
+                    let _ = mem_info(dummy)?
+                    false
+                } catch {
+                    CudaError.NoDriver => true,
+                    CudaError.MissingSymbol => true,
+                    CudaError.Alloc => true,
+                    CudaError.Driver { code: _ } => true,
+                }
+                assert failed
+            }
+        }
+    }
+}

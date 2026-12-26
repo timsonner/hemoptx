@@ -22,6 +22,9 @@ extern service Driver {
     @indirect fn cu_mem_free(fp: u64, dptr: u64) -> i32
     @indirect fn cu_memcpy_htod(fp: u64, dst: u64, src: u64, byte_count: u64) -> i32
     @indirect fn cu_memcpy_dtoh(fp: u64, dst: u64, src: u64, byte_count: u64) -> i32
+    @indirect fn cu_memcpy_dtod(fp: u64, dst: u64, src: u64, byte_count: u64) -> i32
+    @indirect fn cu_memset_d8(fp: u64, dst: u64, uc: u8, n: u64) -> i32
+    @indirect fn cu_mem_get_info(fp: u64, free_bytes: u64, total_bytes: u64) -> i32
     @indirect fn cu_launch_kernel(fp: u64, f: u64, grid_x: u32, grid_y: u32, grid_z: u32, block_x: u32, block_y: u32, block_z: u32, shared_mem: u32, stream: u64, kernel_params: u64, extra: u64) -> i32
 }
 
@@ -47,6 +50,12 @@ pub struct Session {
     pub device: i32
 }
 
+@derive(Copy, Eq, Show)
+pub struct MemInfo {
+    pub free_bytes: u64
+    pub total_bytes: u64
+}
+
 @derive(Eq, Show)
 pub enum KernelArtifact {
     Ptx(str)
@@ -66,6 +75,9 @@ priv struct Api {
     cu_mem_free: u64
     cu_memcpy_htod: u64
     cu_memcpy_dtoh: u64
+    cu_memcpy_dtod: u64
+    cu_memset_d8: u64
+    cu_mem_get_info: u64
     cu_launch_kernel: u64
 }
 
@@ -163,6 +175,9 @@ priv fn load_api(lib: u64) -> Api needs { std.mem.Arena, Dyn } fails { CudaError
         cu_mem_free: must_sym(lib, "cuMemFree_v2")?,
         cu_memcpy_htod: must_sym(lib, "cuMemcpyHtoD_v2")?,
         cu_memcpy_dtoh: must_sym(lib, "cuMemcpyDtoH_v2")?,
+        cu_memcpy_dtod: must_sym(lib, "cuMemcpyDtoD_v2")?,
+        cu_memset_d8: must_sym(lib, "cuMemsetD8_v2")?,
+        cu_mem_get_info: must_sym(lib, "cuMemGetInfo_v2")?,
         cu_launch_kernel: must_sym(lib, "cuLaunchKernel")?,
     }
 }
@@ -450,6 +465,61 @@ pub fn memcpy_dtoh(s: Session, dst_len: u64, src: u64) -> Vec<u8> needs { std.me
     }
     free_ptr(host)
     copied
+}
+
+pub fn memcpy_dtod(s: Session, dst: u64, src: u64, bytes: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if bytes == 0 {
+        return
+    }
+    if dst == src {
+        return
+    }
+    if dst == 0 || src == 0 {
+        fail .Driver { code: 1 }
+    }
+    let api = load_api(s.lib)?
+    check(Driver.cu_memcpy_dtod(api.cu_memcpy_dtod, dst, src, bytes))?
+}
+
+pub fn memset_zero(s: Session, dst: u64, bytes: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if bytes == 0 {
+        return
+    }
+    if dst == 0 {
+        fail .Driver { code: 1 }
+    }
+    let api = load_api(s.lib)?
+    check(Driver.cu_memset_d8(api.cu_memset_d8, dst, 0, bytes))?
+}
+
+pub fn mem_info(s: Session) -> MemInfo needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    let api = load_api(s.lib)?
+    let free_slot = slot_u64()?
+    let info = try {
+        let total_slot = slot_u64()?
+        let ready = try {
+            check(Driver.cu_mem_get_info(api.cu_mem_get_info, free_slot, total_slot))?
+            let free_u64 = read_u64(free_slot)
+            let total_u64 = read_u64(total_slot)
+            MemInfo { free_bytes: free_u64, total_bytes: total_u64 }
+        } catch {
+            e => {
+                free_ptr(total_slot)
+                rethrow(e)?
+                MemInfo { free_bytes: 0, total_bytes: 0 }
+            }
+        }
+        free_ptr(total_slot)
+        ready
+    } catch {
+        e => {
+            free_ptr(free_slot)
+            rethrow(e)?
+            MemInfo { free_bytes: 0, total_bytes: 0 }
+        }
+    }
+    free_ptr(free_slot)
+    info
 }
 
 priv fn free_launch_slots(p_w: u64, p_x: u64, p_y: u64, p_rows: u64, p_cols: u64, params: u64) needs { Dyn } {
