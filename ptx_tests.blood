@@ -129,7 +129,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 34
+    assert opens == 35
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -4904,6 +4904,150 @@ test "emitted rms_norm_bcast_f32 PTX is warp-per-row with wrapped gamma" {
     assert saw_pw_rows
     assert saw_peps
     assert saw_rem
+}
+
+test "emitted ssm_alpha_gate_f32 PTX is one thread per element fused softplus gate" {
+    let ptx = emit_module()
+    assert KERNEL_SSM_ALPHA_GATE_F32 == "ssm_alpha_gate_f32"
+    assert ptx.contains(".visible .entry ssm_alpha_gate_f32")
+    assert ptx.contains(".visible .entry mul_row_f32")
+    assert ptx.contains(".visible .entry qsa_attn_f32")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_sag = false
+    let saw_palpha = false
+    let saw_pdt = false
+    let saw_pa = false
+    let saw_pout = false
+    let saw_prows = false
+    let saw_pn_heads = false
+    let saw_mad = false
+    let saw_wide = false
+    let saw_rem = false
+    let saw_ld = false
+    let saw_add = false
+    let saw_gt = false
+    let saw_twenty = false
+    let saw_log2e = false
+    let saw_ex2 = false
+    let saw_lg2 = false
+    let saw_ln2 = false
+    let saw_mul = false
+    let saw_st = false
+    let saw_done = false
+    let n_param: u64 = 0
+    for line in ptx.lines() {
+        if line.contains(".visible .entry ssm_alpha_gate_f32") {
+            in_sag = true
+        }
+        if in_sag {
+            if line.contains(".param ") {
+                n_param += 1
+            }
+            if line.contains(".param .u64 p_alpha,") {
+                assert !saw_pdt
+                saw_palpha = true
+            }
+            if line.contains(".param .u64 p_dt,") {
+                assert saw_palpha
+                assert !saw_pa
+                saw_pdt = true
+            }
+            if line.contains(".param .u64 p_a,") {
+                assert saw_pdt
+                assert !saw_pout
+                saw_pa = true
+            }
+            if line.contains(".param .u64 p_out,") {
+                assert saw_pa
+                assert !saw_prows
+                saw_pout = true
+            }
+            if line.contains(".param .u32 p_rows,") {
+                assert saw_pout
+                assert !saw_pn_heads
+                saw_prows = true
+            }
+            if line.contains(".param .u32 p_n_heads") {
+                assert saw_prows
+                saw_pn_heads = true
+            }
+            if line.contains("mad.lo.u32") {
+                saw_mad = true
+            }
+            if line.contains("mul.wide.u32") {
+                saw_wide = true
+            }
+            if line.contains("rem.u32") {
+                saw_rem = true
+            }
+            if line.contains("ld.global.f32") {
+                saw_ld = true
+            }
+            if line.contains("add.f32") {
+                saw_add = true
+            }
+            if line.contains("setp.gt.f32") {
+                saw_gt = true
+            }
+            if line.contains("0f41A00000") {
+                saw_twenty = true
+            }
+            if line.contains("0f3FB8AA3B") {
+                saw_log2e = true
+            }
+            if line.contains("ex2.approx.f32") {
+                saw_ex2 = true
+            }
+            if line.contains("lg2.approx.f32") {
+                saw_lg2 = true
+            }
+            if line.contains("0f3F317218") {
+                saw_ln2 = true
+            }
+            if line.contains("mul.f32") {
+                saw_mul = true
+            }
+            if line.contains("st.global.f32") {
+                saw_st = true
+            }
+            if line.contains("SAG_DONE:") {
+                saw_done = true
+            }
+            assert !line.contains(".ftz")
+            assert !line.contains("shfl")
+            assert !line.contains("bar.")
+            assert !line.contains(".shared")
+            assert !line.contains(".local")
+            assert !line.contains("ld.global.v4")
+            if line.trim() == "}" {
+                in_sag = false
+            }
+        }
+    }
+    assert !in_sag
+    assert saw_palpha
+    assert saw_pdt
+    assert saw_pa
+    assert saw_pout
+    assert saw_prows
+    assert saw_pn_heads
+    assert n_param == 6
+    assert saw_mad
+    assert saw_wide
+    assert saw_rem
+    assert saw_ld
+    assert saw_add
+    assert saw_gt
+    assert saw_twenty
+    assert saw_log2e
+    assert saw_ex2
+    assert saw_lg2
+    assert saw_ln2
+    assert saw_mul
+    assert saw_st
+    assert saw_done
 }
 
 test "emitted rms_norm_f32 PTX keeps per-row gamma indexing" {

@@ -3157,6 +3157,74 @@ pub fn launch_qsa_attn_f32(s: Session, func: u64, d_q: u64, d_k: u64, d_v: u64, 
     let _ = launched
 }
 
+priv fn free_ssm_alpha_gate_f32_slots(p_alpha: u64, p_dt: u64, p_a: u64, p_out: u64, p_rows: u64, p_n_heads: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_alpha)
+    free_ptr(p_dt)
+    free_ptr(p_a)
+    free_ptr(p_out)
+    free_ptr(p_rows)
+    free_ptr(p_n_heads)
+}
+
+pub fn launch_ssm_alpha_gate_f32(s: Session, func: u64, d_alpha: u64, d_dt: u64, d_a: u64, d_out: u64, rows: u32, n_heads: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if rows == 0 {
+        return
+    }
+    if n_heads == 0 {
+        return
+    }
+    let total64 = rows.to_u64() * n_heads.to_u64()
+    if total64 > 4294967295 {
+        return
+    }
+    let api = load_api(s.lib)?
+    let p_alpha: u64 = 0
+    let p_dt: u64 = 0
+    let p_a: u64 = 0
+    let p_out: u64 = 0
+    let p_rows: u64 = 0
+    let p_n_heads: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_alpha = slot_u64()?
+        p_dt = slot_u64()?
+        p_a = slot_u64()?
+        p_out = slot_u64()?
+        p_rows = slot_i32()?
+        p_n_heads = slot_i32()?
+        write_u64(p_alpha, d_alpha)
+        write_u64(p_dt, d_dt)
+        write_u64(p_a, d_a)
+        write_u64(p_out, d_out)
+        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
+        std.ffi.MutPtr.from_raw<u32>(p_n_heads).write(n_heads)
+        params = malloc_bytes(48)?
+        write_u64(params, p_alpha)
+        write_u64(params + 8, p_dt)
+        write_u64(params + 16, p_a)
+        write_u64(params + 24, p_out)
+        write_u64(params + 32, p_rows)
+        write_u64(params + 40, p_n_heads)
+        let total: u32 = total64.to_u32()
+        let block: u32 = 256
+        let grid = ((total - 1) / block) + 1
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_ssm_alpha_gate_f32_slots(p_alpha, p_dt, p_a, p_out, p_rows, p_n_heads, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_ssm_alpha_gate_f32_slots(p_alpha, p_dt, p_a, p_out, p_rows, p_n_heads, params)
+    let _ = launched
+}
+
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?
