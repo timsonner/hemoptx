@@ -577,7 +577,7 @@ test "Layer 0 dispatch plan step order matches HC GDN and MoE sequence" {
     expect.push(.L2Norm)
     expect.push(.L2Norm)
     expect.push(.DeltaNet)
-    expect.push(.RmsNorm)
+    expect.push(.RmsNormBcast)
     expect.push(.CopyStrided)
     expect.push(.Sigmoid)
     expect.push(.MulRow)
@@ -617,6 +617,13 @@ test "Layer 0 dispatch plan step order matches HC GDN and MoE sequence" {
     for i in 0..ops.len() {
         assert ops[i] == expect[i]
     }
+    assert plan.steps[20].op is .RmsNormBcast
+    assert plan.steps[20].src_a == BUF_GDN_CORE
+    assert plan.steps[20].src_b == BUF_W_SSM_NORM
+    assert plan.steps[20].dst == BUF_GDN_NORMED
+    assert plan.steps[20].rows == 32
+    assert plan.steps[20].n == 128
+    assert plan.steps[20].w_rows == 1
 }
 
 test "dtype routing follows tensor type for Layer 0 and a Q4_K recurrent layer" {
@@ -703,6 +710,17 @@ test "guard rejections cover attention PLE range tokens and bad launch args" {
     let bad_zero = plan.clone()
     bad_zero.steps[5].n = 0
     assert !validate_forward_plan(bad_zero)
+}
+
+test "validate_forward_plan rejects RmsNorm when rows is greater than 1" {
+    let weights = fwd_plan_weights()?
+    let plan = plan_gdn_layer(fwd_measured_cfg(), weights, 0, 1)?
+    assert validate_forward_plan(plan)
+    let bad_rms = plan.clone()
+    bad_rms.steps[20].op = .RmsNorm
+    bad_rms.steps[20].rows = 32
+    bad_rms.steps[20].n = 128
+    assert !validate_forward_plan(bad_rms)
 }
 
 test "decode_expert_ids reads eight ids and rejects bad values" {

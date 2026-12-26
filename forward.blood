@@ -543,7 +543,7 @@ priv fn plan_gdn_layer(cfg: Qwen4ExpConfig, weights: Qwen4Weights, layer: u32, t
     dn.k = BUF_STATE_SSM
     dn.w_rows = BUF_GDN_BA
     steps = push_step(move steps, dn)
-    steps = push_step(move steps, step_rms(BUF_GDN_CORE, BUF_W_SSM_NORM, BUF_GDN_NORMED, tokens * h_v, s_dim))
+    steps = push_step(move steps, step_rms_bcast(BUF_GDN_CORE, BUF_W_SSM_NORM, BUF_GDN_NORMED, tokens * h_v, s_dim, 1))
     let cz = empty_step()
     cz.op = .CopyStrided
     cz.src_a = BUF_GDN_QKVZ
@@ -678,7 +678,7 @@ priv fn validate_forward_plan(plan: ForwardPlan) -> bool {
                 return false
             }
         } else if step.op is .RmsNorm {
-            if step.rows == 0 || step.n < 4 || step.n % 4 != 0 {
+            if step.rows != 1 || step.n < 4 || step.n % 4 != 0 {
                 return false
             }
         } else if step.op is .RmsNormBcast {
@@ -1886,7 +1886,7 @@ priv fn run_gdn_block(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, we
         e => fail map_cuda_fwd(e)
     }
     let nw = layer_weight(weights, layer, "ssm_norm.weight")?
-    launch_rms_norm_f32(session, k.rms_norm, scratch_ptr(state, .GdnCore), nw.dptr, scratch_ptr(state, .GdnNormed), tokens * 32, 128, cfg.rms_epsilon) catch {
+    launch_rms_norm_bcast_f32(session, k.rms_norm_bcast, scratch_ptr(state, .GdnCore), nw.dptr, scratch_ptr(state, .GdnNormed), tokens * 32, 128, 1, cfg.rms_epsilon) catch {
         e => fail map_cuda_fwd(e)
     }
     launch_copy_strided_f32(session, k.copy_strided, scratch_ptr(state, .GdnQkvz), scratch_ptr(state, .GdnZ), 4096, tokens, 1, 12288, 0, 8192) catch {
