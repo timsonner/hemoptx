@@ -70,7 +70,7 @@ test "MemInfo holds free and total bytes" {
 test "memcpy_dtod zero bytes is a no-op without a driver" {
     provide { std.mem.Arena, Dyn, std.Unsafe } {
         provide { Driver } {
-            let dummy = Session { lib: 0, ctx: 0, device: 0 }
+            let dummy = Session { lib: 0, ctx: 0, device: 0, api: empty_api() }
             let zero_ok = try {
                 memcpy_dtod(dummy, 0, 0, 0)?
                 true
@@ -98,7 +98,7 @@ test "memcpy_dtod zero bytes is a no-op without a driver" {
 test "memset_zero zero bytes is a no-op without a driver" {
     provide { std.mem.Arena, Dyn, std.Unsafe } {
         provide { Driver } {
-            let dummy = Session { lib: 0, ctx: 0, device: 0 }
+            let dummy = Session { lib: 0, ctx: 0, device: 0, api: empty_api() }
             let zero_ok = try {
                 memset_zero(dummy, 0, 0)?
                 true
@@ -116,7 +116,7 @@ test "memset_zero zero bytes is a no-op without a driver" {
 test "memcpy_dtod rejects null device pointers" {
     provide { std.mem.Arena, Dyn, std.Unsafe } {
         provide { Driver } {
-            let dummy = Session { lib: 0, ctx: 0, device: 0 }
+            let dummy = Session { lib: 0, ctx: 0, device: 0, api: empty_api() }
             let null_dst = try {
                 memcpy_dtod(dummy, 0, 4096, 16)?
                 -1
@@ -154,7 +154,7 @@ test "memcpy_dtod rejects null device pointers" {
 test "memset_zero rejects a null device pointer" {
     provide { std.mem.Arena, Dyn, std.Unsafe } {
         provide { Driver } {
-            let dummy = Session { lib: 0, ctx: 0, device: 0 }
+            let dummy = Session { lib: 0, ctx: 0, device: 0, api: empty_api() }
             let null_dst = try {
                 memset_zero(dummy, 0, 16)?
                 -1
@@ -179,19 +179,19 @@ test "mem_info fails cleanly without a driver" {
                 } catch {
                     CudaError.NoDriver => {
                         assert false
-                        Session { lib: 0, ctx: 0, device: 0 }
+                        Session { lib: 0, ctx: 0, device: 0, api: empty_api() }
                     },
                     CudaError.MissingSymbol => {
                         assert false
-                        Session { lib: 0, ctx: 0, device: 0 }
+                        Session { lib: 0, ctx: 0, device: 0, api: empty_api() }
                     },
                     CudaError.Alloc => {
                         assert false
-                        Session { lib: 0, ctx: 0, device: 0 }
+                        Session { lib: 0, ctx: 0, device: 0, api: empty_api() }
                     },
                     CudaError.Driver { code: _ } => {
                         assert false
-                        Session { lib: 0, ctx: 0, device: 0 }
+                        Session { lib: 0, ctx: 0, device: 0, api: empty_api() }
                     },
                 }
                 let info_ok = try {
@@ -217,7 +217,7 @@ test "mem_info fails cleanly without a driver" {
                 }
                 assert closed
             } else {
-                let dummy = Session { lib: 0, ctx: 0, device: 0 }
+                let dummy = Session { lib: 0, ctx: 0, device: 0, api: empty_api() }
                 let failed = try {
                     let _ = mem_info(dummy)?
                     false
@@ -230,5 +230,33 @@ test "mem_info fails cleanly without a driver" {
                 assert failed
             }
         }
+    }
+}
+
+test "dummy session without a cached Api fails mem_info with MissingSymbol" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let dummy = Session { lib: 0, ctx: 0, device: 0, api: empty_api() }
+            let missing = try {
+                let _ = mem_info(dummy)?
+                false
+            } catch {
+                CudaError.MissingSymbol => true,
+                CudaError.NoDriver => false,
+                CudaError.Alloc => false,
+                CudaError.Driver { code: _ } => false,
+            }
+            assert missing
+        }
+    }
+}
+
+test "cuda.blood resolves the driver Api only in probe and open_session_on" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("cuda.blood")?
+        assert src.len() > 0
+        assert !src.contains("load_api(s.lib)")
+        assert src.count("load_api(") == 3
+        assert src.count("session_api(s)?") == 49
     }
 }
