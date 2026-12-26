@@ -1,0 +1,183 @@
+namespace hemoptx
+
+priv fn generate_cli_of(args: [str]) -> GenerateCli {
+    parse_generate_cli(args) catch {
+        CliError.BadArgs { message: _ } => GenerateCli {
+            path: "",
+            prompt: .None,
+            tokens: [],
+            max_new: 0,
+            max_ctx: 0,
+            temperature: .None,
+            top_k: .None,
+            top_p: .None,
+            repeat_penalty: 0.0,
+            repeat_last_n: 0,
+            seed: 0,
+            stop: [],
+            thinking: .Off,
+            greedy: false,
+        }
+    }
+}
+
+priv fn chat_cli_of(args: [str]) -> ChatCli {
+    parse_chat_cli(args) catch {
+        CliError.BadArgs { message: _ } => ChatCli {
+            path: "",
+            max_new: 0,
+            max_ctx: 0,
+            temperature: .None,
+            top_k: .None,
+            top_p: .None,
+            repeat_penalty: 0.0,
+            repeat_last_n: 0,
+            seed: 0,
+            stop: [],
+            thinking: .Off,
+            system: .None,
+        }
+    }
+}
+
+test "generate defaults include thinking medium and sampling unset" {
+    let cli = generate_cli_of(["generate", "model.gguf", "--prompt", "hello"])
+    assert cli.path == "model.gguf"
+    assert cli.prompt is .Some(text) && text == "hello"
+    assert cli.tokens.len() == 0
+    assert cli.max_new == 256
+    assert cli.max_ctx == 4096
+    assert cli.temperature is .None
+    assert cli.top_k is .None
+    assert cli.top_p is .None
+    assert cli.repeat_penalty == 1.0
+    assert cli.repeat_last_n == 64
+    assert cli.seed == 42
+    assert cli.stop.len() == 0
+    assert cli.thinking == .Medium
+    assert !cli.greedy
+}
+
+test "generate accepts tokens and sampling flags" {
+    let cli = generate_cli_of(["generate", "model.gguf", "--tokens", "1,2,3", "--max-new", "8", "--max-ctx", "128", "--temperature", "0.2", "--top-k", "10", "--top-p", "0.8", "--repeat-penalty", "1.1", "--repeat-last-n", "16", "--seed", "7", "--thinking", "high"])
+    assert cli.prompt is .None
+    assert cli.tokens.len() == 3
+    assert cli.tokens[0] == 1
+    assert cli.tokens[1] == 2
+    assert cli.tokens[2] == 3
+    assert cli.max_new == 8
+    assert cli.max_ctx == 128
+    assert cli.temperature is .Some(t) && t == 0.2
+    assert cli.top_k is .Some(k) && k == 10
+    assert cli.top_p is .Some(p) && p == 0.8
+    assert cli.repeat_penalty == 1.1
+    assert cli.repeat_last_n == 16
+    assert cli.seed == 7
+    assert cli.thinking == .High
+}
+
+test "generate greedy sets the greedy flag" {
+    let cli = generate_cli_of(["generate", "model.gguf", "--prompt", "hello", "--greedy"])
+    assert cli.greedy
+    assert cli.temperature is .None
+}
+
+test "generate collects repeatable stop strings" {
+    let cli = generate_cli_of(["generate", "model.gguf", "--prompt", "hello", "--stop", "END", "--stop", "STOP"])
+    assert cli.stop.len() == 2
+    assert cli.stop[0] == "END"
+    assert cli.stop[1] == "STOP"
+}
+
+test "generate maps every thinking level" {
+    assert generate_cli_of(["generate", "model.gguf", "--prompt", "hello", "--thinking", "off"]).thinking == .Off
+    assert generate_cli_of(["generate", "model.gguf", "--prompt", "hello", "--thinking", "low"]).thinking == .Low
+    assert generate_cli_of(["generate", "model.gguf", "--prompt", "hello", "--thinking", "medium"]).thinking == .Medium
+    assert generate_cli_of(["generate", "model.gguf", "--prompt", "hello", "--thinking", "high"]).thinking == .High
+    assert generate_cli_of(["generate", "model.gguf", "--prompt", "hello", "--thinking", "xhigh"]).thinking == .XHigh
+}
+
+test "generate rejects missing prompt and tokens" {
+    assert catch_parse_generate(["generate", "model.gguf"])
+}
+
+test "generate rejects prompt and tokens together" {
+    assert catch_parse_generate(["generate", "model.gguf", "--prompt", "hello", "--tokens", "1,2"])
+}
+
+test "generate rejects invalid numbers" {
+    assert catch_parse_generate(["generate", "model.gguf", "--prompt", "hello", "--max-new", "0"])
+    assert catch_parse_generate(["generate", "model.gguf", "--prompt", "hello", "--max-ctx", "0"])
+    assert catch_parse_generate(["generate", "model.gguf", "--prompt", "hello", "--max-new", "nope"])
+    assert catch_parse_generate(["generate", "model.gguf", "--prompt", "hello", "--temperature", "-0.1"])
+    assert catch_parse_generate(["generate", "model.gguf", "--prompt", "hello", "--top-p", "1.5"])
+    assert catch_parse_generate(["generate", "model.gguf", "--prompt", "hello", "--repeat-penalty", "0"])
+    assert catch_parse_generate(["generate", "model.gguf", "--prompt", "hello", "--seed", "x"])
+}
+
+test "generate rejects invalid thinking" {
+    assert catch_parse_generate(["generate", "model.gguf", "--prompt", "hello", "--thinking", "ultra"])
+}
+
+test "generate rejects greedy with temperature" {
+    assert catch_parse_generate(["generate", "model.gguf", "--prompt", "hello", "--greedy", "--temperature", "0.2"])
+}
+
+test "chat defaults include thinking medium" {
+    let cli = chat_cli_of(["chat", "model.gguf"])
+    assert cli.path == "model.gguf"
+    assert cli.max_new == 256
+    assert cli.max_ctx == 4096
+    assert cli.temperature is .None
+    assert cli.top_k is .None
+    assert cli.top_p is .None
+    assert cli.repeat_penalty == 1.0
+    assert cli.repeat_last_n == 64
+    assert cli.seed == 42
+    assert cli.stop.len() == 0
+    assert cli.thinking == .Medium
+    assert cli.system is .None
+}
+
+test "chat accepts sampling thinking and system flags" {
+    let cli = chat_cli_of(["chat", "model.gguf", "--max-new", "32", "--max-ctx", "512", "--temperature", "0.5", "--top-k", "20", "--top-p", "0.9", "--repeat-penalty", "1.05", "--repeat-last-n", "8", "--seed", "99", "--stop", "END", "--stop", "STOP", "--thinking", "low", "--system", "be brief"])
+    assert cli.max_new == 32
+    assert cli.max_ctx == 512
+    assert cli.temperature is .Some(t) && t == 0.5
+    assert cli.top_k is .Some(k) && k == 20
+    assert cli.top_p is .Some(p) && p == 0.9
+    assert cli.repeat_penalty == 1.05
+    assert cli.repeat_last_n == 8
+    assert cli.seed == 99
+    assert cli.stop.len() == 2
+    assert cli.stop[0] == "END"
+    assert cli.stop[1] == "STOP"
+    assert cli.thinking == .Low
+    assert cli.system is .Some(text) && text == "be brief"
+}
+
+test "chat rejects invalid numbers and thinking" {
+    assert catch_parse_chat(["chat", "model.gguf", "--max-new", "0"])
+    assert catch_parse_chat(["chat", "model.gguf", "--max-ctx", "nope"])
+    assert catch_parse_chat(["chat", "model.gguf", "--temperature", "hot"])
+    assert catch_parse_chat(["chat", "model.gguf", "--thinking", "ultra"])
+    assert catch_parse_chat(["chat"])
+}
+
+test "repl command parser handles exit reset user and whitespace" {
+    assert parse_repl_command("/exit") is .Exit
+    assert parse_repl_command("  /exit  ") is .Exit
+    assert parse_repl_command("/reset") is .Reset
+    assert parse_repl_command("\t/reset\t") is .Reset
+    assert parse_repl_command("") is .Empty
+    assert parse_repl_command("   ") is .Empty
+    assert parse_repl_command("hello") is .User { text: "hello" }
+    assert parse_repl_command("  hello world  ") is .User { text: "hello world" }
+    assert parse_repl_command("/reset please") is .User { text: "/reset please" }
+}
+
+test "usage lists generate and chat" {
+    let text = usage()
+    assert text.contains("generate")
+    assert text.contains("chat")
+}
