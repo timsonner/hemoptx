@@ -129,7 +129,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 36
+    assert opens == 37
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -5144,6 +5144,106 @@ test "emitted scale_f32 PTX is one thread per element scalar multiply" {
     assert saw_wide
     assert saw_ld
     assert saw_mul
+    assert saw_st
+    assert saw_done
+}
+
+test "emitted add_f32 PTX is one thread per element elementwise add" {
+    let ptx = emit_module()
+    assert KERNEL_ADD_F32 == "add_f32"
+    assert ptx.contains(".visible .entry add_f32")
+    assert ptx.contains(".visible .entry silu_f32")
+    assert ptx.contains(".visible .entry mul_row_f32")
+    assert ptx.contains(".visible .entry shared_gate_add_f32")
+    assert ptx.contains(".visible .entry rms_norm_bcast_f32")
+    assert ptx.contains(".visible .entry ssm_alpha_gate_f32")
+    assert ptx.contains(".visible .entry scale_f32")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_add = false
+    let saw_pa = false
+    let saw_pb = false
+    let saw_pout = false
+    let saw_pn = false
+    let saw_mad = false
+    let saw_setp = false
+    let saw_wide = false
+    let n_ld: u64 = 0
+    let saw_add = false
+    let saw_st = false
+    let saw_done = false
+    let n_param: u64 = 0
+    for line in ptx.lines() {
+        if line.contains(".visible .entry add_f32") {
+            in_add = true
+        }
+        if in_add {
+            if line.contains(".param ") {
+                n_param += 1
+            }
+            if line.contains(".param .u64 p_a,") {
+                assert !saw_pb
+                saw_pa = true
+            }
+            if line.contains(".param .u64 p_b,") {
+                assert saw_pa
+                assert !saw_pout
+                saw_pb = true
+            }
+            if line.contains(".param .u64 p_out,") {
+                assert saw_pb
+                assert !saw_pn
+                saw_pout = true
+            }
+            if line.contains(".param .u32 p_n") {
+                assert saw_pout
+                saw_pn = true
+            }
+            if line.contains("mad.lo.u32") {
+                saw_mad = true
+            }
+            if line.contains("setp.ge.u32") {
+                saw_setp = true
+            }
+            if line.contains("mul.wide.u32") {
+                saw_wide = true
+            }
+            if line.contains("ld.global.f32") {
+                n_ld += 1
+            }
+            if line.contains("add.rn.f32") {
+                saw_add = true
+            }
+            if line.contains("st.global.f32") {
+                saw_st = true
+            }
+            if line.contains("ADD_DONE:") {
+                saw_done = true
+            }
+            assert !line.contains(".ftz")
+            assert !line.contains("shfl")
+            assert !line.contains("bar.")
+            assert !line.contains(".shared")
+            assert !line.contains(".local")
+            assert !line.contains("ld.global.v4")
+            assert !line.contains("st.global.v4")
+            if line.trim() == "}" {
+                in_add = false
+            }
+        }
+    }
+    assert !in_add
+    assert saw_pa
+    assert saw_pb
+    assert saw_pout
+    assert saw_pn
+    assert n_param == 4
+    assert saw_mad
+    assert saw_setp
+    assert saw_wide
+    assert n_ld == 2
+    assert saw_add
     assert saw_st
     assert saw_done
 }
