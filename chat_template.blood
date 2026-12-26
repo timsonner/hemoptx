@@ -1,0 +1,3712 @@
+namespace hemoptx
+
+@derive(Copy, Eq, Show)
+pub enum ThinkingLevel {
+    Off
+    Low
+    Medium
+    High
+    XHigh
+}
+
+@derive(Eq, Show)
+pub struct ChatToolCall {
+    pub id: Option<str>
+    pub name: str
+    pub arguments_json: str
+}
+
+@derive(Eq, Show)
+pub struct ChatMessage {
+    pub role: str
+    pub content: str
+    pub reasoning_content: Option<str>
+    pub tool_calls: Vec<ChatToolCall>
+    pub tool_call_id: Option<str>
+    pub name: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct ChatToolDef {
+    pub name: str
+    pub description: str
+    pub parameters_json: str
+}
+
+@derive(Eq, Show)
+pub struct ChatRenderOptions {
+    pub add_generation_prompt: bool
+    pub thinking: ThinkingLevel
+    pub preserve_thinking: bool
+    pub bos_token: Option<str>
+    pub eos_token: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum ChatTemplateError {
+    Lex { message: str }
+    Parse { message: str }
+    Eval { message: str }
+    TemplateException { message: str }
+    EvalLimit
+    Tokenize
+}
+
+@derive(Copy, Eq, Show)
+priv enum PieceKind {
+    Markup
+    Data
+}
+
+priv struct Piece {
+    text: str
+    kind: PieceKind
+}
+
+priv enum JinjaVal {
+    Null
+    Undefined
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(Vec<Piece>)
+    List(Vec<JinjaVal>)
+    Map(Vec<(str, JinjaVal)>)
+    Namespace { id: u64 }
+    Macro { name: str }
+    Loop { index0: u64, length: u64, prev: Box<JinjaVal>, next: Box<JinjaVal> }
+}
+
+@derive(Copy, Eq)
+priv enum UnOp {
+    Not
+    Neg
+}
+
+@derive(Copy, Eq)
+priv enum BinOp {
+    Add
+    Sub
+    Mul
+    FloorDiv
+    Mod
+    Concat
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    In
+    NotIn
+    And
+    Or
+}
+
+priv enum JinjaExpr {
+    Lit { value: JinjaVal }
+    Name { name: str }
+    Attr { obj: Box<JinjaExpr>, name: str }
+    Index { obj: Box<JinjaExpr>, key: Box<JinjaExpr> }
+    Slice { obj: Box<JinjaExpr>, start: Option<Box<JinjaExpr>>, stop: Option<Box<JinjaExpr>>, step: Option<Box<JinjaExpr>> }
+    Unary { op: UnOp, expr: Box<JinjaExpr> }
+    Binary { op: BinOp, left: Box<JinjaExpr>, right: Box<JinjaExpr> }
+    Ternary { cond: Box<JinjaExpr>, then_e: Box<JinjaExpr>, else_e: Box<JinjaExpr> }
+    Call { callee: Box<JinjaExpr>, args: Vec<JinjaExpr>, kwargs: Vec<(str, JinjaExpr)> }
+    Filter { expr: Box<JinjaExpr>, name: str, args: Vec<JinjaExpr>, kwargs: Vec<(str, JinjaExpr)> }
+    Test { expr: Box<JinjaExpr>, name: str, negated: bool, args: Vec<JinjaExpr> }
+    ListLit { items: Vec<JinjaExpr> }
+    DictLit { items: Vec<(JinjaExpr, JinjaExpr)> }
+}
+
+priv enum JinjaNode {
+    Text { text: str }
+    Output { expr: JinjaExpr }
+    If { branches: Vec<(JinjaExpr, Vec<JinjaNode>)>, else_body: Vec<JinjaNode> }
+    For { names: Vec<str>, iter: JinjaExpr, body: Vec<JinjaNode>, else_body: Vec<JinjaNode> }
+    Set { target: JinjaExpr, value: JinjaExpr }
+    Macro { name: str, params: Vec<(str, Option<JinjaExpr>)>, body: Vec<JinjaNode> }
+    Pass { body: Vec<JinjaNode> }
+}
+
+@derive(Copy, Eq)
+priv enum RawKind {
+    Text
+    Output
+    Block
+    Comment
+}
+
+priv struct RawNode {
+    kind: RawKind
+    text: str
+    strip_left: bool
+    strip_right: bool
+}
+
+@derive(Copy, Eq)
+priv enum TokKind {
+    Name
+    Str
+    Int
+    Float
+    True
+    False
+    None
+    LParen
+    RParen
+    LBracket
+    RBracket
+    LBrace
+    RBrace
+    Comma
+    Colon
+    Dot
+    Pipe
+    Plus
+    Minus
+    Star
+    SlashSlash
+    Percent
+    Tilde
+    EqEq
+    NotEq
+    Lt
+    LtEq
+    Gt
+    Ge
+    Assign
+    And
+    Or
+    Not
+    In
+    Is
+    If
+    Else
+    End
+}
+
+priv struct Tok {
+    kind: TokKind
+    text: str
+    int_n: i64
+    float_n: f64
+}
+
+priv struct ExprParser {
+    toks: Vec<Tok>
+    at: u64
+    depth: u64
+}
+
+priv struct NodeParser {
+    raw: Vec<RawNode>
+    at: u64
+    depth: u64
+}
+
+priv struct MacroDef {
+    name: str
+    params: Vec<(str, Option<JinjaExpr>)>
+    body: Vec<JinjaNode>
+}
+
+priv struct EvalCtx {
+    scopes: Vec<Vec<(str, JinjaVal)>>
+    namespaces: Vec<Vec<(str, JinjaVal)>>
+    macros: Vec<MacroDef>
+    depth: u64
+    steps: u64
+    loop_iters: u64
+    pieces: Vec<Piece>
+}
+
+priv const CT_MAX_DEPTH: u64 = 64
+priv const CT_MAX_STEPS: u64 = 1000000
+priv const CT_MAX_LOOP_ITERS: u64 = 100000
+priv const CT_MAX_OUTPUT: u64 = 16777216
+
+priv fn default_chat_render_options() -> ChatRenderOptions {
+    ChatRenderOptions {
+        add_generation_prompt: true,
+        thinking: .Medium,
+        preserve_thinking: true,
+        bos_token: .None,
+        eos_token: .None,
+    }
+}
+
+priv fn ct_markup_str(text: str) -> JinjaVal {
+    if text.len() == 0 {
+        return .Str([])
+    }
+    .Str([Piece { text: text.clone(), kind: .Markup }])
+}
+
+priv fn ct_data_str(text: str) -> JinjaVal {
+    if text.len() == 0 {
+        return .Str([])
+    }
+    .Str([Piece { text: text.clone(), kind: .Data }])
+}
+
+priv fn ct_pieces_text(pieces: Vec<Piece>) -> str {
+    let out = std.text.with_capacity(0)
+    for p in pieces {
+        out.push(p.text)
+    }
+    out
+}
+
+priv fn ct_val_text(v: JinjaVal) -> str {
+    match v {
+        .Str(pieces) => ct_pieces_text(pieces),
+        .Bool(b) => {
+            if b {
+                "True"
+            } else {
+                "False"
+            }
+        },
+        .Int(n) => {
+            let s = std.text.with_capacity(0)
+            std.text.push_i64(mut s, n)
+            s
+        },
+        .Float(n) => ct_format_float(n),
+        .Null => "None",
+        .Undefined => "",
+        .List(_) => ct_val_repr(v),
+        .Map(_) => ct_val_repr(v),
+        .Namespace { id: _ } => "",
+        .Macro { name } => name.clone(),
+        .Loop { index0, length: _, prev: _, next: _ } => {
+            let s = std.text.with_capacity(0)
+            std.text.push_u64(mut s, index0 + 1)
+            s
+        },
+    }
+}
+
+priv fn ct_format_float(n: f64) -> str {
+    if n == n.to_i64().to_f64() && n >= -9007199254740992.0 && n <= 9007199254740992.0 {
+        let s = std.text.with_capacity(0)
+        std.text.push_i64(mut s, n.to_i64())
+        s.push(".0")
+        return s
+    }
+    let bits = n
+    let s = std.text.with_capacity(0)
+    if bits < 0.0 {
+        s.push("-")
+        bits = 0.0 - bits
+    }
+    let whole = bits.to_i64()
+    std.text.push_i64(mut s, whole)
+    let frac = bits - whole.to_f64()
+    if frac == 0.0 {
+        s.push(".0")
+        return s
+    }
+    s.push(".")
+    let scaled = (frac * 1000000.0).to_i64()
+    let mut_scaled = scaled
+    if mut_scaled < 0 {
+        mut_scaled = 0
+    }
+    let digits = std.text.with_capacity(0)
+    std.text.push_i64(mut digits, mut_scaled)
+    let pad: u64 = 6
+    while digits.len() < pad {
+        let tmp = digits.clone()
+        digits = std.text.with_capacity(0)
+        digits.push("0")
+        digits.push(tmp)
+    }
+    while digits.len() > 1 && digits.ends_with("0") {
+        digits = ct_substr(digits, 0, digits.len() - 1)
+    }
+    s.push(digits)
+    s
+}
+
+priv fn ct_val_repr(v: JinjaVal) -> str {
+    match v {
+        .Str(pieces) => {
+            let inner = ct_pieces_text(pieces)
+            let out = std.text.with_capacity(inner.len() + 2)
+            out.push("'")
+            out.push(inner)
+            out.push("'")
+            out
+        },
+        .List(items) => {
+            let out = std.text.with_capacity(2)
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                out.push(ct_val_repr(items[i].clone()))
+            }
+            out.push("]")
+            out
+        },
+        .Map(items) => {
+            let out = std.text.with_capacity(2)
+            out.push("{")
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                out.push("'")
+                out.push(items[i].0)
+                out.push("': ")
+                out.push(ct_val_repr(items[i].1.clone()))
+            }
+            out.push("}")
+            out
+        },
+        _ => ct_val_text(v),
+    }
+}
+
+priv fn ct_substr(text: str, from: u64, to: u64) -> str {
+    if from >= to || from >= text.len() {
+        return ""
+    }
+    let end = if to > text.len() {
+        text.len()
+    } else {
+        to
+    }
+    let bytes = std.bytes.of_str(text)
+    std.text.from_utf8_lossy(bytes.slice(from, end))
+}
+
+priv fn ct_is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 || b == 11
+}
+
+priv fn ct_lstrip_ws(text: str) -> str {
+    let i: u64 = 0
+    while i < text.len() && ct_is_ws_byte(text.byte(i)) {
+        i += 1
+    }
+    ct_substr(text, i, text.len())
+}
+
+priv fn ct_rstrip_ws(text: str) -> str {
+    if text.len() == 0 {
+        return ""
+    }
+    let i = text.len()
+    while i > 0 && ct_is_ws_byte(text.byte(i - 1)) {
+        i -= 1
+    }
+    ct_substr(text, 0, i)
+}
+
+priv fn ct_truthy(v: JinjaVal) -> bool {
+    match v {
+        .Null => false,
+        .Undefined => false,
+        .Bool(b) => b,
+        .Int(n) => n != 0,
+        .Float(n) => n != 0.0,
+        .Str(pieces) => ct_pieces_text(pieces).len() > 0,
+        .List(items) => items.len() > 0,
+        .Map(items) => items.len() > 0,
+        .Namespace { id: _ } => true,
+        .Macro { name: _ } => true,
+        .Loop { index0: _, length: _, prev: _, next: _ } => true,
+    }
+}
+
+priv fn ct_is_undefined(v: JinjaVal) -> bool {
+    v is .Undefined
+}
+
+priv fn ct_map_get(items: Vec<(str, JinjaVal)>, key: str) -> JinjaVal {
+    for item in items {
+        if item.0 == key {
+            return item.1.clone()
+        }
+    }
+    .Undefined
+}
+
+priv fn ct_map_set(move items: Vec<(str, JinjaVal)>, key: str, value: JinjaVal) -> Vec<(str, JinjaVal)> {
+    let hit: Option<u64> = .None
+    for i in 0..items.len() {
+        if items[i].0 == key {
+            hit = .Some(i)
+            break
+        }
+    }
+    if hit is .Some(i) {
+        items[i] = (key.clone(), value.clone())
+        return items
+    }
+    items.push((key.clone(), value.clone()))
+    items
+}
+
+priv fn ct_scope_get(scopes: Vec<Vec<(str, JinjaVal)>>, name: str) -> JinjaVal {
+    if scopes.len() == 0 {
+        return .Undefined
+    }
+    let i = scopes.len()
+    while i > 0 {
+        i -= 1
+        let found = ct_map_get(scopes[i], name)
+        if !(found is .Undefined) {
+            return found
+        }
+    }
+    .Undefined
+}
+
+priv fn ct_scope_set(move scopes: Vec<Vec<(str, JinjaVal)>>, name: str, value: JinjaVal) -> Vec<Vec<(str, JinjaVal)>> {
+    if scopes.len() == 0 {
+        scopes.push([])
+    }
+    let last = scopes.len() - 1
+    let row = scopes[last].clone()
+    scopes[last] = ct_map_set(move row, name, value)
+    scopes
+}
+
+priv fn ct_scope_assign(move scopes: Vec<Vec<(str, JinjaVal)>>, name: str, value: JinjaVal) -> Vec<Vec<(str, JinjaVal)>> {
+    if scopes.len() == 0 {
+        scopes.push([])
+        let row = scopes[0].clone()
+        scopes[0] = ct_map_set(move row, name, value)
+        return scopes
+    }
+    let i = scopes.len()
+    while i > 0 {
+        i -= 1
+        let found = ct_map_get(scopes[i], name)
+        if !(found is .Undefined) {
+            let row = scopes[i].clone()
+            scopes[i] = ct_map_set(move row, name, value)
+            return scopes
+        }
+    }
+    let last = scopes.len() - 1
+    let row = scopes[last].clone()
+    scopes[last] = ct_map_set(move row, name, value)
+    scopes
+}
+
+priv fn ct_json_escape(text: str) -> str {
+    let out = std.text.with_capacity(text.len() + 2)
+    out.push("\"")
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+            i += 1
+        } else {
+            if b == '\\' {
+                out.push("\\\\")
+                i += 1
+            } else {
+                if b == '\n' {
+                    out.push("\\n")
+                    i += 1
+                } else {
+                    if b == '\r' {
+                        out.push("\\r")
+                        i += 1
+                    } else {
+                        if b == '\t' {
+                            out.push("\\t")
+                            i += 1
+                        } else {
+                            if b < 32 {
+                                out.push("\\u00")
+                                let hi = b / 16
+                                let lo = b % 16
+                                out.push(std.text.from_scalar(ct_hex_digit(hi)))
+                                out.push(std.text.from_scalar(ct_hex_digit(lo)))
+                                i += 1
+                            } else {
+                                i += ct_copy_scalar(mut out, text, i)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn ct_hex_digit(n: u8) -> u32 {
+    if n < 10 {
+        48 + n.to_u32()
+    } else {
+        87 + n.to_u32()
+    }
+}
+
+priv fn ct_tojson(v: JinjaVal) -> str {
+    match v {
+        .Null => "null",
+        .Undefined => "null",
+        .Bool(b) => {
+            if b {
+                "true"
+            } else {
+                "false"
+            }
+        },
+        .Int(n) => {
+            let s = std.text.with_capacity(0)
+            std.text.push_i64(mut s, n)
+            s
+        },
+        .Float(n) => ct_format_float(n),
+        .Str(pieces) => ct_json_escape(ct_pieces_text(pieces)),
+        .List(items) => {
+            let out = std.text.with_capacity(2)
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                out.push(ct_tojson(items[i].clone()))
+            }
+            out.push("]")
+            out
+        },
+        .Map(items) => {
+            let out = std.text.with_capacity(2)
+            out.push("{")
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                out.push(ct_json_escape(items[i].0))
+                out.push(": ")
+                out.push(ct_tojson(items[i].1.clone()))
+            }
+            out.push("}")
+            out
+        },
+        .Namespace { id: _ } => "{}",
+        .Macro { name: _ } => "null",
+        .Loop { index0: _, length: _, prev: _, next: _ } => "null",
+    }
+}
+
+priv fn ct_json_to_val(v: std.json.Value, data: bool) -> JinjaVal {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool(value),
+        .Number { value } => {
+            if value.text.contains(".") || value.text.contains("e") || value.text.contains("E") {
+                let n = std.num.parse_f64(value.text) catch {
+                    std.Malformed => 0.0,
+                }
+                .Float(n)
+            } else {
+                let n = std.num.parse_i64(value.text) catch {
+                    std.Malformed => 0,
+                    std.Overflow => 0,
+                }
+                .Int(n)
+            }
+        },
+        .Str { value } => {
+            if data {
+                ct_data_str(value)
+            } else {
+                ct_markup_str(value)
+            }
+        },
+        .List { items } => {
+            let out: Vec<JinjaVal> = []
+            for i in 0..items.len() {
+                out.push(ct_json_to_val(items[i].clone(), data))
+            }
+            .List(out)
+        },
+        .Object { keys, values } => {
+            let out: Vec<(str, JinjaVal)> = []
+            for i in 0..keys.len() {
+                out.push((keys[i].clone(), ct_json_to_val(values[i].clone(), data)))
+            }
+            .Map(out)
+        },
+    }
+}
+
+priv fn ct_parse_json_or_str(text: str, data: bool) -> JinjaVal {
+    let parsed = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => {
+            if data {
+                return ct_data_str(text)
+            }
+            return ct_markup_str(text)
+        },
+    }
+    ct_json_to_val(parsed, data)
+}
+
+priv fn ct_eq(a: JinjaVal, b: JinjaVal) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Undefined => b is .Undefined,
+        .Bool(x) => {
+            match b {
+                .Bool(y) => x == y,
+                _ => false,
+            }
+        },
+        .Int(x) => {
+            match b {
+                .Int(y) => x == y,
+                .Float(y) => x.to_f64() == y,
+                _ => false,
+            }
+        },
+        .Float(x) => {
+            match b {
+                .Float(y) => x == y,
+                .Int(y) => x == y.to_f64(),
+                _ => false,
+            }
+        },
+        .Str(px) => {
+            match b {
+                .Str(py) => ct_pieces_text(px) == ct_pieces_text(py),
+                _ => false,
+            }
+        },
+        .List(xs) => {
+            match b {
+                .List(ys) => {
+                    if xs.len() != ys.len() {
+                        return false
+                    }
+                    for i in 0..xs.len() {
+                        if !ct_eq(xs[i].clone(), ys[i].clone()) {
+                            return false
+                        }
+                    }
+                    true
+                },
+                _ => false,
+            }
+        },
+        .Map(xs) => {
+            match b {
+                .Map(ys) => {
+                    if xs.len() != ys.len() {
+                        return false
+                    }
+                    for item in xs {
+                        let other = ct_map_get(ys, item.0)
+                        if other is .Undefined || !ct_eq(item.1, other) {
+                            return false
+                        }
+                    }
+                    true
+                },
+                _ => false,
+            }
+        },
+        .Namespace { id: x } => {
+            match b {
+                .Namespace { id: y } => x == y,
+                _ => false,
+            }
+        },
+        .Macro { name: x } => {
+            match b {
+                .Macro { name: y } => x == y,
+                _ => false,
+            }
+        },
+        .Loop { index0: x, length: xl, prev: _, next: _ } => {
+            match b {
+                .Loop { index0: y, length: yl, prev: _, next: _ } => x == y && xl == yl,
+                _ => false,
+            }
+        },
+    }
+}
+
+priv fn ct_as_f64(v: JinjaVal) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64()),
+        .Float(n) => .Some(n),
+        .Bool(b) => {
+            if b {
+                .Some(1.0)
+            } else {
+                .Some(0.0)
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn ct_as_i64(v: JinjaVal) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        .Float(n) => .Some(n.to_i64()),
+        .Bool(b) => {
+            if b {
+                .Some(1)
+            } else {
+                .Some(0)
+            }
+        },
+        .Str(pieces) => {
+            let text = ct_pieces_text(pieces)
+            let parsed = std.num.parse_i64(text) catch {
+                std.Malformed => {
+                    return .None
+                },
+                std.Overflow => {
+                    return .None
+                },
+            }
+            .Some(parsed)
+        },
+        _ => .None,
+    }
+}
+
+priv fn ct_cmp(a: JinjaVal, b: JinjaVal) -> Option<i64> {
+    if ct_as_f64(a) is .Some(x) && ct_as_f64(b) is .Some(y) {
+        if x < y {
+            return .Some(-1)
+        }
+        if x > y {
+            return .Some(1)
+        }
+        return .Some(0)
+    }
+    match a {
+        .Str(px) => {
+            match b {
+                .Str(py) => {
+                    let sx = ct_pieces_text(px)
+                    let sy = ct_pieces_text(py)
+                    if sx < sy {
+                        .Some(-1)
+                    } else {
+                        if sx > sy {
+                            .Some(1)
+                        } else {
+                            .Some(0)
+                        }
+                    }
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn ct_contains(hay: JinjaVal, needle: JinjaVal) -> bool {
+    match hay {
+        .Str(pieces) => {
+            match needle {
+                .Str(np) => ct_pieces_text(pieces).contains(ct_pieces_text(np)),
+                _ => false,
+            }
+        },
+        .List(items) => {
+            for item in items {
+                if ct_eq(item, needle) {
+                    return true
+                }
+            }
+            false
+        },
+        .Map(items) => {
+            match needle {
+                .Str(np) => {
+                    let key = ct_pieces_text(np)
+                    for item in items {
+                        if item.0 == key {
+                            return true
+                        }
+                    }
+                    false
+                },
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn ct_pieces_have_data(pieces: Vec<Piece>) -> bool {
+    for p in pieces {
+        if p.kind is .Data {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ct_safe_kind(pieces: Vec<Piece>) -> PieceKind {
+    if ct_pieces_have_data(pieces) {
+        .Data
+    } else {
+        .Markup
+    }
+}
+
+priv fn ct_piece_chars(pieces: Vec<Piece>) -> Vec<(str, PieceKind)> {
+    let out: Vec<(str, PieceKind)> = []
+    for p in pieces {
+        let at: u64 = 0
+        while at < p.text.len() {
+            let c = std.text.scalar_at(p.text, at)
+            out.push((std.text.from_scalar(c), p.kind))
+            at += ct_utf8_len(c)
+        }
+    }
+    out
+}
+
+priv fn ct_chars_to_pieces(chars: Vec<(str, PieceKind)>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for ch in chars {
+        out = ct_concat_pieces(out, [Piece { text: ch.0.clone(), kind: ch.1 }])
+    }
+    out
+}
+
+priv fn ct_char_is_ws(ch: str) -> bool {
+    ch.len() == 1 && ct_is_ws_byte(ch.byte(0))
+}
+
+priv fn ct_map_piece_text(pieces: Vec<Piece>, upper: bool) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for p in pieces {
+        let text = if upper {
+            std.text.upper(p.text)
+        } else {
+            std.text.lower(p.text)
+        }
+        out = ct_concat_pieces(out, [Piece { text: text, kind: p.kind }])
+    }
+    out
+}
+
+priv fn ct_concat_pieces(a: Vec<Piece>, b: Vec<Piece>) -> Vec<Piece> {
+    let out = a.clone()
+    for p in b {
+        if out.len() > 0 && out[out.len() - 1].kind == p.kind {
+            let last = out.len() - 1
+            let merged = out[last].text.clone()
+            merged.push(p.text)
+            out[last] = Piece { text: merged, kind: p.kind }
+        } else {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn ct_val_pieces(v: JinjaVal) -> Vec<Piece> {
+    match v {
+        .Str(pieces) => pieces.clone(),
+        .Undefined => [],
+        .Null => [Piece { text: "None", kind: .Markup }],
+        _ => [Piece { text: ct_val_text(v), kind: .Markup }],
+    }
+}
+
+priv fn ct_find_delim(src: str, from: u64) -> Option<(u64, u8)> {
+    let i = from
+    while i + 1 < src.len() {
+        let a = src.byte(i)
+        let b = src.byte(i + 1)
+        if a == '{' && (b == '{' || b == '%' || b == '#') {
+            return .Some((i, b))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ct_skip_inner_end(src: str, from: u64, close_a: u8, close_b: u8) -> u64 fails { ChatTemplateError } {
+    let i = from
+    let quote: u8 = 0
+    while i + 1 < src.len() {
+        let b = src.byte(i)
+        if quote != 0 {
+            if b == '\\' && i + 1 < src.len() {
+                i += 2
+                continue
+            }
+            if b == quote {
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if b == '\'' || b == '"' {
+            quote = b
+            i += 1
+            continue
+        }
+        if b == close_a && src.byte(i + 1) == close_b {
+            return i
+        }
+        if b == '-' && i + 2 < src.len() && src.byte(i + 1) == close_a && src.byte(i + 2) == close_b {
+            return i
+        }
+        i += 1
+    }
+    fail .Lex { message: "unclosed template delimiter" }
+}
+
+priv fn ct_lex_template(src: str) -> Vec<RawNode> fails { ChatTemplateError } {
+    let nodes: Vec<RawNode> = []
+    let at: u64 = 0
+    while at < src.len() {
+        if ct_find_delim(src, at) is .Some(hit) {
+            let pos = hit.0
+            let kind_b = hit.1
+            if pos > at {
+                nodes.push(RawNode { kind: .Text, text: ct_substr(src, at, pos), strip_left: false, strip_right: false })
+            }
+            let strip_left = pos + 2 < src.len() && src.byte(pos + 2) == '-'
+            let inner_from = if strip_left {
+                pos + 3
+            } else {
+                pos + 2
+            }
+            let close_a: u8 = if kind_b == '{' {
+                '}'
+            } else {
+                if kind_b == '%' {
+                    '%'
+                } else {
+                    '#'
+                }
+            }
+            let end_at = ct_skip_inner_end(src, inner_from, close_a, '}')?
+            let strip_right = src.byte(end_at) == '-'
+            let inner_to = end_at
+            let inner = ct_substr(src, inner_from, inner_to).trim()
+            let after = if strip_right {
+                end_at + 3
+            } else {
+                end_at + 2
+            }
+            let kind = if kind_b == '{' {
+                RawKind.Output
+            } else {
+                if kind_b == '%' {
+                    RawKind.Block
+                } else {
+                    RawKind.Comment
+                }
+            }
+            nodes.push(RawNode { kind: kind, text: inner, strip_left: strip_left, strip_right: strip_right })
+            at = after
+        } else {
+            nodes.push(RawNode { kind: .Text, text: ct_substr(src, at, src.len()), strip_left: false, strip_right: false })
+            at = src.len()
+        }
+    }
+    ct_apply_ws(nodes)
+}
+
+priv fn ct_apply_ws(nodes: Vec<RawNode>) -> Vec<RawNode> {
+    let out = nodes.clone()
+    for i in 0..out.len() {
+        if out[i].kind is .Text {
+            continue
+        }
+        if out[i].strip_left && i > 0 && out[i - 1].kind is .Text {
+            out[i - 1].text = ct_rstrip_ws(out[i - 1].text)
+        }
+        if out[i].strip_right && i + 1 < out.len() && out[i + 1].kind is .Text {
+            out[i + 1].text = ct_lstrip_ws(out[i + 1].text)
+        }
+    }
+    let kept: Vec<RawNode> = []
+    for n in out {
+        if n.kind is .Comment {
+            continue
+        }
+        if n.kind is .Text && n.text.len() == 0 {
+            continue
+        }
+        kept.push(n.clone())
+    }
+    kept
+}
+
+priv fn ct_is_name_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn ct_is_name_cont(b: u8) -> bool {
+    ct_is_name_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn ct_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn ct_lex_expr(src: str) -> Vec<Tok> fails { ChatTemplateError } {
+    let toks: Vec<Tok> = []
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        if ct_is_ws_byte(b) {
+            i += 1
+            continue
+        }
+        if ct_is_name_start(b) {
+            let start = i
+            i += 1
+            while i < src.len() && ct_is_name_cont(src.byte(i)) {
+                i += 1
+            }
+            let name = ct_substr(src, start, i)
+            let kind = if name == "true" || name == "True" {
+                TokKind.True
+            } else {
+                if name == "false" || name == "False" {
+                    TokKind.False
+                } else {
+                    if name == "none" || name == "None" {
+                        TokKind.None
+                    } else {
+                        if name == "and" {
+                            TokKind.And
+                        } else {
+                            if name == "or" {
+                                TokKind.Or
+                            } else {
+                                if name == "not" {
+                                    TokKind.Not
+                                } else {
+                                    if name == "in" {
+                                        TokKind.In
+                                    } else {
+                                        if name == "is" {
+                                            TokKind.Is
+                                        } else {
+                                            if name == "if" {
+                                                TokKind.If
+                                            } else {
+                                                if name == "else" {
+                                                    TokKind.Else
+                                                } else {
+                                                    TokKind.Name
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            toks.push(Tok { kind: kind, text: name, int_n: 0, float_n: 0.0 })
+            continue
+        }
+        if ct_is_digit(b) || (b == '.' && i + 1 < src.len() && ct_is_digit(src.byte(i + 1))) {
+            let start = i
+            let is_float = b == '.'
+            if b == '.' {
+                i += 1
+            }
+            while i < src.len() && ct_is_digit(src.byte(i)) {
+                i += 1
+            }
+            if i < src.len() && src.byte(i) == '.' && i + 1 < src.len() && ct_is_digit(src.byte(i + 1)) {
+                is_float = true
+                i += 1
+                while i < src.len() && ct_is_digit(src.byte(i)) {
+                    i += 1
+                }
+            }
+            let text = ct_substr(src, start, i)
+            if is_float {
+                let n = std.num.parse_f64(text) catch {
+                    std.Malformed => fail .Lex { message: "bad float" },
+                }
+                toks.push(Tok { kind: .Float, text: text, int_n: 0, float_n: n })
+            } else {
+                let n = std.num.parse_i64(text) catch {
+                    std.Malformed => fail .Lex { message: "bad int" },
+                    std.Overflow => fail .Lex { message: "int overflow" },
+                }
+                toks.push(Tok { kind: .Int, text: text, int_n: n, float_n: 0.0 })
+            }
+            continue
+        }
+        if b == '\'' || b == '"' {
+            let quote = b
+            i += 1
+            let out = std.text.with_capacity(0)
+            let closed = false
+            while i < src.len() {
+                let c = src.byte(i)
+                if c == '\\' && i + 1 < src.len() {
+                    let n = src.byte(i + 1)
+                    if n == 'n' {
+                        out.push("\n")
+                        i += 2
+                    } else {
+                        if n == 't' {
+                            out.push("\t")
+                            i += 2
+                        } else {
+                            if n == 'r' {
+                                out.push("\r")
+                                i += 2
+                            } else {
+                                if n == '\\' {
+                                    out.push("\\")
+                                    i += 2
+                                } else {
+                                    if n == '\'' {
+                                        out.push("'")
+                                        i += 2
+                                    } else {
+                                        if n == '"' {
+                                            out.push("\"")
+                                            i += 2
+                                        } else {
+                                            i += 1
+                                            i += ct_copy_scalar(mut out, src, i)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+                if c == quote {
+                    closed = true
+                    i += 1
+                    break
+                }
+                i += ct_copy_scalar(mut out, src, i)
+            }
+            if !closed {
+                fail .Lex { message: "unclosed string" }
+            }
+            toks.push(Tok { kind: .Str, text: out, int_n: 0, float_n: 0.0 })
+            continue
+        }
+        if b == '(' {
+            toks.push(Tok { kind: .LParen, text: "(", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == ')' {
+            toks.push(Tok { kind: .RParen, text: ")", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == '[' {
+            toks.push(Tok { kind: .LBracket, text: "[", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == ']' {
+            toks.push(Tok { kind: .RBracket, text: "]", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == '{' {
+            toks.push(Tok { kind: .LBrace, text: "{", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == '}' {
+            toks.push(Tok { kind: .RBrace, text: "}", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == ',' {
+            toks.push(Tok { kind: .Comma, text: ",", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == ':' {
+            toks.push(Tok { kind: .Colon, text: ":", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == '.' {
+            toks.push(Tok { kind: .Dot, text: ".", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == '|' {
+            toks.push(Tok { kind: .Pipe, text: "|", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == '+' {
+            toks.push(Tok { kind: .Plus, text: "+", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == '-' {
+            toks.push(Tok { kind: .Minus, text: "-", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == '*' {
+            toks.push(Tok { kind: .Star, text: "*", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < src.len() && src.byte(i + 1) == '/' {
+            toks.push(Tok { kind: .SlashSlash, text: "//", int_n: 0, float_n: 0.0 })
+            i += 2
+            continue
+        }
+        if b == '%' {
+            toks.push(Tok { kind: .Percent, text: "%", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == '~' {
+            toks.push(Tok { kind: .Tilde, text: "~", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == '=' && i + 1 < src.len() && src.byte(i + 1) == '=' {
+            toks.push(Tok { kind: .EqEq, text: "==", int_n: 0, float_n: 0.0 })
+            i += 2
+            continue
+        }
+        if b == '=' {
+            toks.push(Tok { kind: .Assign, text: "=", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == '!' && i + 1 < src.len() && src.byte(i + 1) == '=' {
+            toks.push(Tok { kind: .NotEq, text: "!=", int_n: 0, float_n: 0.0 })
+            i += 2
+            continue
+        }
+        if b == '<' && i + 1 < src.len() && src.byte(i + 1) == '=' {
+            toks.push(Tok { kind: .LtEq, text: "<=", int_n: 0, float_n: 0.0 })
+            i += 2
+            continue
+        }
+        if b == '<' {
+            toks.push(Tok { kind: .Lt, text: "<", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        if b == '>' && i + 1 < src.len() && src.byte(i + 1) == '=' {
+            toks.push(Tok { kind: .Ge, text: ">=", int_n: 0, float_n: 0.0 })
+            i += 2
+            continue
+        }
+        if b == '>' {
+            toks.push(Tok { kind: .Gt, text: ">", int_n: 0, float_n: 0.0 })
+            i += 1
+            continue
+        }
+        fail .Lex { message: "unexpected character in expression" }
+    }
+    toks.push(Tok { kind: .End, text: "", int_n: 0, float_n: 0.0 })
+    toks
+}
+
+priv fn ct_peek(p: ExprParser) -> Tok {
+    if p.at < p.toks.len() {
+        p.toks[p.at].clone()
+    } else {
+        Tok { kind: .End, text: "", int_n: 0, float_n: 0.0 }
+    }
+}
+
+priv fn ct_eat(mut p: ExprParser) -> Tok {
+    let t = ct_peek(p)
+    if p.at < p.toks.len() {
+        p.at += 1
+    }
+    t
+}
+
+priv fn ct_expect(mut p: ExprParser, kind: TokKind) -> Tok fails { ChatTemplateError } {
+    let t = ct_eat(mut p)
+    if t.kind != kind {
+        fail .Parse { message: "unexpected token" }
+    }
+    t
+}
+
+priv fn ct_parse_expr_src(src: str) -> JinjaExpr fails { ChatTemplateError } {
+    let toks = ct_lex_expr(src)?
+    let p = ExprParser { toks: toks, at: 0, depth: 0 }
+    let expr = ct_parse_ternary(mut p)?
+    if ct_peek(p).kind != .End {
+        fail .Parse { message: "trailing tokens in expression" }
+    }
+    expr
+}
+
+priv fn ct_expr_enter(mut p: ExprParser) fails { ChatTemplateError } {
+    p.depth += 1
+    if p.depth > CT_MAX_DEPTH {
+        fail .EvalLimit
+    }
+}
+
+priv fn ct_expr_leave(mut p: ExprParser) {
+    if p.depth > 0 {
+        p.depth -= 1
+    }
+}
+
+priv fn ct_node_enter(mut np: NodeParser) fails { ChatTemplateError } {
+    np.depth += 1
+    if np.depth > CT_MAX_DEPTH {
+        fail .EvalLimit
+    }
+}
+
+priv fn ct_node_leave(mut np: NodeParser) {
+    if np.depth > 0 {
+        np.depth -= 1
+    }
+}
+
+priv fn ct_parse_ternary(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError } {
+    ct_expr_enter(mut p)?
+    let then_e = ct_parse_or(mut p)?
+    if ct_peek(p).kind is .If {
+        ct_eat(mut p)
+        let cond = ct_parse_or(mut p)?
+        if ct_peek(p).kind is .Else {
+            ct_eat(mut p)
+            let else_e = ct_parse_ternary(mut p)?
+            ct_expr_leave(mut p)
+            return .Ternary { cond: Box.new(cond), then_e: Box.new(then_e), else_e: Box.new(else_e) }
+        }
+        ct_expr_leave(mut p)
+        return .Ternary { cond: Box.new(cond), then_e: Box.new(then_e), else_e: Box.new(JinjaExpr.Lit { value: .Undefined }) }
+    }
+    ct_expr_leave(mut p)
+    then_e
+}
+
+priv fn ct_parse_or(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError } {
+    let left = ct_parse_and(mut p)?
+    while ct_peek(p).kind is .Or {
+        ct_eat(mut p)
+        let right = ct_parse_and(mut p)?
+        left = JinjaExpr.Binary { op: .Or, left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn ct_parse_and(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError } {
+    let left = ct_parse_not(mut p)?
+    while ct_peek(p).kind is .And {
+        ct_eat(mut p)
+        let right = ct_parse_not(mut p)?
+        left = JinjaExpr.Binary { op: .And, left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn ct_parse_not(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError } {
+    ct_expr_enter(mut p)?
+    if ct_peek(p).kind is .Not {
+        ct_eat(mut p)
+        let expr = ct_parse_not(mut p)?
+        ct_expr_leave(mut p)
+        return .Unary { op: .Not, expr: Box.new(expr) }
+    }
+    let expr = ct_parse_cmp(mut p)?
+    ct_expr_leave(mut p)
+    expr
+}
+
+priv fn ct_parse_cmp(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError } {
+    let left = ct_parse_concat(mut p)?
+    let k = ct_peek(p).kind
+    if k is .EqEq || k is .NotEq || k is .Lt || k is .LtEq || k is .Gt || k is .Ge || k is .In {
+        let tok = ct_eat(mut p)
+        let op = match tok.kind {
+            .EqEq => BinOp.Eq,
+            .NotEq => BinOp.Ne,
+            .Lt => BinOp.Lt,
+            .LtEq => BinOp.Le,
+            .Gt => BinOp.Gt,
+            .Ge => BinOp.Ge,
+            .In => BinOp.In,
+            _ => BinOp.Eq,
+        }
+        let right = ct_parse_concat(mut p)?
+        return .Binary { op: op, left: Box.new(left), right: Box.new(right) }
+    }
+    if k is .Not {
+        let save = p.at
+        ct_eat(mut p)
+        if ct_peek(p).kind is .In {
+            ct_eat(mut p)
+            let right = ct_parse_concat(mut p)?
+            return .Binary { op: .NotIn, left: Box.new(left), right: Box.new(right) }
+        }
+        p.at = save
+    }
+    left
+}
+
+priv fn ct_parse_concat(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError } {
+    let left = ct_parse_add(mut p)?
+    while ct_peek(p).kind is .Tilde {
+        ct_eat(mut p)
+        let right = ct_parse_add(mut p)?
+        left = JinjaExpr.Binary { op: .Concat, left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn ct_parse_add(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError } {
+    let left = ct_parse_mul(mut p)?
+    while ct_peek(p).kind is .Plus || ct_peek(p).kind is .Minus {
+        let tok = ct_eat(mut p)
+        let op = if tok.kind is .Plus {
+            BinOp.Add
+        } else {
+            BinOp.Sub
+        }
+        let right = ct_parse_mul(mut p)?
+        left = JinjaExpr.Binary { op: op, left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn ct_parse_mul(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError } {
+    let left = ct_parse_unary(mut p)?
+    while ct_peek(p).kind is .Star || ct_peek(p).kind is .SlashSlash || ct_peek(p).kind is .Percent {
+        let tok = ct_eat(mut p)
+        let op = if tok.kind is .Star {
+            BinOp.Mul
+        } else {
+            if tok.kind is .SlashSlash {
+                BinOp.FloorDiv
+            } else {
+                BinOp.Mod
+            }
+        }
+        let right = ct_parse_unary(mut p)?
+        left = JinjaExpr.Binary { op: op, left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn ct_parse_unary(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError } {
+    ct_expr_enter(mut p)?
+    if ct_peek(p).kind is .Minus {
+        ct_eat(mut p)
+        let expr = ct_parse_unary(mut p)?
+        ct_expr_leave(mut p)
+        return .Unary { op: .Neg, expr: Box.new(expr) }
+    }
+    if ct_peek(p).kind is .Plus {
+        ct_eat(mut p)
+        let expr = ct_parse_unary(mut p)?
+        ct_expr_leave(mut p)
+        return expr
+    }
+    let expr = ct_parse_postfix(mut p)?
+    ct_expr_leave(mut p)
+    expr
+}
+
+priv fn ct_parse_postfix(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError } {
+    let expr = ct_parse_primary(mut p)?
+    loop {
+        let k = ct_peek(p).kind
+        if k is .Dot {
+            ct_eat(mut p)
+            let name = ct_eat(mut p)
+            if name.kind != .Name && name.kind != .True && name.kind != .False && name.kind != .None && name.kind != .And && name.kind != .Or && name.kind != .Not && name.kind != .In && name.kind != .Is && name.kind != .If && name.kind != .Else {
+                if name.kind is .Int {
+                    expr = JinjaExpr.Index { obj: Box.new(expr), key: Box.new(JinjaExpr.Lit { value: .Int(name.int_n) }) }
+                    continue
+                }
+                fail .Parse { message: "expected attribute name" }
+            }
+            expr = JinjaExpr.Attr { obj: Box.new(expr), name: name.text }
+            continue
+        }
+        if k is .LBracket {
+            ct_eat(mut p)
+            expr = ct_parse_subscript(mut p, expr)?
+            continue
+        }
+        if k is .LParen {
+            ct_eat(mut p)
+            let call = ct_parse_call_args(mut p)?
+            expr = JinjaExpr.Call { callee: Box.new(expr), args: call.0, kwargs: call.1 }
+            continue
+        }
+        if k is .Pipe {
+            ct_eat(mut p)
+            let name = ct_eat(mut p)
+            if name.kind != .Name {
+                fail .Parse { message: "expected filter name" }
+            }
+            let args: Vec<JinjaExpr> = []
+            let kwargs: Vec<(str, JinjaExpr)> = []
+            if ct_peek(p).kind is .LParen {
+                ct_eat(mut p)
+                let call = ct_parse_call_args(mut p)?
+                args = call.0
+                kwargs = call.1
+            }
+            expr = JinjaExpr.Filter { expr: Box.new(expr), name: name.text, args: args, kwargs: kwargs }
+            continue
+        }
+        if k is .Is {
+            ct_eat(mut p)
+            let negated = false
+            if ct_peek(p).kind is .Not {
+                ct_eat(mut p)
+                negated = true
+            }
+            let name = ct_eat(mut p)
+            if name.kind != .Name && name.kind != .True && name.kind != .False && name.kind != .None {
+                fail .Parse { message: "expected test name" }
+            }
+            let args: Vec<JinjaExpr> = []
+            if ct_peek(p).kind is .LParen {
+                ct_eat(mut p)
+                let call = ct_parse_call_args(mut p)?
+                args = call.0
+            }
+            expr = JinjaExpr.Test { expr: Box.new(expr), name: name.text, negated: negated, args: args }
+            continue
+        }
+        break expr
+    }
+}
+
+priv fn ct_parse_subscript(mut p: ExprParser, obj: JinjaExpr) -> JinjaExpr fails { ChatTemplateError } {
+    if ct_peek(p).kind is .Colon {
+        ct_eat(mut p)
+        return ct_parse_slice_rest(mut p, obj, .None)?
+    }
+    if ct_peek(p).kind is .RBracket {
+        fail .Parse { message: "empty subscript" }
+    }
+    let first = ct_parse_ternary(mut p)?
+    if ct_peek(p).kind is .Colon {
+        ct_eat(mut p)
+        return ct_parse_slice_rest(mut p, obj, Option.Some(Box.new(first.clone())))?
+    }
+    ct_expect(mut p, .RBracket)?
+    .Index { obj: Box.new(obj.clone()), key: Box.new(first.clone()) }
+}
+
+priv fn ct_parse_slice_rest(mut p: ExprParser, obj: JinjaExpr, move start: Option<Box<JinjaExpr>>) -> JinjaExpr fails { ChatTemplateError } {
+    let stop: Option<Box<JinjaExpr>> = .None
+    let step: Option<Box<JinjaExpr>> = .None
+    if ct_peek(p).kind != .Colon && ct_peek(p).kind != .RBracket {
+        stop = .Some(Box.new(ct_parse_ternary(mut p)?))
+    }
+    if ct_peek(p).kind is .Colon {
+        ct_eat(mut p)
+        if ct_peek(p).kind != .RBracket {
+            step = .Some(Box.new(ct_parse_ternary(mut p)?))
+        }
+    }
+    ct_expect(mut p, .RBracket)?
+    .Slice { obj: Box.new(obj.clone()), start: start, stop: stop, step: step }
+}
+
+priv fn ct_parse_call_args(mut p: ExprParser) -> (Vec<JinjaExpr>, Vec<(str, JinjaExpr)>) fails { ChatTemplateError } {
+    let args: Vec<JinjaExpr> = []
+    let kwargs: Vec<(str, JinjaExpr)> = []
+    if ct_peek(p).kind is .RParen {
+        ct_eat(mut p)
+        return (args, kwargs)
+    }
+    loop {
+        if ct_peek(p).kind is .Name && p.at + 1 < p.toks.len() && p.toks[p.at + 1].kind is .Assign {
+            let name = ct_eat(mut p)
+            ct_eat(mut p)
+            let val = ct_parse_ternary(mut p)?
+            kwargs.push((name.text, val))
+        } else {
+            args.push(ct_parse_ternary(mut p)?)
+        }
+        if ct_peek(p).kind is .Comma {
+            ct_eat(mut p)
+            if ct_peek(p).kind is .RParen {
+                break
+            }
+            continue
+        }
+        break
+    }
+    ct_expect(mut p, .RParen)?
+    (args, kwargs)
+}
+
+priv fn ct_parse_primary(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateError } {
+    let t = ct_eat(mut p)
+    match t.kind {
+        .Int => .Lit { value: .Int(t.int_n) },
+        .Float => .Lit { value: .Float(t.float_n) },
+        .Str => .Lit { value: ct_markup_str(t.text) },
+        .True => .Lit { value: .Bool(true) },
+        .False => .Lit { value: .Bool(false) },
+        .None => .Lit { value: .Null },
+        .Name => .Name { name: t.text },
+        .LParen => {
+            let e = ct_parse_ternary(mut p)?
+            ct_expect(mut p, .RParen)?
+            e
+        },
+        .LBracket => {
+            let items: Vec<JinjaExpr> = []
+            if ct_peek(p).kind is .RBracket {
+                ct_eat(mut p)
+                return .ListLit { items: items }
+            }
+            loop {
+                items.push(ct_parse_ternary(mut p)?)
+                if ct_peek(p).kind is .Comma {
+                    ct_eat(mut p)
+                    if ct_peek(p).kind is .RBracket {
+                        break
+                    }
+                    continue
+                }
+                break
+            }
+            ct_expect(mut p, .RBracket)?
+            .ListLit { items: items }
+        },
+        .LBrace => {
+            let items: Vec<(JinjaExpr, JinjaExpr)> = []
+            if ct_peek(p).kind is .RBrace {
+                ct_eat(mut p)
+                return .DictLit { items: items }
+            }
+            loop {
+                let key = ct_parse_ternary(mut p)?
+                ct_expect(mut p, .Colon)?
+                let val = ct_parse_ternary(mut p)?
+                items.push((key, val))
+                if ct_peek(p).kind is .Comma {
+                    ct_eat(mut p)
+                    if ct_peek(p).kind is .RBrace {
+                        break
+                    }
+                    continue
+                }
+                break
+            }
+            ct_expect(mut p, .RBrace)?
+            .DictLit { items: items }
+        },
+        _ => fail .Parse { message: "expected expression" },
+    }
+}
+
+priv fn ct_block_tag(inner: str) -> str {
+    let t = inner.trim()
+    let i: u64 = 0
+    while i < t.len() && ct_is_name_cont(t.byte(i)) {
+        i += 1
+    }
+    ct_substr(t, 0, i)
+}
+
+priv fn ct_block_rest(inner: str) -> str {
+    let t = inner.trim()
+    let i: u64 = 0
+    while i < t.len() && ct_is_name_cont(t.byte(i)) {
+        i += 1
+    }
+    ct_substr(t, i, t.len()).trim()
+}
+
+priv fn ct_parse_nodes(mut np: NodeParser, stop: Vec<str>) -> Vec<JinjaNode> fails { ChatTemplateError } {
+    ct_node_enter(mut np)?
+    let nodes: Vec<JinjaNode> = []
+    while np.at < np.raw.len() {
+        let raw = np.raw[np.at].clone()
+        if raw.kind is .Text {
+            nodes.push(JinjaNode.Text { text: raw.text })
+            np.at += 1
+            continue
+        }
+        if raw.kind is .Output {
+            let expr = ct_parse_expr_src(raw.text)?
+            nodes.push(JinjaNode.Output { expr: expr })
+            np.at += 1
+            continue
+        }
+        if raw.kind is .Block {
+            let tag = ct_block_tag(raw.text)
+            for s in stop {
+                if tag == s {
+                    ct_node_leave(mut np)
+                    return nodes
+                }
+            }
+            np.at += 1
+            if tag == "if" {
+                nodes.push(ct_parse_if(mut np, raw.text)?)
+                continue
+            }
+            if tag == "for" {
+                nodes.push(ct_parse_for(mut np, raw.text)?)
+                continue
+            }
+            if tag == "set" {
+                nodes.push(ct_parse_set(raw.text)?)
+                continue
+            }
+            if tag == "macro" {
+                nodes.push(ct_parse_macro(mut np, raw.text)?)
+                continue
+            }
+            if tag == "generation" {
+                let body = ct_parse_nodes(mut np, ["endgeneration"])?
+                if np.at >= np.raw.len() || ct_block_tag(np.raw[np.at].text) != "endgeneration" {
+                    fail .Parse { message: "missing endgeneration" }
+                }
+                np.at += 1
+                nodes.push(JinjaNode.Pass { body: body })
+                continue
+            }
+            fail .Parse { message: "unknown block tag" }
+        }
+        np.at += 1
+    }
+    if stop.len() > 0 {
+        fail .Parse { message: "unclosed block" }
+    }
+    ct_node_leave(mut np)
+    nodes
+}
+
+priv fn ct_parse_if(mut np: NodeParser, first_inner: str) -> JinjaNode fails { ChatTemplateError } {
+    let branches: Vec<(JinjaExpr, Vec<JinjaNode>)> = []
+    let cond = ct_parse_expr_src(ct_block_rest(first_inner))?
+    let body = ct_parse_nodes(mut np, ["elif", "else", "endif"])?
+    branches.push((cond, body))
+    let else_body: Vec<JinjaNode> = []
+    loop {
+        if np.at >= np.raw.len() {
+            fail .Parse { message: "missing endif" }
+        }
+        let tag = ct_block_tag(np.raw[np.at].text)
+        if tag == "endif" {
+            np.at += 1
+            break
+        }
+        if tag == "elif" {
+            let inner = np.raw[np.at].text.clone()
+            np.at += 1
+            let c = ct_parse_expr_src(ct_block_rest(inner))?
+            let b = ct_parse_nodes(mut np, ["elif", "else", "endif"])?
+            branches.push((c, b))
+            continue
+        }
+        if tag == "else" {
+            np.at += 1
+            else_body = ct_parse_nodes(mut np, ["endif"])?
+            if np.at >= np.raw.len() || ct_block_tag(np.raw[np.at].text) != "endif" {
+                fail .Parse { message: "missing endif" }
+            }
+            np.at += 1
+            break
+        }
+        fail .Parse { message: "bad if terminator" }
+    }
+    .If { branches: branches, else_body: else_body }
+}
+
+priv fn ct_parse_for(mut np: NodeParser, inner: str) -> JinjaNode fails { ChatTemplateError } {
+    let rest = ct_block_rest(inner)
+    let toks = ct_lex_expr(rest)?
+    let p = ExprParser { toks: toks, at: 0, depth: 0 }
+    let names: Vec<str> = []
+    let first = ct_eat(mut p)
+    if first.kind != .Name {
+        fail .Parse { message: "expected loop variable" }
+    }
+    names.push(first.text)
+    while ct_peek(p).kind is .Comma {
+        ct_eat(mut p)
+        let n = ct_eat(mut p)
+        if n.kind != .Name {
+            fail .Parse { message: "expected loop variable" }
+        }
+        names.push(n.text)
+    }
+    let in_tok = ct_eat(mut p)
+    if in_tok.kind != .In {
+        fail .Parse { message: "expected in" }
+    }
+    let iter = ct_parse_ternary(mut p)?
+    if ct_peek(p).kind != .End {
+        fail .Parse { message: "trailing tokens in for" }
+    }
+    let body = ct_parse_nodes(mut np, ["else", "endfor"])?
+    let else_body: Vec<JinjaNode> = []
+    if np.at >= np.raw.len() {
+        fail .Parse { message: "missing endfor" }
+    }
+    let tag = ct_block_tag(np.raw[np.at].text)
+    if tag == "else" {
+        np.at += 1
+        else_body = ct_parse_nodes(mut np, ["endfor"])?
+        if np.at >= np.raw.len() || ct_block_tag(np.raw[np.at].text) != "endfor" {
+            fail .Parse { message: "missing endfor" }
+        }
+        np.at += 1
+    } else {
+        if tag != "endfor" {
+            fail .Parse { message: "missing endfor" }
+        }
+        np.at += 1
+    }
+    .For { names: names, iter: iter, body: body, else_body: else_body }
+}
+
+priv fn ct_parse_set(inner: str) -> JinjaNode fails { ChatTemplateError } {
+    let rest = ct_block_rest(inner)
+    let toks = ct_lex_expr(rest)?
+    let p = ExprParser { toks: toks, at: 0, depth: 0 }
+    let target = ct_parse_postfix(mut p)?
+    ct_expect(mut p, .Assign)?
+    let value = ct_parse_ternary(mut p)?
+    if ct_peek(p).kind != .End {
+        fail .Parse { message: "trailing tokens in set" }
+    }
+    .Set { target: target, value: value }
+}
+
+priv fn ct_parse_macro(mut np: NodeParser, inner: str) -> JinjaNode fails { ChatTemplateError } {
+    let rest = ct_block_rest(inner)
+    let toks = ct_lex_expr(rest)?
+    let p = ExprParser { toks: toks, at: 0, depth: 0 }
+    let name_tok = ct_eat(mut p)
+    if name_tok.kind != .Name {
+        fail .Parse { message: "expected macro name" }
+    }
+    let params: Vec<(str, Option<JinjaExpr>)> = []
+    if ct_peek(p).kind is .LParen {
+        ct_eat(mut p)
+        if ct_peek(p).kind != .RParen {
+            loop {
+                let pn = ct_eat(mut p)
+                if pn.kind != .Name {
+                    fail .Parse { message: "expected macro param" }
+                }
+                let def: Option<JinjaExpr> = .None
+                if ct_peek(p).kind is .Assign {
+                    ct_eat(mut p)
+                    def = .Some(ct_parse_ternary(mut p)?)
+                }
+                params.push((pn.text, def))
+                if ct_peek(p).kind is .Comma {
+                    ct_eat(mut p)
+                    if ct_peek(p).kind is .RParen {
+                        break
+                    }
+                    continue
+                }
+                break
+            }
+        }
+        ct_expect(mut p, .RParen)?
+    }
+    if ct_peek(p).kind != .End {
+        fail .Parse { message: "trailing tokens in macro" }
+    }
+    let body = ct_parse_nodes(mut np, ["endmacro"])?
+    if np.at >= np.raw.len() || ct_block_tag(np.raw[np.at].text) != "endmacro" {
+        fail .Parse { message: "missing endmacro" }
+    }
+    np.at += 1
+    .Macro { name: name_tok.text, params: params, body: body }
+}
+
+priv fn ct_parse_template(src: str) -> Vec<JinjaNode> fails { ChatTemplateError } {
+    let raw = ct_lex_template(src)?
+    let np = NodeParser { raw: raw, at: 0, depth: 0 }
+    ct_parse_nodes(mut np, [])?
+}
+
+priv fn ct_tick(mut ctx: EvalCtx) fails { ChatTemplateError } {
+    ctx.steps += 1
+    if ctx.steps > CT_MAX_STEPS {
+        fail .EvalLimit
+    }
+}
+
+priv fn ct_enter(mut ctx: EvalCtx) fails { ChatTemplateError } {
+    ctx.depth += 1
+    if ctx.depth > CT_MAX_DEPTH {
+        fail .EvalLimit
+    }
+    ct_tick(mut ctx)?
+}
+
+priv fn ct_leave(mut ctx: EvalCtx) {
+    if ctx.depth > 0 {
+        ctx.depth -= 1
+    }
+}
+
+priv fn ct_emit_piece(mut ctx: EvalCtx, piece: Piece) fails { ChatTemplateError } {
+    if piece.text.len() == 0 {
+        return
+    }
+    let total: u64 = 0
+    for p in ctx.pieces {
+        total += p.text.len()
+    }
+    if total + piece.text.len() > CT_MAX_OUTPUT {
+        fail .EvalLimit
+    }
+    if ctx.pieces.len() > 0 && ctx.pieces[ctx.pieces.len() - 1].kind == piece.kind {
+        let last = ctx.pieces.len() - 1
+        let merged = ctx.pieces[last].text.clone()
+        merged.push(piece.text)
+        ctx.pieces[last] = Piece { text: merged, kind: piece.kind }
+    } else {
+        ctx.pieces.push(piece.clone())
+    }
+}
+
+priv fn ct_emit_val(mut ctx: EvalCtx, v: JinjaVal) fails { ChatTemplateError } {
+    let pieces = ct_val_pieces(v)
+    for p in pieces {
+        ct_emit_piece(mut ctx, p)?
+    }
+}
+
+priv fn ct_lookup_macro(macros: Vec<MacroDef>, name: str) -> Option<MacroDef> {
+    for m in macros {
+        if m.name == name {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+priv fn ct_eval_nodes(mut ctx: EvalCtx, nodes: Vec<JinjaNode>) fails { ChatTemplateError } {
+    ct_enter(mut ctx)?
+    for node in nodes {
+        ct_eval_node(mut ctx, node)?
+    }
+    ct_leave(mut ctx)
+}
+
+priv fn ct_eval_node(mut ctx: EvalCtx, node: JinjaNode) fails { ChatTemplateError } {
+    ct_tick(mut ctx)?
+    match node {
+        .Text { text } => {
+            ct_emit_piece(mut ctx, Piece { text: text.clone(), kind: .Markup })?
+        },
+        .Output { expr } => {
+            let v = ct_eval_expr(mut ctx, expr)?
+            ct_emit_val(mut ctx, v)?
+        },
+        .If { branches, else_body } => {
+            let taken = for br in branches {
+                let cond = ct_eval_expr(mut ctx, br.0)?
+                if ct_truthy(cond) {
+                    ct_eval_nodes(mut ctx, br.1)?
+                    break true
+                }
+            } else {
+                false
+            }
+            if !taken {
+                ct_eval_nodes(mut ctx, else_body)?
+            }
+        },
+        .For { names, iter, body, else_body } => {
+            ct_eval_for(mut ctx, names, iter, body, else_body)?
+        },
+        .Set { target, value } => {
+            let v = ct_eval_expr(mut ctx, value)?
+            ct_assign(mut ctx, target, v)?
+        },
+        .Macro { name, params, body } => {
+            ctx.macros.push(MacroDef { name: name.clone(), params: params.clone(), body: body.clone() })
+            ctx.scopes = ct_scope_assign(move ctx.scopes, name, JinjaVal.Macro { name: name.clone() })
+        },
+        .Pass { body } => {
+            ct_eval_nodes(mut ctx, body)?
+        },
+    }
+}
+
+priv fn ct_assign(mut ctx: EvalCtx, target: JinjaExpr, value: JinjaVal) fails { ChatTemplateError } {
+    match target {
+        .Name { name } => {
+            ctx.scopes = ct_scope_assign(move ctx.scopes, name, value)
+        },
+        .Attr { obj, name } => {
+            let base = ct_eval_expr(mut ctx, obj.get().clone())?
+            match base {
+                .Namespace { id } => {
+                    if id >= ctx.namespaces.len() {
+                        fail .Eval { message: "bad namespace" }
+                    }
+                    let row = ctx.namespaces[id].clone()
+                    ctx.namespaces[id] = ct_map_set(move row, name, value)
+                },
+                _ => fail .Eval { message: "cannot assign attribute" },
+            }
+        },
+        _ => fail .Eval { message: "invalid assignment target" },
+    }
+}
+
+priv fn ct_iter_items(v: JinjaVal) -> Vec<JinjaVal> fails { ChatTemplateError } {
+    match v {
+        .List(items) => items.clone(),
+        .Map(items) => {
+            let out: Vec<JinjaVal> = []
+            for item in items {
+                out.push(ct_markup_str(item.0))
+            }
+            out
+        },
+        .Str(pieces) => {
+            let chars = ct_piece_chars(pieces)
+            let out: Vec<JinjaVal> = []
+            for ch in chars {
+                out.push(JinjaVal.Str([Piece { text: ch.0.clone(), kind: ch.1 }]))
+            }
+            out
+        },
+        .Null => [],
+        .Undefined => [],
+        _ => fail .Eval { message: "value is not iterable" },
+    }
+}
+
+priv fn ct_copy_scalar(mut out: str, text: str, at: u64) -> u64 {
+    let c = std.text.scalar_at(text, at)
+    out.push(std.text.from_scalar(c))
+    ct_utf8_len(c)
+}
+
+priv fn ct_utf8_len(cpt: u32) -> u64 {
+    if cpt < 0x80 {
+        1
+    } else {
+        if cpt < 0x800 {
+            2
+        } else {
+            if cpt < 0x10000 {
+                3
+            } else {
+                4
+            }
+        }
+    }
+}
+
+priv fn ct_eval_for(mut ctx: EvalCtx, names: Vec<str>, iter: JinjaExpr, body: Vec<JinjaNode>, else_body: Vec<JinjaNode>) fails { ChatTemplateError } {
+    let seq_v = ct_eval_expr(mut ctx, iter)?
+    let items = if names.len() == 2 {
+        ct_pair_items(seq_v)?
+    } else {
+        ct_iter_items(seq_v)?
+    }
+    if items.len() == 0 {
+        ct_eval_nodes(mut ctx, else_body)?
+        return
+    }
+    ctx.scopes.push([])
+    let length = items.len()
+    for i in 0..length {
+        ctx.loop_iters += 1
+        if ctx.loop_iters > CT_MAX_LOOP_ITERS {
+            fail .EvalLimit
+        }
+        let item = items[i].clone()
+        if names.len() == 1 {
+            ctx.scopes = ct_scope_set(move ctx.scopes, names[0], item)
+        } else {
+            if names.len() == 2 {
+                match item {
+                    .List(pair) => {
+                        if pair.len() < 2 {
+                            fail .Eval { message: "cannot unpack loop item" }
+                        }
+                        ctx.scopes = ct_scope_set(move ctx.scopes, names[0], pair[0].clone())
+                        ctx.scopes = ct_scope_set(move ctx.scopes, names[1], pair[1].clone())
+                    },
+                    _ => fail .Eval { message: "cannot unpack loop item" },
+                }
+            } else {
+                fail .Eval { message: "unsupported unpack count" }
+            }
+        }
+        let prev = if i == 0 {
+            JinjaVal.Undefined
+        } else {
+            items[i - 1].clone()
+        }
+        let next = if i + 1 >= length {
+            JinjaVal.Undefined
+        } else {
+            items[i + 1].clone()
+        }
+        ctx.scopes = ct_scope_set(move ctx.scopes, "loop", JinjaVal.Loop { index0: i, length: length, prev: Box.new(prev), next: Box.new(next) })
+        ct_eval_nodes(mut ctx, body)?
+    }
+    if ctx.scopes.len() > 0 {
+        ctx.scopes.truncate(ctx.scopes.len() - 1)
+    }
+}
+
+priv fn ct_pair_items(v: JinjaVal) -> Vec<JinjaVal> fails { ChatTemplateError } {
+    match v {
+        .Map(items) => {
+            let out: Vec<JinjaVal> = []
+            for item in items {
+                out.push(JinjaVal.List([ct_markup_str(item.0), item.1.clone()]))
+            }
+            out
+        },
+        .List(items) => items.clone(),
+        _ => fail .Eval { message: "value is not iterable" },
+    }
+}
+
+priv fn ct_eval_expr(mut ctx: EvalCtx, expr: JinjaExpr) -> JinjaVal fails { ChatTemplateError } {
+    ct_enter(mut ctx)?
+    let result = match expr {
+        .Lit { value } => value.clone(),
+        .Name { name } => {
+            let found = ct_scope_get(ctx.scopes, name)
+            if found is .Undefined {
+                if ct_lookup_macro(ctx.macros, name) is .Some(_) {
+                    JinjaVal.Macro { name: name.clone() }
+                } else {
+                    .Undefined
+                }
+            } else {
+                found
+            }
+        },
+        .Attr { obj, name } => {
+            let base = ct_eval_expr(mut ctx, obj.get().clone())?
+            ct_get_attr(mut ctx, base, name)?
+        },
+        .Index { obj, key } => {
+            let base = ct_eval_expr(mut ctx, obj.get().clone())?
+            let k = ct_eval_expr(mut ctx, key.get().clone())?
+            ct_get_index(base, k)?
+        },
+        .Slice { obj, start, stop, step } => {
+            let base = ct_eval_expr(mut ctx, obj.get().clone())?
+            let s: Option<JinjaVal> = if start is .Some(e) {
+                .Some(ct_eval_expr(mut ctx, e.get().clone())?)
+            } else {
+                .None
+            }
+            let t: Option<JinjaVal> = if stop is .Some(e) {
+                .Some(ct_eval_expr(mut ctx, e.get().clone())?)
+            } else {
+                .None
+            }
+            let pstep: Option<JinjaVal> = if step is .Some(e) {
+                .Some(ct_eval_expr(mut ctx, e.get().clone())?)
+            } else {
+                .None
+            }
+            ct_slice(base, s, t, pstep)?
+        },
+        .Unary { op, expr: inner } => {
+            let v = ct_eval_expr(mut ctx, inner.get().clone())?
+            if op is .Not {
+                JinjaVal.Bool(!ct_truthy(v))
+            } else {
+                match v {
+                    .Int(n) => JinjaVal.Int(0 - n),
+                    .Float(n) => JinjaVal.Float(0.0 - n),
+                    _ => fail .Eval { message: "unary minus needs a number" },
+                }
+            }
+        },
+        .Binary { op, left, right } => {
+            ct_eval_binary(mut ctx, op, left.get().clone(), right.get().clone())?
+        },
+        .Ternary { cond, then_e, else_e } => {
+            let c = ct_eval_expr(mut ctx, cond.get().clone())?
+            if ct_truthy(c) {
+                ct_eval_expr(mut ctx, then_e.get().clone())?
+            } else {
+                ct_eval_expr(mut ctx, else_e.get().clone())?
+            }
+        },
+        .Call { callee, args, kwargs } => {
+            ct_eval_call(mut ctx, callee.get().clone(), args, kwargs)?
+        },
+        .Filter { expr: inner, name, args, kwargs } => {
+            let v = ct_eval_expr(mut ctx, inner.get().clone())?
+            ct_eval_filter(mut ctx, v, name, args, kwargs)?
+        },
+        .Test { expr: inner, name, negated, args } => {
+            let v = ct_eval_expr(mut ctx, inner.get().clone())?
+            let ok = ct_eval_test(v, name, args, mut ctx)?
+            JinjaVal.Bool(if negated {
+                !ok
+            } else {
+                ok
+            })
+        },
+        .ListLit { items } => {
+            let out: Vec<JinjaVal> = []
+            for it in items {
+                out.push(ct_eval_expr(mut ctx, it)?)
+            }
+            JinjaVal.List(out)
+        },
+        .DictLit { items } => {
+            let out: Vec<(str, JinjaVal)> = []
+            for it in items {
+                let k = ct_eval_expr(mut ctx, it.0)?
+                let v = ct_eval_expr(mut ctx, it.1)?
+                out.push((ct_val_text(k), v))
+            }
+            JinjaVal.Map(out)
+        },
+    }
+    ct_leave(mut ctx)
+    result
+}
+
+priv fn ct_eval_binary(mut ctx: EvalCtx, op: BinOp, left: JinjaExpr, right: JinjaExpr) -> JinjaVal fails { ChatTemplateError } {
+    if op is .And {
+        let a = ct_eval_expr(mut ctx, left)?
+        if !ct_truthy(a) {
+            return a
+        }
+        return ct_eval_expr(mut ctx, right)?
+    }
+    if op is .Or {
+        let a = ct_eval_expr(mut ctx, left)?
+        if ct_truthy(a) {
+            return a
+        }
+        return ct_eval_expr(mut ctx, right)?
+    }
+    let a = ct_eval_expr(mut ctx, left)?
+    let b = ct_eval_expr(mut ctx, right)?
+    match op {
+        .Add => ct_add(a, b)?,
+        .Sub => ct_arith(a, b, 1)?,
+        .Mul => ct_mul(mut ctx, a, b)?,
+        .FloorDiv => ct_arith(a, b, 2)?,
+        .Mod => ct_arith(a, b, 3)?,
+        .Concat => {
+            let pieces = ct_concat_pieces(ct_val_pieces(a), ct_val_pieces(b))
+            JinjaVal.Str(pieces)
+        },
+        .Eq => JinjaVal.Bool(ct_eq(a, b)),
+        .Ne => JinjaVal.Bool(!ct_eq(a, b)),
+        .Lt => ct_rel(a, b, 0)?,
+        .Le => ct_rel(a, b, 1)?,
+        .Gt => ct_rel(a, b, 2)?,
+        .Ge => ct_rel(a, b, 3)?,
+        .In => JinjaVal.Bool(ct_contains(b, a)),
+        .NotIn => JinjaVal.Bool(!ct_contains(b, a)),
+        .And => a,
+        .Or => a,
+    }
+}
+
+priv fn ct_add(a: JinjaVal, b: JinjaVal) -> JinjaVal fails { ChatTemplateError } {
+    match a {
+        .Str(pa) => {
+            match b {
+                .Str(pb) => JinjaVal.Str(ct_concat_pieces(pa, pb)),
+                _ => fail .Eval { message: "cannot add string and non-string" },
+            }
+        },
+        .List(xs) => {
+            match b {
+                .List(ys) => {
+                    let out = xs.clone()
+                    for y in ys {
+                        out.push(y.clone())
+                    }
+                    JinjaVal.List(out)
+                },
+                _ => fail .Eval { message: "cannot add list and non-list" },
+            }
+        },
+        _ => ct_arith(a, b, 0)?,
+    }
+}
+
+priv fn ct_sat_add_bytes(a: u64, b: u64) -> u64 {
+    if a > CT_MAX_OUTPUT || b > CT_MAX_OUTPUT - a {
+        CT_MAX_OUTPUT + 1
+    } else {
+        a + b
+    }
+}
+
+priv fn ct_value_estimated_bytes(v: JinjaVal, depth: u64) -> u64 {
+    if depth > CT_MAX_DEPTH {
+        return CT_MAX_OUTPUT + 1
+    }
+    match v {
+        .Null => 4,
+        .Undefined => 0,
+        .Bool(_) => 1,
+        .Int(_) => 8,
+        .Float(_) => 8,
+        .Str(pieces) => ct_pieces_text(pieces).len(),
+        .List(items) => {
+            let total: u64 = 8
+            for item in items {
+                total = ct_sat_add_bytes(total, ct_value_estimated_bytes(item, depth + 1))
+            }
+            total
+        },
+        .Map(items) => {
+            let total: u64 = 8
+            for item in items {
+                total = ct_sat_add_bytes(total, item.0.len())
+                total = ct_sat_add_bytes(total, ct_value_estimated_bytes(item.1, depth + 1))
+            }
+            total
+        },
+        .Namespace { id: _ } => 8,
+        .Macro { name } => name.len(),
+        .Loop { index0: _, length: _, prev, next } => {
+            let total = ct_value_estimated_bytes(prev.get().clone(), depth + 1)
+            ct_sat_add_bytes(total, ct_value_estimated_bytes(next.get().clone(), depth + 1))
+        },
+    }
+}
+
+priv fn ct_mul(mut ctx: EvalCtx, a: JinjaVal, b: JinjaVal) -> JinjaVal fails { ChatTemplateError } {
+    match a {
+        .Str(pa) => {
+            if ct_as_i64(b) is .Some(n) {
+                if n < 0 {
+                    fail .EvalLimit
+                }
+                if n == 0 {
+                    return JinjaVal.Str([])
+                }
+                let text_len = ct_pieces_text(pa).len()
+                if n.to_u64() > CT_MAX_STEPS || ctx.steps + n.to_u64() > CT_MAX_STEPS {
+                    fail .EvalLimit
+                }
+                if text_len > 0 && n.to_u64() > CT_MAX_OUTPUT / text_len {
+                    fail .EvalLimit
+                }
+                let pieces = pa.clone()
+                let i: i64 = 1
+                while i < n {
+                    ct_tick(mut ctx)?
+                    pieces = ct_concat_pieces(pieces, pa)
+                    i += 1
+                }
+                if ct_pieces_text(pieces).len() > CT_MAX_OUTPUT {
+                    fail .EvalLimit
+                }
+                return JinjaVal.Str(pieces)
+            }
+        },
+        .List(xs) => {
+            if ct_as_i64(b) is .Some(n) {
+                if n < 0 {
+                    fail .EvalLimit
+                }
+                if n == 0 || xs.len() == 0 {
+                    return JinjaVal.List([])
+                }
+                if n.to_u64() > CT_MAX_LOOP_ITERS || xs.len() > CT_MAX_LOOP_ITERS / n.to_u64() {
+                    fail .EvalLimit
+                }
+                if n.to_u64() > CT_MAX_STEPS || ctx.steps + n.to_u64() > CT_MAX_STEPS {
+                    fail .EvalLimit
+                }
+                let elem_bytes = ct_value_estimated_bytes(JinjaVal.List(xs.clone()), 0)
+                if elem_bytes > 0 && n.to_u64() > CT_MAX_OUTPUT / elem_bytes {
+                    fail .EvalLimit
+                }
+                let out: Vec<JinjaVal> = []
+                let i: i64 = 0
+                while i < n {
+                    ct_tick(mut ctx)?
+                    for x in xs {
+                        out.push(x.clone())
+                    }
+                    i += 1
+                }
+                return JinjaVal.List(out)
+            }
+        },
+        _ => {},
+    }
+    ct_arith(a, b, 4)?
+}
+
+priv fn ct_arith(a: JinjaVal, b: JinjaVal, kind: u8) -> JinjaVal fails { ChatTemplateError } {
+    let use_float = a is .Float(_) || b is .Float(_)
+    if use_float {
+        let .Some(x) = ct_as_f64(a) else {
+            fail .Eval { message: "arithmetic needs numbers" }
+        }
+        let .Some(y) = ct_as_f64(b) else {
+            fail .Eval { message: "arithmetic needs numbers" }
+        }
+        if kind == 0 {
+            return .Float(x + y)
+        }
+        if kind == 1 {
+            return .Float(x - y)
+        }
+        if kind == 2 {
+            if y == 0.0 {
+                fail .Eval { message: "division by zero" }
+            }
+            return .Int((x / y).to_i64())
+        }
+        if kind == 3 {
+            if y == 0.0 {
+                fail .Eval { message: "division by zero" }
+            }
+            return .Float(x - y * (x / y).to_i64().to_f64())
+        }
+        return .Float(x * y)
+    }
+    let .Some(x) = ct_as_i64(a) else {
+        fail .Eval { message: "arithmetic needs numbers" }
+    }
+    let .Some(y) = ct_as_i64(b) else {
+        fail .Eval { message: "arithmetic needs numbers" }
+    }
+    if kind == 0 {
+        return .Int(x + y)
+    }
+    if kind == 1 {
+        return .Int(x - y)
+    }
+    if kind == 2 {
+        if y == 0 {
+            fail .Eval { message: "division by zero" }
+        }
+        return .Int(x / y)
+    }
+    if kind == 3 {
+        if y == 0 {
+            fail .Eval { message: "division by zero" }
+        }
+        return .Int(x % y)
+    }
+    .Int(x * y)
+}
+
+priv fn ct_rel(a: JinjaVal, b: JinjaVal, kind: u8) -> JinjaVal fails { ChatTemplateError } {
+    let .Some(c) = ct_cmp(a, b) else {
+        fail .Eval { message: "cannot compare values" }
+    }
+    if kind == 0 {
+        return .Bool(c < 0)
+    }
+    if kind == 1 {
+        return .Bool(c <= 0)
+    }
+    if kind == 2 {
+        return .Bool(c > 0)
+    }
+    .Bool(c >= 0)
+}
+
+priv fn ct_get_attr(mut ctx: EvalCtx, base: JinjaVal, name: str) -> JinjaVal fails { ChatTemplateError } {
+    match base {
+        .Map(items) => ct_map_get(items, name),
+        .Namespace { id } => {
+            if id >= ctx.namespaces.len() {
+                fail .Eval { message: "bad namespace" }
+            }
+            ct_map_get(ctx.namespaces[id], name)
+        },
+        .Loop { index0, length, prev, next } => {
+            if name == "index" {
+                return .Int((index0 + 1).to_i64())
+            }
+            if name == "index0" {
+                return .Int(index0.to_i64())
+            }
+            if name == "first" {
+                return .Bool(index0 == 0)
+            }
+            if name == "last" {
+                return .Bool(index0 + 1 == length)
+            }
+            if name == "length" {
+                return .Int(length.to_i64())
+            }
+            if name == "revindex" {
+                return .Int((length - index0).to_i64())
+            }
+            if name == "revindex0" {
+                return .Int((length - index0 - 1).to_i64())
+            }
+            if name == "previtem" {
+                return prev.get().clone()
+            }
+            if name == "nextitem" {
+                return next.get().clone()
+            }
+            .Undefined
+        },
+        .Str(_) => .Undefined,
+        .Undefined => .Undefined,
+        .Null => .Undefined,
+        _ => .Undefined,
+    }
+}
+
+priv fn ct_norm_index(len: u64, idx: i64) -> Option<u64> {
+    let n = idx
+    if n < 0 {
+        n = n + len.to_i64()
+    }
+    if n < 0 || n.to_u64() >= len {
+        return .None
+    }
+    .Some(n.to_u64())
+}
+
+priv fn ct_get_index(base: JinjaVal, key: JinjaVal) -> JinjaVal fails { ChatTemplateError } {
+    match base {
+        .List(items) => {
+            let .Some(idx) = ct_as_i64(key) else {
+                fail .Eval { message: "list index must be an integer" }
+            }
+            if ct_norm_index(items.len(), idx) is .Some(i) {
+                return items[i].clone()
+            }
+            .Undefined
+        },
+        .Str(pieces) => {
+            let .Some(idx) = ct_as_i64(key) else {
+                fail .Eval { message: "string index must be an integer" }
+            }
+            let chars = ct_piece_chars(pieces)
+            if ct_norm_index(chars.len(), idx) is .Some(i) {
+                return JinjaVal.Str([Piece { text: chars[i].0.clone(), kind: chars[i].1 }])
+            }
+            .Undefined
+        },
+        .Map(items) => ct_map_get(items, ct_val_text(key)),
+        .Namespace { id: _ } => .Undefined,
+        .Undefined => .Undefined,
+        .Null => .Undefined,
+        _ => .Undefined,
+    }
+}
+
+priv fn ct_str_chars(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.scalar_at(text, at)
+        out.push(std.text.from_scalar(c))
+        at += ct_utf8_len(c)
+    }
+    out
+}
+
+priv fn ct_slice(base: JinjaVal, start: Option<JinjaVal>, stop: Option<JinjaVal>, step: Option<JinjaVal>) -> JinjaVal fails { ChatTemplateError } {
+    let step_n: i64 = 1
+    if step is .Some(sv) {
+        let .Some(n) = ct_as_i64(sv) else {
+            fail .Eval { message: "slice step must be an integer" }
+        }
+        if n == 0 {
+            fail .Eval { message: "slice step cannot be zero" }
+        }
+        step_n = n
+    }
+    match base {
+        .List(items) => {
+            let idxs = ct_slice_indices(items.len(), start, stop, step_n)?
+            let out: Vec<JinjaVal> = []
+            for i in idxs {
+                out.push(items[i].clone())
+            }
+            .List(out)
+        },
+        .Str(pieces) => {
+            let chars = ct_piece_chars(pieces)
+            let idxs = ct_slice_indices(chars.len(), start, stop, step_n)?
+            let kept: Vec<(str, PieceKind)> = []
+            for i in idxs {
+                kept.push(chars[i].clone())
+            }
+            JinjaVal.Str(ct_chars_to_pieces(kept))
+        },
+        _ => fail .Eval { message: "value is not sliceable" },
+    }
+}
+
+priv fn ct_slice_indices(len: u64, start: Option<JinjaVal>, stop: Option<JinjaVal>, step: i64) -> Vec<u64> fails { ChatTemplateError } {
+    let n = len.to_i64()
+    let s: i64 = if step > 0 {
+        0
+    } else {
+        n - 1
+    }
+    let e: i64 = if step > 0 {
+        n
+    } else {
+        0 - 1
+    }
+    if start is .Some(sv) {
+        let .Some(v) = ct_as_i64(sv) else {
+            fail .Eval { message: "slice start must be an integer" }
+        }
+        s = v
+        if s < 0 {
+            s += n
+        }
+        if step > 0 {
+            if s < 0 {
+                s = 0
+            }
+            if s > n {
+                s = n
+            }
+        } else {
+            if s < 0 {
+                s = 0 - 1
+            }
+            if s >= n {
+                s = n - 1
+            }
+        }
+    }
+    if stop is .Some(tv) {
+        let .Some(v) = ct_as_i64(tv) else {
+            fail .Eval { message: "slice stop must be an integer" }
+        }
+        e = v
+        if e < 0 {
+            e += n
+        }
+        if step > 0 {
+            if e < 0 {
+                e = 0
+            }
+            if e > n {
+                e = n
+            }
+        } else {
+            if e < 0 {
+                e = 0 - 1
+            }
+            if e >= n {
+                e = n - 1
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    let i = s
+    if step > 0 {
+        while i < e {
+            if i >= 0 && i < n {
+                out.push(i.to_u64())
+            }
+            i += step
+        }
+    } else {
+        while i > e {
+            if i >= 0 && i < n {
+                out.push(i.to_u64())
+            }
+            i += step
+        }
+    }
+    out
+}
+
+priv fn ct_eval_call_args(mut ctx: EvalCtx, args: Vec<JinjaExpr>, kwargs: Vec<(str, JinjaExpr)>) -> (Vec<JinjaVal>, Vec<(str, JinjaVal)>) fails { ChatTemplateError } {
+    let av: Vec<JinjaVal> = []
+    for a in args {
+        av.push(ct_eval_expr(mut ctx, a)?)
+    }
+    let kv: Vec<(str, JinjaVal)> = []
+    for k in kwargs {
+        kv.push((k.0.clone(), ct_eval_expr(mut ctx, k.1)?))
+    }
+    (av, kv)
+}
+
+priv fn ct_kw_get(kwargs: Vec<(str, JinjaVal)>, key: str) -> JinjaVal {
+    ct_map_get(kwargs, key)
+}
+
+priv fn ct_eval_call(mut ctx: EvalCtx, callee: JinjaExpr, args: Vec<JinjaExpr>, kwargs: Vec<(str, JinjaExpr)>) -> JinjaVal fails { ChatTemplateError } {
+    match callee {
+        .Name { name } => {
+            if name == "raise_exception" {
+                let ev = ct_eval_call_args(mut ctx, args, kwargs)?
+                let msg = if ev.0.len() > 0 {
+                    ct_val_text(ev.0[0].clone())
+                } else {
+                    "template exception"
+                }
+                fail .TemplateException { message: msg }
+            }
+            if name == "namespace" {
+                let ev = ct_eval_call_args(mut ctx, args, kwargs)?
+                let items: Vec<(str, JinjaVal)> = []
+                if ev.0.len() > 0 {
+                    match ev.0[0] {
+                        .Map(m) => items = m.clone(),
+                        _ => {},
+                    }
+                }
+                for k in ev.1 {
+                    items = ct_map_set(move items, k.0, k.1)
+                }
+                let id = ctx.namespaces.len()
+                ctx.namespaces.push(items)
+                return JinjaVal.Namespace { id: id }
+            }
+            if name == "range" {
+                let ev = ct_eval_call_args(mut ctx, args, kwargs)?
+                return ct_builtin_range(ev.0)?
+            }
+            let found = ct_scope_get(ctx.scopes, name)
+            if found is .Macro { name: mname } {
+                return ct_call_macro(mut ctx, mname, args, kwargs)?
+            }
+            if ct_lookup_macro(ctx.macros, name) is .Some(_) {
+                return ct_call_macro(mut ctx, name, args, kwargs)?
+            }
+            fail .Eval { message: "unknown function" }
+        },
+        .Attr { obj, name } => {
+            let base = ct_eval_expr(mut ctx, obj.get().clone())?
+            let ev = ct_eval_call_args(mut ctx, args, kwargs)?
+            ct_call_method(mut ctx, base, name, ev.0, ev.1)?
+        },
+        _ => {
+            let v = ct_eval_expr(mut ctx, callee)?
+            match v {
+                .Macro { name } => ct_call_macro(mut ctx, name, args, kwargs)?,
+                _ => fail .Eval { message: "value is not callable" },
+            }
+        },
+    }
+}
+
+priv fn ct_builtin_range(args: Vec<JinjaVal>) -> JinjaVal fails { ChatTemplateError } {
+    let start: i64 = 0
+    let stop: i64 = 0
+    let step: i64 = 1
+    if args.len() == 1 {
+        let .Some(n) = ct_as_i64(args[0].clone()) else {
+            fail .Eval { message: "range needs integers" }
+        }
+        stop = n
+    } else {
+        if args.len() == 2 {
+            let .Some(a) = ct_as_i64(args[0].clone()) else {
+                fail .Eval { message: "range needs integers" }
+            }
+            let .Some(b) = ct_as_i64(args[1].clone()) else {
+                fail .Eval { message: "range needs integers" }
+            }
+            start = a
+            stop = b
+        } else {
+            if args.len() >= 3 {
+                let .Some(a) = ct_as_i64(args[0].clone()) else {
+                    fail .Eval { message: "range needs integers" }
+                }
+                let .Some(b) = ct_as_i64(args[1].clone()) else {
+                    fail .Eval { message: "range needs integers" }
+                }
+                let .Some(c) = ct_as_i64(args[2].clone()) else {
+                    fail .Eval { message: "range needs integers" }
+                }
+                start = a
+                stop = b
+                step = c
+            }
+        }
+    }
+    if step == 0 {
+        fail .Eval { message: "range step cannot be zero" }
+    }
+    let out: Vec<JinjaVal> = []
+    let i = start
+    if step > 0 {
+        while i < stop {
+            out.push(JinjaVal.Int(i))
+            i += step
+            if out.len() > CT_MAX_LOOP_ITERS {
+                fail .EvalLimit
+            }
+        }
+    } else {
+        while i > stop {
+            out.push(JinjaVal.Int(i))
+            i += step
+            if out.len() > CT_MAX_LOOP_ITERS {
+                fail .EvalLimit
+            }
+        }
+    }
+    .List(out)
+}
+
+priv fn ct_call_macro(mut ctx: EvalCtx, name: str, args: Vec<JinjaExpr>, kwargs: Vec<(str, JinjaExpr)>) -> JinjaVal fails { ChatTemplateError } {
+    let .Some(mac) = ct_lookup_macro(ctx.macros, name) else {
+        fail .Eval { message: "unknown macro" }
+    }
+    let ev = ct_eval_call_args(mut ctx, args, kwargs)?
+    ctx.scopes.push([])
+    for i in 0..mac.params.len() {
+        let pname = mac.params[i].0.clone()
+        let val = JinjaVal.Undefined
+        if i < ev.0.len() {
+            val = ev.0[i].clone()
+        } else {
+            let kw = ct_kw_get(ev.1, pname)
+            if !(kw is .Undefined) {
+                val = kw
+            } else {
+                if mac.params[i].1 is .Some(def) {
+                    val = ct_eval_expr(mut ctx, def)?
+                }
+            }
+        }
+        ctx.scopes = ct_scope_set(move ctx.scopes, pname, val)
+    }
+    let saved = std.mem.take(mut ctx.pieces)
+    ct_eval_nodes(mut ctx, mac.body)?
+    let rendered = std.mem.take(mut ctx.pieces)
+    ctx.pieces = saved
+    if ctx.scopes.len() > 0 {
+        ctx.scopes.truncate(ctx.scopes.len() - 1)
+    }
+    JinjaVal.Str(rendered)
+}
+
+priv fn ct_strip_pieces(pieces: Vec<Piece>, chars: Option<str>, left: bool, right: bool) -> Vec<Piece> {
+    let units = ct_piece_chars(pieces)
+    let start: u64 = 0
+    let end: u64 = units.len()
+    if left {
+        while start < end {
+            let ch = units[start].0.clone()
+            let drop = if chars is .Some(set) {
+                set.contains(ch)
+            } else {
+                ct_char_is_ws(ch)
+            }
+            if !drop {
+                break
+            }
+            start += 1
+        }
+    }
+    if right {
+        while end > start {
+            let ch = units[end - 1].0.clone()
+            let drop = if chars is .Some(set) {
+                set.contains(ch)
+            } else {
+                ct_char_is_ws(ch)
+            }
+            if !drop {
+                break
+            }
+            end -= 1
+        }
+    }
+    let kept: Vec<(str, PieceKind)> = []
+    let i = start
+    while i < end {
+        kept.push(units[i].clone())
+        i += 1
+    }
+    ct_chars_to_pieces(kept)
+}
+
+priv fn ct_split_pieces(pieces: Vec<Piece>, sep: str, ws: bool) -> Vec<JinjaVal> {
+    let text = ct_pieces_text(pieces)
+    let parts = if ws {
+        ct_split_ws(text)
+    } else {
+        text.split(sep)
+    }
+    let chars = ct_piece_chars(pieces)
+    let out: Vec<JinjaVal> = []
+    let at: u64 = 0
+    for part in parts {
+        if part.len() == 0 {
+            out.push(JinjaVal.Str([]))
+            continue
+        }
+        let found = false
+        while at < chars.len() {
+            let window = std.text.with_capacity(0)
+            let look = at
+            while look < chars.len() && window.len() < part.len() {
+                window.push(chars[look].0)
+                look += 1
+            }
+            if window == part {
+                let kept: Vec<(str, PieceKind)> = []
+                let i = at
+                while i < look {
+                    kept.push(chars[i].clone())
+                    i += 1
+                }
+                out.push(JinjaVal.Str(ct_chars_to_pieces(kept)))
+                at = look
+                found = true
+                break
+            }
+            at += 1
+        }
+        if !found {
+            out.push(JinjaVal.Str([Piece { text: part.clone(), kind: ct_safe_kind(pieces) }]))
+        }
+    }
+    out
+}
+
+priv fn ct_replace_pieces(pieces: Vec<Piece>, from: str, to: str) -> Vec<Piece> {
+    if from.len() == 0 {
+        return pieces.clone()
+    }
+    let chars = ct_piece_chars(pieces)
+    let needle = ct_piece_chars([Piece { text: from.clone(), kind: .Markup }])
+    let insert = ct_piece_chars([Piece { text: to.clone(), kind: ct_safe_kind(pieces) }])
+    let kept: Vec<(str, PieceKind)> = []
+    let i: u64 = 0
+    while i < chars.len() {
+        let matched = needle.len() > 0 && i + needle.len() <= chars.len()
+        if matched {
+            let j: u64 = 0
+            while j < needle.len() {
+                if chars[i + j].0 != needle[j].0 {
+                    matched = false
+                    break
+                }
+                j += 1
+            }
+        }
+        if matched {
+            for ch in insert {
+                kept.push(ch.clone())
+            }
+            i += needle.len()
+        } else {
+            kept.push(chars[i].clone())
+            i += 1
+        }
+    }
+    ct_chars_to_pieces(kept)
+}
+
+priv fn ct_call_method(mut ctx: EvalCtx, base: JinjaVal, name: str, args: Vec<JinjaVal>, kwargs: Vec<(str, JinjaVal)>) -> JinjaVal fails { ChatTemplateError } {
+    match base {
+        .Str(pieces) => {
+            let text = ct_pieces_text(pieces)
+            if name == "strip" || name == "lstrip" || name == "rstrip" {
+                let chars: Option<str> = .None
+                if args.len() > 0 {
+                    chars = .Some(ct_val_text(args[0].clone()))
+                }
+                let left = name != "rstrip"
+                let right = name != "lstrip"
+                return JinjaVal.Str(ct_strip_pieces(pieces, chars, left, right))
+            }
+            if name == "startswith" {
+                if args.len() == 0 {
+                    fail .Eval { message: "startswith needs a prefix" }
+                }
+                return .Bool(text.starts_with(ct_val_text(args[0].clone())))
+            }
+            if name == "endswith" {
+                if args.len() == 0 {
+                    fail .Eval { message: "endswith needs a suffix" }
+                }
+                return .Bool(text.ends_with(ct_val_text(args[0].clone())))
+            }
+            if name == "split" {
+                if args.len() == 0 {
+                    return .List(ct_split_pieces(pieces, " ", true))
+                }
+                return .List(ct_split_pieces(pieces, ct_val_text(args[0].clone()), false))
+            }
+            if name == "replace" {
+                if args.len() < 2 {
+                    fail .Eval { message: "replace needs two arguments" }
+                }
+                return JinjaVal.Str(ct_replace_pieces(pieces, ct_val_text(args[0].clone()), ct_val_text(args[1].clone())))
+            }
+            if name == "lower" {
+                return JinjaVal.Str(ct_map_piece_text(pieces, false))
+            }
+            if name == "upper" {
+                return JinjaVal.Str(ct_map_piece_text(pieces, true))
+            }
+            fail .Eval { message: "unknown string method" }
+        },
+        .Map(items) => {
+            if name == "items" {
+                let out: Vec<JinjaVal> = []
+                for item in items {
+                    out.push(JinjaVal.List([ct_markup_str(item.0), item.1.clone()]))
+                }
+                return .List(out)
+            }
+            if name == "keys" {
+                let out: Vec<JinjaVal> = []
+                for item in items {
+                    out.push(ct_markup_str(item.0))
+                }
+                return .List(out)
+            }
+            if name == "values" {
+                let out: Vec<JinjaVal> = []
+                for item in items {
+                    out.push(item.1.clone())
+                }
+                return .List(out)
+            }
+            if name == "get" {
+                if args.len() == 0 {
+                    fail .Eval { message: "get needs a key" }
+                }
+                let found = ct_map_get(items, ct_val_text(args[0].clone()))
+                if found is .Undefined {
+                    if args.len() > 1 {
+                        return args[1].clone()
+                    }
+                    return .Null
+                }
+                return found
+            }
+            fail .Eval { message: "unknown mapping method" }
+        },
+        .Namespace { id } => {
+            if id >= ctx.namespaces.len() {
+                fail .Eval { message: "bad namespace" }
+            }
+            ct_call_method(mut ctx, JinjaVal.Map(ctx.namespaces[id].clone()), name, args, kwargs)?
+        },
+        .List(items) => {
+            if name == "copy" {
+                return .List(items.clone())
+            }
+            fail .Eval { message: "unknown list method" }
+        },
+        _ => fail .Eval { message: "unknown method" },
+    }
+}
+
+priv fn ct_split_ws(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        while i < text.len() && ct_is_ws_byte(text.byte(i)) {
+            i += 1
+        }
+        if i >= text.len() {
+            break
+        }
+        let start = i
+        while i < text.len() && !ct_is_ws_byte(text.byte(i)) {
+            i += 1
+        }
+        out.push(ct_substr(text, start, i))
+    }
+    out
+}
+
+priv fn ct_eval_filter(mut ctx: EvalCtx, v: JinjaVal, name: str, args: Vec<JinjaExpr>, kwargs: Vec<(str, JinjaExpr)>) -> JinjaVal fails { ChatTemplateError } {
+    let ev = ct_eval_call_args(mut ctx, args, kwargs)?
+    if name == "tojson" {
+        let kind = ct_val_has_data(v)
+        let text = ct_tojson(v)
+        if kind {
+            return ct_data_str(text)
+        }
+        return ct_markup_str(text)
+    }
+    if name == "trim" || name == "strip" {
+        return ct_call_method(mut ctx, v, "strip", ev.0, ev.1)?
+    }
+    if name == "default" || name == "d" {
+        let fallback = if ev.0.len() > 0 {
+            ev.0[0].clone()
+        } else {
+            ct_markup_str("")
+        }
+        let use_bool = false
+        if ev.0.len() > 1 {
+            use_bool = ct_truthy(ev.0[1].clone())
+        }
+        if v is .Undefined {
+            return fallback
+        }
+        if use_bool && !ct_truthy(v) {
+            return fallback
+        }
+        return v.clone()
+    }
+    if name == "length" {
+        match v {
+            .Str(pieces) => return .Int(ct_str_chars(ct_pieces_text(pieces)).len().to_i64()),
+            .List(items) => return .Int(items.len().to_i64()),
+            .Map(items) => return .Int(items.len().to_i64()),
+            .Undefined => return .Int(0),
+            .Null => return .Int(0),
+            _ => fail .Eval { message: "length needs a sequence" },
+        }
+    }
+    if name == "join" {
+        let sep = if ev.0.len() > 0 {
+            ct_val_text(ev.0[0].clone())
+        } else {
+            ""
+        }
+        match v {
+            .List(items) => {
+                let pieces: Vec<Piece> = []
+                for i in 0..items.len() {
+                    if i > 0 {
+                        pieces = ct_concat_pieces(pieces, [Piece { text: sep.clone(), kind: .Markup }])
+                    }
+                    pieces = ct_concat_pieces(pieces, ct_val_pieces(items[i].clone()))
+                }
+                return JinjaVal.Str(pieces)
+            },
+            _ => fail .Eval { message: "join needs a list" },
+        }
+    }
+    if name == "split" {
+        return ct_call_method(mut ctx, v, "split", ev.0, ev.1)?
+    }
+    if name == "replace" {
+        return ct_call_method(mut ctx, v, "replace", ev.0, ev.1)?
+    }
+    if name == "first" {
+        match v {
+            .List(items) => {
+                if items.len() == 0 {
+                    return .Undefined
+                }
+                return items[0].clone()
+            },
+            .Str(pieces) => {
+                let chars = ct_piece_chars(pieces)
+                if chars.len() == 0 {
+                    return .Undefined
+                }
+                return JinjaVal.Str([Piece { text: chars[0].0.clone(), kind: chars[0].1 }])
+            },
+            _ => fail .Eval { message: "first needs a sequence" },
+        }
+    }
+    if name == "last" {
+        match v {
+            .List(items) => {
+                if items.len() == 0 {
+                    return .Undefined
+                }
+                return items[items.len() - 1].clone()
+            },
+            .Str(pieces) => {
+                let chars = ct_piece_chars(pieces)
+                if chars.len() == 0 {
+                    return .Undefined
+                }
+                let last = chars.len() - 1
+                return JinjaVal.Str([Piece { text: chars[last].0.clone(), kind: chars[last].1 }])
+            },
+            _ => fail .Eval { message: "last needs a sequence" },
+        }
+    }
+    if name == "items" {
+        return ct_call_method(mut ctx, v, "items", ev.0, ev.1)?
+    }
+    if name == "lower" {
+        return ct_call_method(mut ctx, v, "lower", ev.0, ev.1)?
+    }
+    if name == "upper" {
+        return ct_call_method(mut ctx, v, "upper", ev.0, ev.1)?
+    }
+    if name == "string" {
+        return JinjaVal.Str(ct_val_pieces(v))
+    }
+    if name == "int" {
+        if ct_as_i64(v) is .Some(n) {
+            return .Int(n)
+        }
+        if ev.0.len() > 0 {
+            return ev.0[0].clone()
+        }
+        return .Int(0)
+    }
+    if name == "list" {
+        match v {
+            .List(items) => return .List(items.clone()),
+            .Str(_) => return .List(ct_iter_items(v)?),
+            .Map(items) => {
+                let out: Vec<JinjaVal> = []
+                for item in items {
+                    out.push(ct_markup_str(item.0))
+                }
+                return .List(out)
+            },
+            _ => return .List([]),
+        }
+    }
+    if name == "selectattr" || name == "rejectattr" {
+        return ct_filter_attr(v, name == "rejectattr", ev.0)?
+    }
+    if name == "map" {
+        return ct_filter_map(mut ctx, v, ev.0, ev.1)?
+    }
+    if name == "reverse" {
+        match v {
+            .List(items) => {
+                let out = items.clone()
+                out.reverse()
+                return .List(out)
+            },
+            .Str(pieces) => {
+                let chars = ct_piece_chars(pieces)
+                chars.reverse()
+                return JinjaVal.Str(ct_chars_to_pieces(chars))
+            },
+            _ => fail .Eval { message: "reverse needs a sequence" },
+        }
+    }
+    if name == "startswith" {
+        return ct_call_method(mut ctx, v, "startswith", ev.0, ev.1)?
+    }
+    if name == "endswith" {
+        return ct_call_method(mut ctx, v, "endswith", ev.0, ev.1)?
+    }
+    if name == "safe" {
+        return v.clone()
+    }
+    fail .Eval { message: "unknown filter" }
+}
+
+priv fn ct_val_has_data(v: JinjaVal) -> bool {
+    match v {
+        .Str(pieces) => {
+            for p in pieces {
+                if p.kind is .Data {
+                    return true
+                }
+            }
+            false
+        },
+        .List(items) => {
+            for item in items {
+                if ct_val_has_data(item) {
+                    return true
+                }
+            }
+            false
+        },
+        .Map(items) => {
+            for item in items {
+                if ct_val_has_data(item.1) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn ct_filter_attr(v: JinjaVal, reject: bool, args: Vec<JinjaVal>) -> JinjaVal fails { ChatTemplateError } {
+    if args.len() == 0 {
+        fail .Eval { message: "selectattr needs a name" }
+    }
+    let attr = ct_val_text(args[0].clone())
+    match v {
+        .List(items) => {
+            let out: Vec<JinjaVal> = []
+            for item in items {
+                let got = match item {
+                    .Map(m) => ct_map_get(m, attr),
+                    _ => JinjaVal.Undefined,
+                }
+                let keep = if args.len() == 1 {
+                    ct_truthy(got)
+                } else {
+                    if args.len() >= 3 {
+                        ct_eq(got, args[2])
+                    } else {
+                        ct_truthy(got)
+                    }
+                }
+                if reject {
+                    keep = !keep
+                }
+                if keep {
+                    out.push(item.clone())
+                }
+            }
+            .List(out)
+        },
+        _ => fail .Eval { message: "selectattr needs a list" },
+    }
+}
+
+priv fn ct_filter_map(mut ctx: EvalCtx, v: JinjaVal, args: Vec<JinjaVal>, kwargs: Vec<(str, JinjaVal)>) -> JinjaVal fails { ChatTemplateError } {
+    let items = match v {
+        .List(xs) => xs.clone(),
+        _ => fail .Eval { message: "map needs a list" },
+    }
+    let attr = ct_kw_get(kwargs, "attribute")
+    let out: Vec<JinjaVal> = []
+    if !(attr is .Undefined) {
+        let name = ct_val_text(attr)
+        for item in items {
+            match item {
+                .Map(m) => out.push(ct_map_get(m, name)),
+                _ => out.push(JinjaVal.Undefined),
+            }
+        }
+        return .List(out)
+    }
+    if args.len() == 0 {
+        fail .Eval { message: "map needs a filter or attribute" }
+    }
+    let fname = ct_val_text(args[0].clone())
+    let rest: Vec<JinjaVal> = []
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+    for item in items {
+        if fname == "lower" || fname == "upper" || fname == "trim" || fname == "strip" || fname == "string" || fname == "int" || fname == "tojson" {
+            out.push(ct_eval_filter_vals(mut ctx, item, fname, rest)?)
+        } else {
+            out.push(ct_call_method(mut ctx, item, fname, rest, [])?)
+        }
+    }
+    .List(out)
+}
+
+priv fn ct_eval_filter_vals(mut ctx: EvalCtx, v: JinjaVal, name: str, args: Vec<JinjaVal>) -> JinjaVal fails { ChatTemplateError } {
+    let dummy_args: Vec<JinjaExpr> = []
+    let dummy_kwargs: Vec<(str, JinjaExpr)> = []
+    if name == "tojson" {
+        return ct_eval_filter(mut ctx, v, name, dummy_args, dummy_kwargs)?
+    }
+    if args.len() == 0 {
+        return ct_eval_filter(mut ctx, v, name, dummy_args, dummy_kwargs)?
+    }
+    ct_call_method(mut ctx, v, name, args, [])?
+}
+
+priv fn ct_eval_test(v: JinjaVal, name: str, args: Vec<JinjaExpr>, mut ctx: EvalCtx) -> bool fails { ChatTemplateError } {
+    if name == "defined" {
+        return !(v is .Undefined)
+    }
+    if name == "undefined" {
+        return v is .Undefined
+    }
+    if name == "none" {
+        return v is .Null
+    }
+    if name == "string" {
+        return v is .Str(_)
+    }
+    if name == "mapping" {
+        return v is .Map(_) || v is .Namespace { .. }
+    }
+    if name == "iterable" {
+        return v is .List(_) || v is .Map(_) || v is .Str(_)
+    }
+    if name == "sequence" {
+        return v is .List(_) || v is .Str(_)
+    }
+    if name == "number" {
+        return v is .Int(_) || v is .Float(_)
+    }
+    if name == "boolean" {
+        return v is .Bool(_)
+    }
+    if name == "true" {
+        return v is .Bool(true)
+    }
+    if name == "false" {
+        return v is .Bool(false)
+    }
+    if name == "eq" || name == "equalto" || name == "==" {
+        if args.len() == 0 {
+            fail .Eval { message: "eq test needs a value" }
+        }
+        let other = ct_eval_expr(mut ctx, args[0].clone())?
+        return ct_eq(v, other)
+    }
+    fail .Eval { message: "unknown test" }
+}
+
+priv fn ct_template_has(src: str, needle: str) -> bool {
+    src.contains(needle)
+}
+
+priv fn map_thinking_effort(template_src: str, thinking: ThinkingLevel) -> str {
+    match thinking {
+        .Off => "off",
+        .Low => "low",
+        .Medium => {
+            if ct_template_has(template_src, "\"medium\"") || ct_template_has(template_src, "'medium'") {
+                "medium"
+            } else {
+                if ct_template_has(template_src, "low") {
+                    "low"
+                } else {
+                    "medium"
+                }
+            }
+        },
+        .High => "high",
+        .XHigh => "xhigh",
+    }
+}
+
+priv fn ct_thinking_conflict(template_src: str) -> bool {
+    if !ct_template_has(template_src, "reasoning_effort") {
+        return false
+    }
+    if !ct_template_has(template_src, "enable_thinking") {
+        return false
+    }
+    if !ct_template_has(template_src, "raise_exception") {
+        return false
+    }
+    let both = ct_template_has(template_src, "reasoning_effort") && ct_template_has(template_src, "enable_thinking")
+    both && (ct_template_has(template_src, "both") || ct_template_has(template_src, "conflict") || ct_template_has(template_src, "either"))
+}
+
+priv fn ct_tool_call_val(tc: ChatToolCall) -> JinjaVal {
+    let args = ct_parse_json_or_str(tc.arguments_json, true)
+    let fn_map: Vec<(str, JinjaVal)> = [
+        ("name", ct_markup_str(tc.name)),
+        ("arguments", args.clone()),
+    ]
+    let items: Vec<(str, JinjaVal)> = []
+    if tc.id is .Some(id) {
+        items.push(("id", ct_markup_str(id)))
+    } else {
+        items.push(("id", JinjaVal.Null))
+    }
+    items.push(("type", ct_markup_str("function")))
+    items.push(("name", ct_markup_str(tc.name)))
+    items.push(("arguments", args.clone()))
+    items.push(("function", JinjaVal.Map(fn_map)))
+    .Map(items)
+}
+
+priv fn ct_message_val(msg: ChatMessage) -> JinjaVal {
+    let calls: Vec<JinjaVal> = []
+    for tc in msg.tool_calls {
+        calls.push(ct_tool_call_val(tc))
+    }
+    let items: Vec<(str, JinjaVal)> = [
+        ("role", ct_markup_str(msg.role)),
+        ("content", ct_data_str(msg.content)),
+    ]
+    if msg.reasoning_content is .Some(rc) {
+        items.push(("reasoning_content", ct_data_str(rc)))
+    } else {
+        items.push(("reasoning_content", JinjaVal.Null))
+    }
+    items.push(("tool_calls", JinjaVal.List(calls)))
+    if msg.tool_call_id is .Some(id) {
+        items.push(("tool_call_id", ct_markup_str(id)))
+    } else {
+        items.push(("tool_call_id", JinjaVal.Null))
+    }
+    if msg.name is .Some(n) {
+        items.push(("name", ct_markup_str(n)))
+    } else {
+        items.push(("name", JinjaVal.Null))
+    }
+    .Map(items)
+}
+
+priv fn ct_tool_val(tool: ChatToolDef) -> JinjaVal {
+    let params = ct_parse_json_or_str(tool.parameters_json, false)
+    let fn_map: Vec<(str, JinjaVal)> = [
+        ("name", ct_markup_str(tool.name)),
+        ("description", ct_markup_str(tool.description)),
+        ("parameters", params.clone()),
+    ]
+    .Map([
+        ("type", ct_markup_str("function")),
+        ("function", JinjaVal.Map(fn_map)),
+        ("name", ct_markup_str(tool.name)),
+        ("description", ct_markup_str(tool.description)),
+        ("parameters", params),
+    ])
+}
+
+priv fn ct_bind_chat(mut ctx: EvalCtx, template_src: str, messages: [ChatMessage], tools: [ChatToolDef], opts: ChatRenderOptions) {
+    let msg_vals: Vec<JinjaVal> = []
+    for m in messages {
+        msg_vals.push(ct_message_val(m))
+    }
+    let tool_vals: Vec<JinjaVal> = []
+    for t in tools {
+        tool_vals.push(ct_tool_val(t))
+    }
+    ctx.scopes = ct_scope_set(move ctx.scopes, "messages", JinjaVal.List(msg_vals))
+    ctx.scopes = ct_scope_set(move ctx.scopes, "tools", JinjaVal.List(tool_vals))
+    ctx.scopes = ct_scope_set(move ctx.scopes, "add_generation_prompt", JinjaVal.Bool(opts.add_generation_prompt))
+    ctx.scopes = ct_scope_set(move ctx.scopes, "preserve_thinking", JinjaVal.Bool(opts.preserve_thinking))
+    if opts.bos_token is .Some(bos) {
+        ctx.scopes = ct_scope_set(move ctx.scopes, "bos_token", ct_markup_str(bos))
+    } else {
+        ctx.scopes = ct_scope_set(move ctx.scopes, "bos_token", ct_markup_str(""))
+    }
+    if opts.eos_token is .Some(eos) {
+        ctx.scopes = ct_scope_set(move ctx.scopes, "eos_token", ct_markup_str(eos))
+    } else {
+        ctx.scopes = ct_scope_set(move ctx.scopes, "eos_token", ct_markup_str(""))
+    }
+    let uses_effort = ct_template_has(template_src, "reasoning_effort")
+    let uses_enable = ct_template_has(template_src, "enable_thinking")
+    let conflict = ct_thinking_conflict(template_src)
+    if uses_effort && (!conflict || opts.thinking != ThinkingLevel.Off) {
+        ctx.scopes = ct_scope_set(move ctx.scopes, "reasoning_effort", ct_markup_str(map_thinking_effort(template_src, opts.thinking)))
+    }
+    if uses_enable && (!conflict || opts.thinking == ThinkingLevel.Off || !uses_effort) {
+        ctx.scopes = ct_scope_set(move ctx.scopes, "enable_thinking", JinjaVal.Bool(opts.thinking != ThinkingLevel.Off))
+    }
+}
+
+priv fn ct_new_ctx() -> EvalCtx {
+    EvalCtx {
+        scopes: [[]],
+        namespaces: [],
+        macros: [],
+        depth: 0,
+        steps: 0,
+        loop_iters: 0,
+        pieces: [],
+    }
+}
+
+priv fn render_chat_pieces(template_src: str, messages: [ChatMessage], tools: [ChatToolDef], opts: ChatRenderOptions) -> Vec<Piece> fails { ChatTemplateError } {
+    let nodes = ct_parse_template(template_src)?
+    let ctx = ct_new_ctx()
+    ct_bind_chat(mut ctx, template_src, messages, tools, opts)
+    ct_eval_nodes(mut ctx, nodes)?
+    ctx.pieces.clone()
+}
+
+priv fn render_chat_template(template_src: str, messages: [ChatMessage], tools: [ChatToolDef], opts: ChatRenderOptions) -> str fails { ChatTemplateError } {
+    let pieces = render_chat_pieces(template_src, messages, tools, opts)?
+    ct_pieces_text(pieces)
+}
+
+priv fn ct_map_tok_error(e: TokenizerError) -> ChatTemplateError {
+    match e {
+        .Io => .Tokenize,
+        .BadGguf { status: _ } => .Tokenize,
+        .MissingKey { key: _ } => .Tokenize,
+        .BadType { key: _, found: _ } => .Tokenize,
+        .Bounds => .Tokenize,
+        .InvalidUtf8 => .Tokenize,
+        .LengthMismatch { key: _, expected: _, found: _ } => .Tokenize,
+        .BadTokenId { key: _, id: _ } => .Tokenize,
+        .UnsupportedPreTokenizer { pre: _ } => .Tokenize,
+        .UnknownToken => .Tokenize,
+        .InvalidTokenId { id: _ } => .Tokenize,
+    }
+}
+
+priv fn ct_encode_markup(index: TokenizerIndex, text: str) -> Vec<u32> fails { ChatTemplateError } {
+    let ids = encode(index, text, true) catch {
+        e => fail ct_map_tok_error(e),
+    }
+    ids
+}
+
+priv fn ct_encode_plain(index: TokenizerIndex, text: str) -> Vec<u32> fails { ChatTemplateError } {
+    let segs: Vec<TextSegment> = [.Plain { text: text.clone() }]
+    let ids = encode_segments(index, segs) catch {
+        e => fail ct_map_tok_error(e),
+    }
+    ids
+}
+
+priv fn encode_chat_prompt(index: TokenizerIndex, template_src: str, messages: [ChatMessage], tools: [ChatToolDef], opts: ChatRenderOptions) -> Vec<u32> fails { ChatTemplateError } {
+    let pieces = render_chat_pieces(template_src, messages, tools, opts)?
+    let ids: Vec<u32> = []
+    for p in pieces {
+        let part = if p.kind is .Data {
+            ct_encode_plain(index, p.text)?
+        } else {
+            ct_encode_markup(index, p.text)?
+        }
+        for id in part {
+            ids.push(id)
+        }
+    }
+    ids
+}
+
+priv fn render_template_src(template_src: str, bindings: Vec<(str, JinjaVal)>) -> str fails { ChatTemplateError } {
+    let nodes = ct_parse_template(template_src)?
+    let ctx = ct_new_ctx()
+    for b in bindings {
+        ctx.scopes = ct_scope_set(move ctx.scopes, b.0, b.1)
+    }
+    ct_eval_nodes(mut ctx, nodes)?
+    ct_pieces_text(ctx.pieces)
+}
