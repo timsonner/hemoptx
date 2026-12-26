@@ -2337,6 +2337,134 @@ pub fn launch_imrope_f32(s: Session, func: u64, d_x: u64, d_pos: u64, d_out: u64
     let _ = launched
 }
 
+priv fn free_gqa_attn_f32_slots(p_q: u64, p_k: u64, p_v: u64, p_out: u64, p_nq: u64, p_nkv: u64, p_nh: u64, p_nhkv: u64, p_hd: u64, p_pos0: u64, p_scale: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_q)
+    free_ptr(p_k)
+    free_ptr(p_v)
+    free_ptr(p_out)
+    free_ptr(p_nq)
+    free_ptr(p_nkv)
+    free_ptr(p_nh)
+    free_ptr(p_nhkv)
+    free_ptr(p_hd)
+    free_ptr(p_pos0)
+    free_ptr(p_scale)
+}
+
+pub fn launch_gqa_attn_f32(s: Session, func: u64, d_q: u64, d_k: u64, d_v: u64, d_out: u64, n_q: u32, n_kv: u32, n_head: u32, n_head_kv: u32, head_dim: u32, pos0: u32, scale: f32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if n_q == 0 {
+        return
+    }
+    if n_kv == 0 {
+        return
+    }
+    if n_head == 0 {
+        return
+    }
+    if n_head_kv == 0 {
+        return
+    }
+    if head_dim == 0 {
+        return
+    }
+    if n_head % n_head_kv != 0 {
+        return
+    }
+    if pos0.to_u64() + n_q.to_u64() > 4294967296 {
+        return
+    }
+    let rows = n_q.to_u64() * n_head.to_u64()
+    if rows > 2147483647 {
+        return
+    }
+    let q_elems = rows * head_dim.to_u64()
+    if q_elems > 4294967295 {
+        return
+    }
+    if q_elems - 1 > 4611686018427387903 {
+        return
+    }
+    let kv_rows = n_kv.to_u64() * n_head_kv.to_u64()
+    if kv_rows > 4294967295 {
+        return
+    }
+    let kv_elems = kv_rows * head_dim.to_u64()
+    if kv_elems > 4294967295 {
+        return
+    }
+    if kv_elems - 1 > 4611686018427387903 {
+        return
+    }
+    if head_dim > 8192 {
+        return
+    }
+    let api = load_api(s.lib)?
+    let p_q: u64 = 0
+    let p_k: u64 = 0
+    let p_v: u64 = 0
+    let p_out: u64 = 0
+    let p_nq: u64 = 0
+    let p_nkv: u64 = 0
+    let p_nh: u64 = 0
+    let p_nhkv: u64 = 0
+    let p_hd: u64 = 0
+    let p_pos0: u64 = 0
+    let p_scale: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_q = slot_u64()?
+        p_k = slot_u64()?
+        p_v = slot_u64()?
+        p_out = slot_u64()?
+        p_nq = slot_i32()?
+        p_nkv = slot_i32()?
+        p_nh = slot_i32()?
+        p_nhkv = slot_i32()?
+        p_hd = slot_i32()?
+        p_pos0 = slot_i32()?
+        p_scale = slot_f32()?
+        write_u64(p_q, d_q)
+        write_u64(p_k, d_k)
+        write_u64(p_v, d_v)
+        write_u64(p_out, d_out)
+        std.ffi.MutPtr.from_raw<u32>(p_nq).write(n_q)
+        std.ffi.MutPtr.from_raw<u32>(p_nkv).write(n_kv)
+        std.ffi.MutPtr.from_raw<u32>(p_nh).write(n_head)
+        std.ffi.MutPtr.from_raw<u32>(p_nhkv).write(n_head_kv)
+        std.ffi.MutPtr.from_raw<u32>(p_hd).write(head_dim)
+        std.ffi.MutPtr.from_raw<u32>(p_pos0).write(pos0)
+        std.ffi.MutPtr.from_raw<f32>(p_scale).write(scale)
+        params = malloc_bytes(88)?
+        write_u64(params, p_q)
+        write_u64(params + 8, p_k)
+        write_u64(params + 16, p_v)
+        write_u64(params + 24, p_out)
+        write_u64(params + 32, p_nq)
+        write_u64(params + 40, p_nkv)
+        write_u64(params + 48, p_nh)
+        write_u64(params + 56, p_nhkv)
+        write_u64(params + 64, p_hd)
+        write_u64(params + 72, p_pos0)
+        write_u64(params + 80, p_scale)
+        let grid: u32 = rows.to_u32()
+        let block: u32 = 32
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_gqa_attn_f32_slots(p_q, p_k, p_v, p_out, p_nq, p_nkv, p_nh, p_nhkv, p_hd, p_pos0, p_scale, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_gqa_attn_f32_slots(p_q, p_k, p_v, p_out, p_nq, p_nkv, p_nh, p_nhkv, p_hd, p_pos0, p_scale, params)
+    let _ = launched
+}
+
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?
