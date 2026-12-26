@@ -1,0 +1,971 @@
+namespace hemoptx
+
+priv const STATE_ALIGN: u64 = 256
+priv const STATE_BUDGET_MARGIN: u64 = 268435456
+priv const GDN_CONV_KERNEL_SUPPORTED: u32 = 4
+priv const MAX_N_SEQS: u32 = 1024
+priv const MAX_VOCAB_SIZE: u32 = 16777216
+priv const SCRATCH_COUNT: u64 = 59
+priv const F32_BYTES: u64 = 4
+priv const F16_BYTES: u64 = 2
+priv const I32_BYTES: u64 = 4
+priv const STATE_Q8_BLOCK: u64 = 32
+
+@derive(Copy, Eq, Show)
+priv struct StateParams {
+    n_seqs: u32
+    max_ctx: u32
+    max_tokens: u32
+    n_logit_rows: u32
+    vocab_size: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct StateRegion {
+    offset: u64
+    bytes: u64
+}
+
+@derive(Eq, Show)
+priv struct LayerState {
+    layer: u32
+    kind: LayerKind
+    ple: bool
+    conv: StateRegion
+    ssm: StateRegion
+    ple_conv: StateRegion
+    k: StateRegion
+    v: StateRegion
+    qsa_raw: StateRegion
+    qsa_pooled: StateRegion
+}
+
+@derive(Copy, Eq, Show)
+priv enum ScratchId {
+    Tokens
+    Pos
+    PleRows
+    Embd
+    HcRes
+    HcNext
+    HcNorm
+    HcLoInject
+    HcLoAct
+    HcGate
+    HcMixed
+    HcInjectW
+    BlockOut
+    GdnQkvz
+    GdnBa
+    GdnConvIn
+    GdnConvOut
+    GdnQ
+    GdnK
+    GdnCore
+    GdnZ
+    GdnNormed
+    AttnQg
+    AttnQ
+    AttnK
+    AttnV
+    AttnOut
+    QsaIq
+    QsaIk
+    QsaPoolRows
+    QsaScores
+    QsaMask
+    QsaTop
+    QsaSel
+    QsaPoolIdxs
+    QsaTailIdxs
+    MoeLogits
+    MoeProbs
+    MoeIds
+    MoeW
+    MoeShexpGate
+    MoeExpGate
+    MoeExpUp
+    MoeExpAct
+    MoeExpDown
+    MoeSlots
+    MoeShared
+    MoeOut
+    PleEmbd
+    PleKey
+    PleValue
+    PleQuery
+    PleGated
+    PleNorm
+    PleConvIn
+    PleConvOut
+    Q8Scratch
+    HeadNorm
+    Logits
+}
+
+@derive(Eq, Show)
+priv struct StatePlan {
+    params: StateParams
+    seq_layers: Vec<LayerState>
+    seq_stride: u64
+    state_bytes: u64
+    scratch: Vec<StateRegion>
+    scratch_bytes: u64
+    device_bytes: u64
+    n_recurrent: u32
+    n_full_attention: u32
+    n_ple: u32
+    gdn_conv_hist: u32
+    gdn_conv_dim: u32
+    ple_conv_hist: u32
+    qsa_pool_cap: u32
+    qsa_top_cap: u32
+    qsa_sel_cap: u32
+}
+
+@derive(Eq, Show)
+priv struct Qwen4State {
+    plan: StatePlan
+    state_dptr: u64
+    scratch_dptr: u64
+    n_past: Vec<u32>
+    ple_prev: Vec<i32>
+    ple_prev_len: u32
+    ple_eos: i32
+}
+
+@derive(Eq, Show)
+priv enum StateError {
+    Cuda { source: CudaError }
+    ZeroDim { what: str }
+    TooLarge { what: str }
+    ContextTooLong { max_ctx: u32, context_length: u32 }
+    TokensExceedCtx { max_tokens: u32, max_ctx: u32 }
+    LogitRowsExceedTokens { n_logit_rows: u32, max_tokens: u32 }
+    UnsupportedConvKernel { kernel: u32 }
+    BadConfig { what: str }
+    SeqOutOfRange
+    LayerOutOfRange
+    WrongLayerKind
+    Overflow
+    Budget { needed: u64, free_bytes: u64 }
+}
+
+priv fn map_cuda_state(e: CudaError) -> StateError {
+    StateError.Cuda { source: e }
+}
+
+priv fn state_checked_add(a: u64, b: u64) -> u64 fails { StateError } {
+    if a > std.u64.MAX - b {
+        fail .Overflow
+    }
+    a + b
+}
+
+priv fn state_checked_mul(a: u64, b: u64) -> u64 fails { StateError } {
+    if a != 0 && b > std.u64.MAX / a {
+        fail .Overflow
+    }
+    a * b
+}
+
+priv fn align_state(x: u64) -> u64 fails { StateError } {
+    if x > std.u64.MAX - (STATE_ALIGN - 1) {
+        fail .Overflow
+    }
+    let y = x + (STATE_ALIGN - 1)
+    y - (y % STATE_ALIGN)
+}
+
+priv fn zero_slot() -> StateRegion {
+    StateRegion { offset: 0, bytes: 0 }
+}
+
+priv fn take_slot(cursor: u64, bytes: u64) -> (StateRegion, u64) fails { StateError } {
+    if bytes == 0 {
+        return (zero_slot(), cursor)
+    }
+    let offset = align_state(cursor)?
+    let next = state_checked_add(offset, bytes)?
+    (StateRegion { offset: offset, bytes: bytes }, next)
+}
+
+priv fn f32_bytes(elems: u64) -> u64 fails { StateError } {
+    state_checked_mul(elems, F32_BYTES)?
+}
+
+priv fn i32_bytes(elems: u64) -> u64 fails { StateError } {
+    state_checked_mul(elems, I32_BYTES)?
+}
+
+priv fn f16_bytes(elems: u64) -> u64 fails { StateError } {
+    state_checked_mul(elems, F16_BYTES)?
+}
+
+priv fn ceil_div_u64(a: u64, b: u64) -> u64 fails { StateError } {
+    if b == 0 {
+        fail .BadConfig { what: "divisor" }
+    }
+    let adj = state_checked_add(a, b - 1)?
+    adj / b
+}
+
+priv fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn require_nonzero_u32(value: u32, what: str) fails { StateError } {
+    if value < 1 {
+        fail .ZeroDim { what: what.clone() }
+    }
+}
+
+priv fn scratch_id_index(id: ScratchId) -> u64 {
+    match id {
+        .Tokens => 0,
+        .Pos => 1,
+        .PleRows => 2,
+        .Embd => 3,
+        .HcRes => 4,
+        .HcNext => 5,
+        .HcNorm => 6,
+        .HcLoInject => 7,
+        .HcLoAct => 8,
+        .HcGate => 9,
+        .HcMixed => 10,
+        .HcInjectW => 11,
+        .BlockOut => 12,
+        .GdnQkvz => 13,
+        .GdnBa => 14,
+        .GdnConvIn => 15,
+        .GdnConvOut => 16,
+        .GdnQ => 17,
+        .GdnK => 18,
+        .GdnCore => 19,
+        .GdnZ => 20,
+        .GdnNormed => 21,
+        .AttnQg => 22,
+        .AttnQ => 23,
+        .AttnK => 24,
+        .AttnV => 25,
+        .AttnOut => 26,
+        .QsaIq => 27,
+        .QsaIk => 28,
+        .QsaPoolRows => 29,
+        .QsaScores => 30,
+        .QsaMask => 31,
+        .QsaTop => 32,
+        .QsaSel => 33,
+        .QsaPoolIdxs => 34,
+        .QsaTailIdxs => 35,
+        .MoeLogits => 36,
+        .MoeProbs => 37,
+        .MoeIds => 38,
+        .MoeW => 39,
+        .MoeShexpGate => 40,
+        .MoeExpGate => 41,
+        .MoeExpUp => 42,
+        .MoeExpAct => 43,
+        .MoeExpDown => 44,
+        .MoeSlots => 45,
+        .MoeShared => 46,
+        .MoeOut => 47,
+        .PleEmbd => 48,
+        .PleKey => 49,
+        .PleValue => 50,
+        .PleQuery => 51,
+        .PleGated => 52,
+        .PleNorm => 53,
+        .PleConvIn => 54,
+        .PleConvOut => 55,
+        .Q8Scratch => 56,
+        .HeadNorm => 57,
+        .Logits => 58,
+    }
+}
+
+priv fn push_scratch(move scratch: Vec<StateRegion>, cursor: u64, bytes: u64) -> (Vec<StateRegion>, u64) fails { StateError } {
+    let placed = take_slot(cursor, bytes)?
+    scratch.push(placed.0)
+    (move scratch, placed.1)
+}
+
+priv fn max_head_count(cfg: Qwen4ExpConfig) -> u32 {
+    let m = 0
+    for v in cfg.head_count {
+        m = max_u32(m, v)
+    }
+    m
+}
+
+priv fn max_head_count_kv(cfg: Qwen4ExpConfig) -> u32 {
+    let m = 0
+    for v in cfg.head_count_kv {
+        m = max_u32(m, v)
+    }
+    m
+}
+
+priv fn max_expert_used(cfg: Qwen4ExpConfig) -> u32 {
+    let m = 0
+    for v in cfg.expert_used_count {
+        m = max_u32(m, v)
+    }
+    m
+}
+
+priv fn max_expert_ff(cfg: Qwen4ExpConfig) -> u32 {
+    let m = 0
+    for v in cfg.expert_feed_forward_length {
+        m = max_u32(m, v)
+    }
+    m
+}
+
+priv fn validate_state_params(cfg: Qwen4ExpConfig, params: StateParams) fails { StateError } {
+    require_nonzero_u32(params.n_seqs, "n_seqs")?
+    require_nonzero_u32(params.max_ctx, "max_ctx")?
+    require_nonzero_u32(params.max_tokens, "max_tokens")?
+    require_nonzero_u32(params.n_logit_rows, "n_logit_rows")?
+    require_nonzero_u32(params.vocab_size, "vocab_size")?
+    require_nonzero_u32(cfg.block_count, "block_count")?
+    require_nonzero_u32(cfg.embedding_length, "embedding_length")?
+    require_nonzero_u32(cfg.hc_count, "hc_count")?
+    if params.n_seqs > MAX_N_SEQS {
+        fail .TooLarge { what: "n_seqs" }
+    }
+    if params.vocab_size > MAX_VOCAB_SIZE {
+        fail .TooLarge { what: "vocab_size" }
+    }
+    if params.max_ctx > cfg.context_length {
+        fail .ContextTooLong { max_ctx: params.max_ctx, context_length: cfg.context_length }
+    }
+    if params.max_tokens > params.max_ctx {
+        fail .TokensExceedCtx { max_tokens: params.max_tokens, max_ctx: params.max_ctx }
+    }
+    if params.n_logit_rows > params.max_tokens {
+        fail .LogitRowsExceedTokens { n_logit_rows: params.n_logit_rows, max_tokens: params.max_tokens }
+    }
+    let hc_prod = state_checked_mul(cfg.hc_count.to_u64(), cfg.embedding_length.to_u64())?
+    if cfg.hc_dim.to_u64() != hc_prod {
+        fail .BadConfig { what: "hc_dim" }
+    }
+    if cfg.recurrent_layers.len() != cfg.block_count.to_u64() {
+        fail .BadConfig { what: "recurrent_layers" }
+    }
+    if cfg.compress_ratios.len() != cfg.block_count.to_u64() {
+        fail .BadConfig { what: "compress_ratios" }
+    }
+    if cfg.head_count.len() != cfg.block_count.to_u64() {
+        fail .BadConfig { what: "head_count" }
+    }
+    if cfg.head_count_kv.len() != cfg.block_count.to_u64() {
+        fail .BadConfig { what: "head_count_kv" }
+    }
+    if cfg.expert_used_count.len() != cfg.block_count.to_u64() {
+        fail .BadConfig { what: "expert_used_count" }
+    }
+    if cfg.expert_feed_forward_length.len() != cfg.block_count.to_u64() {
+        fail .BadConfig { what: "expert_feed_forward_length" }
+    }
+    if cfg.key_length != cfg.value_length {
+        fail .BadConfig { what: "key_length" }
+    }
+    let inner = state_checked_mul(cfg.ssm_state_size.to_u64(), cfg.ssm_time_step_rank.to_u64())?
+    if cfg.ssm_inner_size.to_u64() != inner {
+        fail .BadConfig { what: "ssm_inner_size" }
+    }
+    if cfg.ple.enabled {
+        if cfg.ple.conv_kernel < 1 || cfg.ple.ngram_size < 1 {
+            fail .BadConfig { what: "ple" }
+        }
+    }
+}
+
+priv fn resolve_compress_ratio(cfg: Qwen4ExpConfig) -> u32 fails { StateError } {
+    let ratio = 0
+    let saw_full = false
+    let saw_recurrent = false
+    for il in 0..cfg.block_count {
+        let .Some(kind) = cfg.layer_kind(il) else {
+            fail .BadConfig { what: "layer_kind" }
+        }
+        if kind is .Recurrent {
+            saw_recurrent = true
+        } else {
+            let kv = cfg.head_count_kv[il.to_u64()]
+            let heads = cfg.head_count[il.to_u64()]
+            if kv < 1 {
+                fail .BadConfig { what: "head_count_kv" }
+            }
+            if heads % kv != 0 {
+                fail .BadConfig { what: "head_count" }
+            }
+            let r = cfg.compress_ratios[il.to_u64()]
+            if r < 1 {
+                fail .BadConfig { what: "compress_ratios" }
+            }
+            if !saw_full {
+                ratio = r
+                saw_full = true
+            } else if r != ratio {
+                fail .BadConfig { what: "compress_ratios" }
+            }
+        }
+    }
+    if saw_recurrent && cfg.ssm_conv_kernel != GDN_CONV_KERNEL_SUPPORTED {
+        fail .UnsupportedConvKernel { kernel: cfg.ssm_conv_kernel }
+    }
+    if !saw_full {
+        ratio = cfg.indexer_compress_ratio
+    }
+    if ratio < 1 {
+        fail .BadConfig { what: "indexer_compress_ratio" }
+    }
+    if cfg.indexer_top_k < ratio {
+        fail .BadConfig { what: "indexer_top_k" }
+    }
+    ratio
+}
+
+priv fn plan_qwen4_state(cfg: Qwen4ExpConfig, params: StateParams) -> StatePlan fails { StateError } {
+    validate_state_params(cfg, params)?
+    let ratio = resolve_compress_ratio(cfg)?
+    require_nonzero_u32(cfg.ssm_state_size, "ssm_state_size")?
+    require_nonzero_u32(cfg.ssm_group_count, "ssm_group_count")?
+    require_nonzero_u32(cfg.ssm_time_step_rank, "ssm_time_step_rank")?
+    require_nonzero_u32(cfg.ssm_inner_size, "ssm_inner_size")?
+    require_nonzero_u32(cfg.key_length, "key_length")?
+    require_nonzero_u32(cfg.value_length, "value_length")?
+    require_nonzero_u32(cfg.hc_dim, "hc_dim")?
+    require_nonzero_u32(cfg.hc_low_rank, "hc_low_rank")?
+    require_nonzero_u32(cfg.indexer_head_count, "indexer_head_count")?
+    require_nonzero_u32(cfg.indexer_key_length, "indexer_key_length")?
+    require_nonzero_u32(cfg.expert_count, "expert_count")?
+    require_nonzero_u32(cfg.expert_shared_feed_forward_length, "expert_shared_feed_forward_length")?
+    if cfg.hc_dim % 32 != 0 {
+        fail .BadConfig { what: "hc_dim" }
+    }
+    let key_dim = state_checked_mul(cfg.ssm_state_size.to_u64(), cfg.ssm_group_count.to_u64())?
+    let conv_dim_u = state_checked_add(state_checked_mul(key_dim, 2)?, cfg.ssm_inner_size.to_u64())?
+    if conv_dim_u > 4294967295 {
+        fail .Overflow
+    }
+    let gdn_conv_dim = conv_dim_u.to_u32()
+    let gdn_conv_hist = if cfg.ssm_conv_kernel < 1 {
+        0
+    } else {
+        cfg.ssm_conv_kernel - 1
+    }
+    let ple_conv_hist = if cfg.ple.enabled {
+        let km1 = cfg.ple.conv_kernel - 1
+        let hist = state_checked_mul(km1.to_u64(), cfg.ple.ngram_size.to_u64())?
+        if hist > 4294967295 {
+            fail .Overflow
+        }
+        hist.to_u32()
+    } else {
+        0
+    }
+    let kvw = state_checked_mul(max_head_count_kv(cfg).to_u64(), cfg.key_length.to_u64())?
+    let pool_cap_u = ceil_div_u64(params.max_ctx.to_u64(), ratio.to_u64())?
+    if pool_cap_u > 4294967295 {
+        fail .Overflow
+    }
+    let qsa_pool_cap = pool_cap_u.to_u32()
+    let top_lim = cfg.indexer_top_k / ratio
+    let qsa_top_cap = if qsa_pool_cap < top_lim {
+        qsa_pool_cap
+    } else {
+        top_lim
+    }
+    let sel_u = state_checked_add(state_checked_mul(qsa_top_cap.to_u64(), ratio.to_u64())?, (ratio - 1).to_u64())?
+    if sel_u > 4294967295 {
+        fail .Overflow
+    }
+    let qsa_sel_cap = sel_u.to_u32()
+    let conv_bytes = f32_bytes(state_checked_mul(gdn_conv_hist.to_u64(), conv_dim_u)?)?
+    let ssm_elems = state_checked_mul(cfg.ssm_time_step_rank.to_u64(), state_checked_mul(cfg.ssm_state_size.to_u64(), cfg.ssm_state_size.to_u64())?)?
+    let ssm_bytes = f32_bytes(ssm_elems)?
+    let ple_bytes = f32_bytes(state_checked_mul(ple_conv_hist.to_u64(), cfg.hc_dim.to_u64())?)?
+    let kv_bytes = f32_bytes(state_checked_mul(params.max_ctx.to_u64(), kvw)?)?
+    let qsa_raw_bytes = f32_bytes(state_checked_mul(params.max_ctx.to_u64(), cfg.indexer_key_length.to_u64())?)?
+    let qsa_pooled_bytes = f32_bytes(state_checked_mul(pool_cap_u, cfg.indexer_key_length.to_u64())?)?
+    let seq_layers: Vec<LayerState> = []
+    let cursor = 0
+    let n_recurrent: u32 = 0
+    let n_full_attention: u32 = 0
+    let n_ple: u32 = 0
+    let one_u32: u32 = 1
+    for il in 0..cfg.block_count {
+        let .Some(kind) = cfg.layer_kind(il) else {
+            fail .BadConfig { what: "layer_kind" }
+        }
+        let ple = cfg.is_ple_layer(il)
+        if ple {
+            n_ple = n_ple + one_u32
+        }
+        let conv = zero_slot()
+        let ssm = zero_slot()
+        let ple_conv = zero_slot()
+        let k = zero_slot()
+        let v = zero_slot()
+        let qsa_raw = zero_slot()
+        let qsa_pooled = zero_slot()
+        if kind is .Recurrent {
+            n_recurrent = n_recurrent + one_u32
+            let placed_conv = take_slot(cursor, conv_bytes)?
+            conv = placed_conv.0
+            cursor = placed_conv.1
+            let placed_ssm = take_slot(cursor, ssm_bytes)?
+            ssm = placed_ssm.0
+            cursor = placed_ssm.1
+            if ple {
+                let placed_ple = take_slot(cursor, ple_bytes)?
+                ple_conv = placed_ple.0
+                cursor = placed_ple.1
+            }
+        } else {
+            n_full_attention = n_full_attention + one_u32
+            let placed_k = take_slot(cursor, kv_bytes)?
+            k = placed_k.0
+            cursor = placed_k.1
+            let placed_v = take_slot(cursor, kv_bytes)?
+            v = placed_v.0
+            cursor = placed_v.1
+            let placed_raw = take_slot(cursor, qsa_raw_bytes)?
+            qsa_raw = placed_raw.0
+            cursor = placed_raw.1
+            let placed_pooled = take_slot(cursor, qsa_pooled_bytes)?
+            qsa_pooled = placed_pooled.0
+            cursor = placed_pooled.1
+        }
+        seq_layers.push(LayerState {
+            layer: il,
+            kind: kind,
+            ple: ple,
+            conv: conv,
+            ssm: ssm,
+            ple_conv: ple_conv,
+            k: k,
+            v: v,
+            qsa_raw: qsa_raw,
+            qsa_pooled: qsa_pooled,
+        })
+    }
+    let seq_stride = align_state(cursor)?
+    let state_bytes = state_checked_mul(seq_stride, params.n_seqs.to_u64())?
+    let tt = state_checked_mul(params.max_tokens.to_u64(), params.n_seqs.to_u64())?
+    let n_embd = cfg.embedding_length.to_u64()
+    let hc_dim = cfg.hc_dim.to_u64()
+    let hc_count = cfg.hc_count.to_u64()
+    let hc_lo = cfg.hc_low_rank.to_u64()
+    let n_heads = max_head_count(cfg).to_u64()
+    let n_kv = max_head_count_kv(cfg).to_u64()
+    let head_dim = cfg.key_length.to_u64()
+    let idx_heads = cfg.indexer_head_count.to_u64()
+    let idx_dim = cfg.indexer_key_length.to_u64()
+    let n_expert = cfg.expert_count.to_u64()
+    let n_used = max_expert_used(cfg).to_u64()
+    let n_ff = max_expert_ff(cfg).to_u64()
+    let ple_heads = cfg.ple.n_heads.to_u64()
+    let ple_head_dim = cfg.ple.head_dim.to_u64()
+    if n_used < 1 || n_ff < 1 || n_heads < 1 || n_kv < 1 {
+        fail .BadConfig { what: "scratch_dims" }
+    }
+    if cfg.ple.enabled && (ple_heads < 1 || ple_head_dim < 1) {
+        fail .BadConfig { what: "ple_heads" }
+    }
+    let scratch: Vec<StateRegion> = []
+    let sc = 0
+    let added = push_scratch(move scratch, sc, i32_bytes(tt)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, i32_bytes(state_checked_mul(3, tt)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, i32_bytes(state_checked_mul(ple_heads, tt)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, n_embd)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, hc_dim)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, hc_dim)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, hc_dim)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, state_checked_add(hc_lo, hc_count)?)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, hc_lo)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, hc_dim)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, n_embd)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, hc_count)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, n_embd)?)?)?
+    scratch = move added.0
+    sc = added.1
+    let qkvz = state_checked_add(conv_dim_u, cfg.ssm_inner_size.to_u64())?
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, qkvz)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, state_checked_mul(2, cfg.ssm_time_step_rank.to_u64())?)?)?)?
+    scratch = move added.0
+    sc = added.1
+    let conv_cols = state_checked_add(gdn_conv_hist.to_u64(), params.max_tokens.to_u64())?
+    let conv_in = state_checked_mul(params.n_seqs.to_u64(), state_checked_mul(conv_dim_u, conv_cols)?)?
+    added = push_scratch(move scratch, sc, f32_bytes(conv_in)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, conv_dim_u)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, key_dim)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, key_dim)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, cfg.ssm_inner_size.to_u64())?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, cfg.ssm_inner_size.to_u64())?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, cfg.ssm_inner_size.to_u64())?)?)?
+    scratch = move added.0
+    sc = added.1
+    let qg = state_checked_mul(n_heads, state_checked_mul(head_dim, 2)?)?
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, qg)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, state_checked_mul(n_heads, head_dim)?)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, state_checked_mul(n_kv, head_dim)?)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, state_checked_mul(n_kv, cfg.value_length.to_u64())?)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, state_checked_mul(n_heads, cfg.value_length.to_u64())?)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, state_checked_mul(idx_heads, idx_dim)?)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, idx_dim)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, state_checked_mul(ratio.to_u64(), idx_dim)?)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, pool_cap_u)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f16_bytes(state_checked_mul(tt, pool_cap_u)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, i32_bytes(state_checked_mul(tt, qsa_top_cap.to_u64())?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, i32_bytes(state_checked_mul(tt, qsa_sel_cap.to_u64())?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, i32_bytes(state_checked_mul(pool_cap_u, ratio.to_u64())?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, i32_bytes(state_checked_mul(tt, (ratio - 1).to_u64())?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, n_expert)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, n_expert)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, i32_bytes(state_checked_mul(tt, n_used)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, n_used)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(tt)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, n_ff)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, n_ff)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, n_ff)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, n_embd)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, state_checked_mul(n_used, n_embd)?)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, n_embd)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, n_embd)?)?)?
+    scratch = move added.0
+    sc = added.1
+    let ple_embd_w = if cfg.ple.enabled {
+        state_checked_mul(ple_heads, ple_head_dim)?
+    } else {
+        n_embd
+    }
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, ple_embd_w)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, hc_dim)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, n_embd)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, hc_dim)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, hc_dim)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, hc_dim)?)?)?
+    scratch = move added.0
+    sc = added.1
+    let ple_cols = state_checked_add(ple_conv_hist.to_u64(), params.max_tokens.to_u64())?
+    let ple_in = state_checked_mul(params.n_seqs.to_u64(), state_checked_mul(hc_dim, ple_cols)?)?
+    added = push_scratch(move scratch, sc, f32_bytes(ple_in)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(tt, hc_dim)?)?)?
+    scratch = move added.0
+    sc = added.1
+    let q8_blocks = hc_dim / STATE_Q8_BLOCK
+    added = push_scratch(move scratch, sc, state_checked_mul(tt, state_checked_mul(q8_blocks, Q8_1_BYTES)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(params.n_logit_rows.to_u64(), n_embd)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(params.n_logit_rows.to_u64(), params.vocab_size.to_u64())?)?)?
+    scratch = move added.0
+    sc = added.1
+    if scratch.len() != SCRATCH_COUNT {
+        fail .BadConfig { what: "scratch_count" }
+    }
+    let scratch_bytes = align_state(sc)?
+    if state_bytes == 0 || scratch_bytes == 0 {
+        fail .BadConfig { what: "empty_plan" }
+    }
+    let device_bytes = state_checked_add(state_bytes, scratch_bytes)?
+    StatePlan {
+        params: params,
+        seq_layers: move seq_layers,
+        seq_stride: seq_stride,
+        state_bytes: state_bytes,
+        scratch: move scratch,
+        scratch_bytes: scratch_bytes,
+        device_bytes: device_bytes,
+        n_recurrent: n_recurrent,
+        n_full_attention: n_full_attention,
+        n_ple: n_ple,
+        gdn_conv_hist: gdn_conv_hist,
+        gdn_conv_dim: gdn_conv_dim,
+        ple_conv_hist: ple_conv_hist,
+        qsa_pool_cap: qsa_pool_cap,
+        qsa_top_cap: qsa_top_cap,
+        qsa_sel_cap: qsa_sel_cap,
+    }
+}
+
+priv fn ple_prev_len_of(cfg: Qwen4ExpConfig) -> u32 {
+    if !cfg.ple.enabled || cfg.ple.ngram_size < 2 {
+        0
+    } else {
+        cfg.ple.ngram_size - 1
+    }
+}
+
+priv fn host_qwen4_state(move plan: StatePlan, cfg: Qwen4ExpConfig) -> Qwen4State {
+    let n_past: Vec<u32> = []
+    for _ in 0..plan.params.n_seqs {
+        n_past.push(0)
+    }
+    let ple_prev: Vec<i32> = []
+    let prev_len = ple_prev_len_of(cfg)
+    let eos = cfg.ple.eos_token_id.to_i32()
+    if prev_len > 0 {
+        for _ in 0..plan.params.n_seqs {
+            for _ in 0..prev_len {
+                ple_prev.push(eos)
+            }
+        }
+    }
+    Qwen4State {
+        plan: move plan,
+        state_dptr: 0,
+        scratch_dptr: 0,
+        n_past: move n_past,
+        ple_prev: move ple_prev,
+        ple_prev_len: prev_len,
+        ple_eos: eos,
+    }
+}
+
+priv fn reset_state_host_meta(mut state: Qwen4State) {
+    for v in mut state.n_past {
+        v = 0
+    }
+    for v in mut state.ple_prev {
+        v = state.ple_eos
+    }
+}
+
+priv fn reset_seq_host_meta(mut state: Qwen4State, seq: u32) fails { StateError } {
+    if seq >= state.plan.params.n_seqs {
+        fail .SeqOutOfRange
+    }
+    state.n_past[seq.to_u64()] = 0
+    if state.ple_prev_len > 0 {
+        let base = state_checked_mul(seq.to_u64(), state.ple_prev_len.to_u64())?
+        for i in 0..state.ple_prev_len.to_u64() {
+            state.ple_prev[base + i] = state.ple_eos
+        }
+    }
+}
+
+priv fn free_state_dptr(session: Session, dptr: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } {
+    if dptr == 0 {
+        return
+    }
+    let _ = try {
+        mem_free(session, dptr)?
+        true
+    } catch {
+        CudaError.NoDriver => false,
+        CudaError.MissingSymbol => false,
+        CudaError.Driver { code: _ } => false,
+        CudaError.Alloc => false,
+    }
+}
+
+priv fn free_qwen4_state(session: Session, mut state: Qwen4State) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } {
+    free_state_dptr(session, state.state_dptr)
+    state.state_dptr = 0
+    free_state_dptr(session, state.scratch_dptr)
+    state.scratch_dptr = 0
+}
+
+priv fn alloc_qwen4_state(session: Session, cfg: Qwen4ExpConfig, params: StateParams) -> Qwen4State needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { StateError } {
+    let plan = plan_qwen4_state(cfg, params)?
+    let info = mem_info(session) catch {
+        e => fail map_cuda_state(e)
+    }
+    let needed = state_checked_add(plan.device_bytes, STATE_BUDGET_MARGIN)?
+    if info.free_bytes < needed {
+        fail .Budget { needed: needed, free_bytes: info.free_bytes }
+    }
+    let state = host_qwen4_state(move plan, cfg)
+    errdefer free_qwen4_state(session, mut state)
+    let state_ptr = mem_alloc(session, state.plan.state_bytes) catch {
+        e => fail map_cuda_state(e)
+    }
+    state.state_dptr = state_ptr
+    memset_zero(session, state.state_dptr, state.plan.state_bytes) catch {
+        e => fail map_cuda_state(e)
+    }
+    let scratch_ptr_u = mem_alloc(session, state.plan.scratch_bytes) catch {
+        e => fail map_cuda_state(e)
+    }
+    state.scratch_dptr = scratch_ptr_u
+    memset_zero(session, state.scratch_dptr, state.plan.scratch_bytes) catch {
+        e => fail map_cuda_state(e)
+    }
+    state
+}
+
+priv fn reset_qwen4_state(session: Session, mut state: Qwen4State) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { StateError } {
+    memset_zero(session, state.state_dptr, state.plan.state_bytes) catch {
+        e => fail map_cuda_state(e)
+    }
+    reset_state_host_meta(mut state)
+}
+
+priv fn reset_qwen4_seq(session: Session, mut state: Qwen4State, seq: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { StateError } {
+    if seq >= state.plan.params.n_seqs {
+        fail .SeqOutOfRange
+    }
+    let off = state_checked_mul(seq.to_u64(), state.plan.seq_stride)?
+    let ptr = state_checked_add(state.state_dptr, off)?
+    memset_zero(session, ptr, state.plan.seq_stride) catch {
+        e => fail map_cuda_state(e)
+    }
+    reset_seq_host_meta(mut state, seq)?
+}
+
+priv fn layer_slot(layer: LayerState, which: u32) -> StateRegion fails { StateError } {
+    if which == 0 {
+        return layer.conv
+    }
+    if which == 1 {
+        return layer.ssm
+    }
+    if which == 2 {
+        return layer.ple_conv
+    }
+    if which == 3 {
+        return layer.k
+    }
+    if which == 4 {
+        return layer.v
+    }
+    if which == 5 {
+        return layer.qsa_raw
+    }
+    if which == 6 {
+        return layer.qsa_pooled
+    }
+    fail .WrongLayerKind
+}
+
+priv fn state_region_ptr(state: Qwen4State, seq: u32, layer: u32, which: u32) -> u64 fails { StateError } {
+    if seq >= state.plan.params.n_seqs {
+        fail .SeqOutOfRange
+    }
+    if layer.to_u64() >= state.plan.seq_layers.len() {
+        fail .LayerOutOfRange
+    }
+    let slot = layer_slot(state.plan.seq_layers[layer.to_u64()], which)?
+    if slot.bytes == 0 {
+        fail .WrongLayerKind
+    }
+    let seq_off = state_checked_mul(seq.to_u64(), state.plan.seq_stride)?
+    let base = state_checked_add(state.state_dptr, seq_off)?
+    state_checked_add(base, slot.offset)?
+}
+
+priv fn scratch_ptr(state: Qwen4State, id: ScratchId) -> u64 {
+    let idx = scratch_id_index(id)
+    state.scratch_dptr + state.plan.scratch[idx].offset
+}
