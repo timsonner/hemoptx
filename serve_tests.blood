@@ -1309,3 +1309,152 @@ test "loopback serves tool_calls for non streaming and SSE chat completions" {
         assert usage_at < done_at
     }
 }
+
+test "shutdown flag cancels stubbed decode on the next token" {
+    let idx = serve_decode_index()
+    let prompt: Vec<u32> = [65]
+    let script: Vec<u32> = [66, 67, 68, 69, 70, 71, 72, 73]
+    let cfg = DecodeConfig {
+        max_new_tokens: 8,
+        max_ctx: 32,
+        prefill_chunk: 1,
+        sample_params: greedy_sample_params(),
+        seed: 1,
+        stop_token_ids: [],
+        stop_strings: [],
+        skip_special_tokens: true,
+    }
+    let call_index: u64 = 0
+    let writes: u32 = 0
+    let stop = new_http_shutdown()
+    let result = run_decode_loop(idx, prompt, cfg, { _tokens =>
+        let peak = if call_index < script.len() {
+            script[call_index]
+        } else {
+            script[script.len() - 1]
+        }
+        call_index += 1
+        serve_peak_logits(vocab_size(idx.meta), peak)
+    }, { _chunk =>
+        writes += 1
+        if writes == 2 {
+            request_http_shutdown(stop)
+        }
+        !http_shutdown_requested(stop)
+    })?
+    assert result.finish_reason == .Cancelled
+    assert result.generated_tokens < 8
+    assert writes == 2
+    assert http_shutdown_requested(stop)
+}
+
+test "idle loopback accept exits on shutdown flag and releases the listen socket" {
+    provide { std.os.Libc } {
+        let limits = default_http_limits()
+        limits.read_timeout_ms = 2000
+        limits.write_timeout_ms = 2000
+        let probe = bind_http_listener_with("127.0.0.1", 0, limits)?
+        let port = probe.port
+        close_http_listener(move probe)
+        let listener = bind_http_listener_with("127.0.0.1", port, limits)?
+        let stop = new_http_shutdown()
+        request_http_shutdown(stop)
+        let got = try {
+            accept_until_shutdown(listener, stop, HTTP_NO_SIGNAL_FD)?
+        } catch {
+            e => {
+                close_http_listener(move listener)
+                fail e
+            },
+        }
+        close_http_listener(move listener)
+        match got {
+            .None => {},
+            .Some(conn) => {
+                close_http_conn(move conn)
+                assert false
+            },
+        }
+        let again = bind_http_listener_with("127.0.0.1", port, limits)?
+        defer close_http_listener(move again)
+        assert again.port == port
+    }
+}
+
+test "injected SIGTERM wakes idle accept and releases the listen socket" {
+    provide { std.os.Libc, std.sys.Signals.Test } {
+        let limits = default_http_limits()
+        limits.read_timeout_ms = 2000
+        limits.write_timeout_ms = 2000
+        let probe = bind_http_listener_with("127.0.0.1", 0, limits)?
+        let port = probe.port
+        close_http_listener(move probe)
+        let listener = bind_http_listener_with("127.0.0.1", port, limits)?
+        let watcher = try {
+            open_http_signals()?
+        } catch {
+            e => {
+                close_http_listener(move listener)
+                fail e
+            },
+        }
+        let stop = new_http_shutdown()
+        std.sys.Signals.Test.inject(.Term)
+        let got = try {
+            accept_until_http_shutdown(listener, stop, watcher)?
+        } catch {
+            e => {
+                close_http_signals(move watcher)
+                close_http_listener(move listener)
+                fail e
+            },
+        }
+        close_http_signals(move watcher)
+        close_http_listener(move listener)
+        match got {
+            .None => {},
+            .Some(conn) => {
+                close_http_conn(move conn)
+                assert false
+            },
+        }
+        assert http_shutdown_requested(stop)
+        let again = bind_http_listener_with("127.0.0.1", port, limits)?
+        defer close_http_listener(move again)
+        assert again.port == port
+    }
+}
+
+test "SIGPIPE ignored write to a closed peer returns error without exiting" {
+    provide { std.os.Libc, std.sys.Host } {
+        ignore_http_sigpipe()
+        let limits = default_http_limits()
+        limits.read_timeout_ms = 2000
+        limits.write_timeout_ms = 2000
+        let listener = bind_http_listener_with("127.0.0.1", 0, limits)?
+        defer close_http_listener(move listener)
+        let client = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        let conn = accept_one(listener) catch {
+            e => {
+                close_http_conn(move client)
+                fail e
+            },
+        }
+        defer close_http_conn(move conn)
+        close_http_conn(move client)
+        let pad = serve_repeat_a(65536)
+        let failed = false
+        loop (n: u64 = 0) {
+            if n >= 64 {
+                break
+            }
+            if !chat_sse_write_content(conn, limits, 1, 0, "demo", pad) {
+                failed = true
+                break
+            }
+            continue(n + 1)
+        }
+        assert failed
+        assert !chat_sse_write_content(conn, limits, 1, 0, "demo", "later")
+    }
+}
