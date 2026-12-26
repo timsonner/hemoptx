@@ -12,6 +12,21 @@ priv struct ServeConfig {
 }
 
 @derive(Eq, Show)
+priv enum ToolChoice {
+    Auto
+    None
+    Required
+    Named { name: str }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ToolCallFormat {
+    Auto
+    Qwen4Xml
+    HermesJson
+}
+
+@derive(Eq, Show)
 priv struct ChatCompletionsRequest {
     model: Option<str>
     messages: Vec<ChatMessage>
@@ -25,6 +40,39 @@ priv struct ChatCompletionsRequest {
     stop: Vec<str>
     seed: u64
     thinking: ThinkingLevel
+    tools: Vec<ChatToolDef>
+    tool_choice: ToolChoice
+}
+
+@derive(Eq, Show)
+priv struct ParsedToolCall {
+    id: str
+    name: str
+    arguments_json: str
+}
+
+priv struct ToolCallDraft {
+    name: str
+    arguments_json: str
+}
+
+priv struct ToolCallSplit {
+    content: str
+    calls: Vec<ParsedToolCall>
+}
+
+priv struct ToolExtract {
+    content: str
+    calls: Vec<ParsedToolCall>
+}
+
+priv struct ToolCallSplitter {
+    enabled: bool
+    format: ToolCallFormat
+    req_seq: u64
+    next_index: u64
+    pending: str
+    in_call: bool
 }
 
 priv struct ChatHost {
@@ -51,6 +99,17 @@ priv const SERVE_MAX_MESSAGES: u64 = 256
 priv const SERVE_MAX_MESSAGE_CHARS: u64 = 1048576
 priv const SERVE_MAX_STOPS: u64 = 16
 priv const SERVE_MAX_STOP_CHARS: u64 = 4096
+priv const SERVE_MAX_TOOLS: u64 = 128
+priv const SERVE_MAX_TOOL_CALLS: u64 = 128
+priv const SERVE_MAX_TOOL_NAME_CHARS: u64 = 256
+priv const SERVE_MAX_TOOL_DESC_CHARS: u64 = 8192
+priv const SERVE_MAX_TOOL_CALL_CHARS: u64 = 1048576
+priv const SERVE_TOOL_OPEN: str = "<tool_call>"
+priv const SERVE_TOOL_CLOSE: str = "</tool_call>"
+priv const SERVE_FN_OPEN: str = "<function="
+priv const SERVE_FN_CLOSE: str = "</function>"
+priv const SERVE_PARAM_OPEN: str = "<parameter="
+priv const SERVE_PARAM_CLOSE: str = "</parameter>"
 
 priv fn serve_substr(text: str, from: u64, to: u64) -> str {
     if from >= to || from >= text.len() {
@@ -356,6 +415,108 @@ priv fn parse_message_content(v: std.json.Value) -> str fails { ChatRequestError
     fail .Invalid { message: "invalid messages" }
 }
 
+priv fn json_encode_text(v: std.json.Value) -> str {
+    std.json.Value.encode(v)
+}
+
+priv fn parse_optional_str_field(v: std.json.Value, key: str, err: str) -> Option<str> fails { ChatRequestError } {
+    if json_get(v, key) is .Some(field) {
+        if field.is_null() {
+            return .None
+        }
+        let .Some(text) = field.as_str() else {
+            fail .Invalid { message: err.clone() }
+        }
+        if text.len() == 0 {
+            return .None
+        }
+        return .Some(text)
+    }
+    .None
+}
+
+priv fn parse_tool_call_arguments(v: std.json.Value) -> str fails { ChatRequestError } {
+    if v.is_null() {
+        return "{}"
+    }
+    if v.as_str() is .Some(text) {
+        if text.len() > SERVE_MAX_TOOL_CALL_CHARS {
+            fail .Invalid { message: "invalid messages" }
+        }
+        return text
+    }
+    if v.is_object() || v.is_array() {
+        let encoded = json_encode_text(v)
+        if encoded.len() > SERVE_MAX_TOOL_CALL_CHARS {
+            fail .Invalid { message: "invalid messages" }
+        }
+        return encoded
+    }
+    fail .Invalid { message: "invalid messages" }
+}
+
+priv fn parse_history_tool_call(v: std.json.Value) -> ChatToolCall fails { ChatRequestError } {
+    if !v.is_object() {
+        fail .Invalid { message: "invalid messages" }
+    }
+    if json_get(v, "type") is .Some(kind) {
+        let .Some(name) = kind.as_str() else {
+            fail .Invalid { message: "invalid messages" }
+        }
+        if name != "function" {
+            fail .Invalid { message: "invalid messages" }
+        }
+    }
+    let fn_val = if json_get(v, "function") is .Some(found) {
+        found
+    } else {
+        v.clone()
+    }
+    if !fn_val.is_object() {
+        fail .Invalid { message: "invalid messages" }
+    }
+    let .Some(name_val) = json_get(fn_val, "name") else {
+        fail .Invalid { message: "invalid messages" }
+    }
+    let .Some(name) = name_val.as_str() else {
+        fail .Invalid { message: "invalid messages" }
+    }
+    if name.len() == 0 || name.len() > SERVE_MAX_TOOL_NAME_CHARS {
+        fail .Invalid { message: "invalid messages" }
+    }
+    let arguments_json = if json_get(fn_val, "arguments") is .Some(args) {
+        parse_tool_call_arguments(args)?
+    } else {
+        "{}"
+    }
+    let id = parse_optional_str_field(v, "id", "invalid messages")?
+    ChatToolCall {
+        id: id,
+        name: name,
+        arguments_json: arguments_json,
+    }
+}
+
+priv fn parse_history_tool_calls(v: std.json.Value) -> Vec<ChatToolCall> fails { ChatRequestError } {
+    if v.is_null() {
+        return []
+    }
+    if !v.is_array() {
+        fail .Invalid { message: "invalid messages" }
+    }
+    if v.len() > SERVE_MAX_TOOL_CALLS {
+        fail .Invalid { message: "invalid messages" }
+    }
+    let calls: Vec<ChatToolCall> = []
+    for i in 0..v.len() {
+        let item = v.at(i) catch {
+            NotFound => fail .Invalid { message: "invalid messages" },
+        }
+        calls.push(parse_history_tool_call(item)?)
+    }
+    calls
+}
+
 priv fn parse_chat_message(v: std.json.Value) -> ChatMessage fails { ChatRequestError } {
     if !v.is_object() {
         fail .Invalid { message: "invalid messages" }
@@ -374,14 +535,226 @@ priv fn parse_chat_message(v: std.json.Value) -> ChatMessage fails { ChatRequest
     } else {
         ""
     }
+    let tool_calls: Vec<ChatToolCall> = if json_get(v, "tool_calls") is .Some(calls_val) {
+        parse_history_tool_calls(calls_val)?
+    } else {
+        []
+    }
+    let tool_call_id = parse_optional_str_field(v, "tool_call_id", "invalid messages")?
+    let name = parse_optional_str_field(v, "name", "invalid messages")?
+    if role == "tool" {
+        if tool_call_id is .None {
+            fail .Invalid { message: "invalid messages" }
+        }
+    }
     ChatMessage {
         role: role,
         content: content,
         reasoning_content: .None,
-        tool_calls: [],
-        tool_call_id: .None,
-        name: .None,
+        tool_calls: tool_calls,
+        tool_call_id: tool_call_id,
+        name: name,
     }
+}
+
+priv fn parse_tool_parameters(v: std.json.Value) -> str fails { ChatRequestError } {
+    if v.is_null() {
+        return "{}"
+    }
+    if v.as_str() is .Some(text) {
+        if text.len() > SERVE_MAX_MESSAGE_CHARS {
+            fail .Invalid { message: "invalid tools" }
+        }
+        return text
+    }
+    if v.is_object() || v.is_array() {
+        let encoded = json_encode_text(v)
+        if encoded.len() > SERVE_MAX_MESSAGE_CHARS {
+            fail .Invalid { message: "invalid tools" }
+        }
+        return encoded
+    }
+    fail .Invalid { message: "invalid tools" }
+}
+
+priv fn parse_one_tool(v: std.json.Value) -> ChatToolDef fails { ChatRequestError } {
+    if !v.is_object() {
+        fail .Invalid { message: "invalid tools" }
+    }
+    if json_get(v, "type") is .Some(kind) {
+        let .Some(name) = kind.as_str() else {
+            fail .Invalid { message: "invalid tools" }
+        }
+        if name != "function" {
+            fail .Invalid { message: "invalid tools" }
+        }
+    }
+    let fn_val = if json_get(v, "function") is .Some(found) {
+        found
+    } else {
+        v.clone()
+    }
+    if !fn_val.is_object() {
+        fail .Invalid { message: "invalid tools" }
+    }
+    let .Some(name_val) = json_get(fn_val, "name") else {
+        fail .Invalid { message: "invalid tools" }
+    }
+    let .Some(name) = name_val.as_str() else {
+        fail .Invalid { message: "invalid tools" }
+    }
+    if name.len() == 0 || name.len() > SERVE_MAX_TOOL_NAME_CHARS {
+        fail .Invalid { message: "invalid tools" }
+    }
+    let description = if json_get(fn_val, "description") is .Some(desc_val) {
+        if desc_val.is_null() {
+            ""
+        } else {
+            let .Some(text) = desc_val.as_str() else {
+                fail .Invalid { message: "invalid tools" }
+            }
+            if text.len() > SERVE_MAX_TOOL_DESC_CHARS {
+                fail .Invalid { message: "invalid tools" }
+            }
+            text
+        }
+    } else {
+        ""
+    }
+    let parameters_json = if json_get(fn_val, "parameters") is .Some(params) {
+        parse_tool_parameters(params)?
+    } else {
+        "{}"
+    }
+    ChatToolDef {
+        name: name,
+        description: description,
+        parameters_json: parameters_json,
+    }
+}
+
+priv fn parse_tools_field(v: std.json.Value) -> Vec<ChatToolDef> fails { ChatRequestError } {
+    if v.is_null() {
+        return []
+    }
+    if !v.is_array() {
+        fail .Invalid { message: "invalid tools" }
+    }
+    if v.len() > SERVE_MAX_TOOLS {
+        fail .Invalid { message: "too many tools" }
+    }
+    let tools: Vec<ChatToolDef> = []
+    for i in 0..v.len() {
+        let item = v.at(i) catch {
+            NotFound => fail .Invalid { message: "invalid tools" },
+        }
+        tools.push(parse_one_tool(item)?)
+    }
+    tools
+}
+
+priv fn parse_tool_choice_field(v: std.json.Value) -> ToolChoice fails { ChatRequestError } {
+    if v.is_null() {
+        return .Auto
+    }
+    if v.as_str() is .Some(text) {
+        if text == "none" {
+            return .None
+        }
+        if text == "auto" {
+            return .Auto
+        }
+        if text == "required" {
+            return .Required
+        }
+        fail .Invalid { message: "invalid tool_choice" }
+    }
+    if !v.is_object() {
+        fail .Invalid { message: "invalid tool_choice" }
+    }
+    if json_get(v, "type") is .Some(kind) {
+        let .Some(name) = kind.as_str() else {
+            fail .Invalid { message: "invalid tool_choice" }
+        }
+        if name != "function" {
+            fail .Invalid { message: "invalid tool_choice" }
+        }
+    }
+    let .Some(fn_val) = json_get(v, "function") else {
+        fail .Invalid { message: "invalid tool_choice" }
+    }
+    if !fn_val.is_object() {
+        fail .Invalid { message: "invalid tool_choice" }
+    }
+    let .Some(name_val) = json_get(fn_val, "name") else {
+        fail .Invalid { message: "invalid tool_choice" }
+    }
+    let .Some(name) = name_val.as_str() else {
+        fail .Invalid { message: "invalid tool_choice" }
+    }
+    if name.len() == 0 || name.len() > SERVE_MAX_TOOL_NAME_CHARS {
+        fail .Invalid { message: "invalid tool_choice" }
+    }
+    .Named { name: name }
+}
+
+priv fn chat_extract_tools_enabled(tools: [ChatToolDef], choice: ToolChoice) -> bool {
+    if tools.len() == 0 {
+        return false
+    }
+    choice != ToolChoice.None
+}
+
+priv fn copy_chat_tools(tools: [ChatToolDef]) -> Vec<ChatToolDef> {
+    let out: Vec<ChatToolDef> = []
+    for t in tools {
+        out.push(ChatToolDef {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            parameters_json: t.parameters_json.clone(),
+        })
+    }
+    out
+}
+
+priv fn chat_template_tools(req: ChatCompletionsRequest) -> Vec<ChatToolDef> {
+    if !chat_extract_tools_enabled(req.tools, req.tool_choice) {
+        return []
+    }
+    copy_chat_tools(req.tools)
+}
+
+priv fn chat_message_chars(msg: ChatMessage) -> u64 {
+    let total = msg.content.len()
+    if msg.tool_call_id is .Some(id) {
+        if id.len() > SERVE_MAX_MESSAGE_CHARS || total > SERVE_MAX_MESSAGE_CHARS - id.len() {
+            return SERVE_MAX_MESSAGE_CHARS + 1
+        }
+        total += id.len()
+    }
+    if msg.name is .Some(name) {
+        if name.len() > SERVE_MAX_MESSAGE_CHARS || total > SERVE_MAX_MESSAGE_CHARS - name.len() {
+            return SERVE_MAX_MESSAGE_CHARS + 1
+        }
+        total += name.len()
+    }
+    for tc in msg.tool_calls {
+        if tc.name.len() > SERVE_MAX_MESSAGE_CHARS || total > SERVE_MAX_MESSAGE_CHARS - tc.name.len() {
+            return SERVE_MAX_MESSAGE_CHARS + 1
+        }
+        total += tc.name.len()
+        if tc.arguments_json.len() > SERVE_MAX_MESSAGE_CHARS || total > SERVE_MAX_MESSAGE_CHARS - tc.arguments_json.len() {
+            return SERVE_MAX_MESSAGE_CHARS + 1
+        }
+        total += tc.arguments_json.len()
+        if tc.id is .Some(id) {
+            if id.len() > SERVE_MAX_MESSAGE_CHARS || total > SERVE_MAX_MESSAGE_CHARS - id.len() {
+                return SERVE_MAX_MESSAGE_CHARS + 1
+            }
+            total += id.len()
+        }
+    }
+    total
 }
 
 priv fn parse_stop_field(v: std.json.Value) -> Vec<str> fails { ChatRequestError } {
@@ -521,10 +894,11 @@ priv fn parse_chat_completions_request(body: [u8], max_ctx: u32, default_thinkin
             NotFound => fail .Invalid { message: "invalid messages" },
         }
         let msg = parse_chat_message(item)?
-        if msg.content.len() > SERVE_MAX_MESSAGE_CHARS || total_chars > SERVE_MAX_MESSAGE_CHARS - msg.content.len() {
+        let msg_chars = chat_message_chars(msg)
+        if msg_chars > SERVE_MAX_MESSAGE_CHARS || total_chars > SERVE_MAX_MESSAGE_CHARS - msg_chars {
             fail .Invalid { message: "messages too large" }
         }
-        total_chars += msg.content.len()
+        total_chars += msg_chars
         messages.push(msg)
     }
     let model: Option<str> = if json_get(parsed, "model") is .Some(model_val) {
@@ -624,6 +998,16 @@ priv fn parse_chat_completions_request(body: [u8], max_ctx: u32, default_thinkin
     if json_get(parsed, "chat_template_kwargs") is .Some(kwargs) {
         thinking = parse_chat_template_kwargs(kwargs, mut thinking, default_thinking)?
     }
+    let tools: Vec<ChatToolDef> = if json_get(parsed, "tools") is .Some(tools_val) {
+        parse_tools_field(tools_val)?
+    } else {
+        []
+    }
+    let tool_choice = if json_get(parsed, "tool_choice") is .Some(choice_val) {
+        parse_tool_choice_field(choice_val)?
+    } else {
+        ToolChoice.Auto
+    }
     ChatCompletionsRequest {
         model: model,
         messages: messages,
@@ -637,6 +1021,8 @@ priv fn parse_chat_completions_request(body: [u8], max_ctx: u32, default_thinkin
         stop: stop,
         seed: seed,
         thinking: thinking,
+        tools: tools,
+        tool_choice: tool_choice,
     }
 }
 
@@ -947,7 +1333,381 @@ priv fn split_chat_reasoning(thinking: ThinkingLevel, prompt_open: bool, text: s
     ReasoningSplit { reasoning: reasoning, content: content }
 }
 
-priv fn chat_completion_json(id_seq: u64, created: u64, model_id: str, split: ReasoningSplit, finish_reason: str, prompt_tokens: u32, completion_tokens: u32) -> str {
+priv fn tool_call_id_of(req_seq: u64, idx: u64) -> str {
+    let out = std.text.with_capacity(16)
+    out.push("call_")
+    std.text.push_u64(mut out, req_seq)
+    out.push("_")
+    std.text.push_u64(mut out, idx)
+    out
+}
+
+priv fn json_escape_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    json_escape_into(mut out, s)
+    serve_json_text(move out)
+}
+
+priv fn tool_param_arguments_json(raw: str) -> str {
+    let trimmed = raw.trim()
+    let parsed = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => {
+            return json_escape_text(trimmed)
+        },
+    }
+    json_encode_text(parsed)
+}
+
+priv fn append_tool_argument(mut out: std.bytes.Bytes, key: str, raw: str, first: bool) {
+    if !first {
+        out.push_str(",")
+    }
+    json_escape_into(mut out, key)
+    out.push_str(":")
+    out.push_str(tool_param_arguments_json(raw))
+}
+
+priv fn parse_qwen4_xml_tool_call(inner: str) -> Option<ToolCallDraft> {
+    let text = inner.trim()
+    if !text.contains(SERVE_FN_OPEN) {
+        return .None
+    }
+    let fn_at = text.find(SERVE_FN_OPEN) catch {
+        NotFound => return .None
+    }
+    let name_from = fn_at + SERVE_FN_OPEN.len()
+    if name_from >= text.len() {
+        return .None
+    }
+    let rest = serve_substr(text, name_from, text.len())
+    if !rest.contains(">") {
+        return .None
+    }
+    let name_len = rest.find(">") catch {
+        NotFound => return .None
+    }
+    if name_len == 0 {
+        return .None
+    }
+    let name = serve_substr(rest, 0, name_len).trim()
+    if name.len() == 0 || name.len() > SERVE_MAX_TOOL_NAME_CHARS {
+        return .None
+    }
+    let body_from = name_from + name_len + 1
+    let body = if text.contains(SERVE_FN_CLOSE) {
+        let close_at = text.find(SERVE_FN_CLOSE) catch {
+            NotFound => text.len()
+        }
+        if close_at < body_from {
+            return .None
+        }
+        serve_substr(text, body_from, close_at)
+    } else {
+        serve_substr(text, body_from, text.len())
+    }
+    let args = std.bytes.Bytes.new()
+    args.push_str("{")
+    let first = true
+    let cursor = body.clone()
+    let params: u64 = 0
+    while cursor.contains(SERVE_PARAM_OPEN) {
+        if params >= SERVE_MAX_TOOL_CALLS {
+            return .None
+        }
+        let p_at = cursor.find(SERVE_PARAM_OPEN) catch {
+            NotFound => break
+        }
+        let key_from = p_at + SERVE_PARAM_OPEN.len()
+        if key_from >= cursor.len() {
+            return .None
+        }
+        let after_key = serve_substr(cursor, key_from, cursor.len())
+        if !after_key.contains(">") {
+            return .None
+        }
+        let key_len = after_key.find(">") catch {
+            NotFound => return .None
+        }
+        if key_len == 0 {
+            return .None
+        }
+        let key = serve_substr(after_key, 0, key_len).trim()
+        if key.len() == 0 {
+            return .None
+        }
+        let val_from = key_from + key_len + 1
+        if val_from > cursor.len() {
+            return .None
+        }
+        let after_val = serve_substr(cursor, val_from, cursor.len())
+        if !after_val.contains(SERVE_PARAM_CLOSE) {
+            return .None
+        }
+        let val_len = after_val.find(SERVE_PARAM_CLOSE) catch {
+            NotFound => return .None
+        }
+        let raw_val = serve_substr(after_val, 0, val_len)
+        append_tool_argument(mut args, key, raw_val, first)
+        first = false
+        params += 1
+        let next = val_from + val_len + SERVE_PARAM_CLOSE.len()
+        if next >= cursor.len() {
+            cursor = ""
+        } else {
+            cursor = serve_substr(cursor, next, cursor.len())
+        }
+    }
+    args.push_str("}")
+    .Some(ToolCallDraft {
+        name: name,
+        arguments_json: serve_json_text(move args),
+    })
+}
+
+priv fn parse_hermes_json_tool_call(inner: str) -> Option<ToolCallDraft> {
+    let parsed = std.json.Value.parse(inner.trim()) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !parsed.is_object() {
+        return .None
+    }
+    let src = if json_get(parsed, "name") is .Some(_) {
+        parsed.clone()
+    } else {
+        if json_get(parsed, "function") is .Some(fn_val) {
+            fn_val
+        } else {
+            return .None
+        }
+    }
+    if !src.is_object() {
+        return .None
+    }
+    let .Some(name_val) = json_get(src, "name") else {
+        return .None
+    }
+    let .Some(name) = name_val.as_str() else {
+        return .None
+    }
+    if name.len() == 0 || name.len() > SERVE_MAX_TOOL_NAME_CHARS {
+        return .None
+    }
+    let arguments_json = if json_get(src, "arguments") is .Some(args) {
+        if args.is_null() {
+            "{}"
+        } else {
+            if args.as_str() is .Some(text) {
+                if text.len() > SERVE_MAX_TOOL_CALL_CHARS {
+                    return .None
+                }
+                text
+            } else {
+                if args.is_object() || args.is_array() {
+                    let encoded = json_encode_text(args)
+                    if encoded.len() > SERVE_MAX_TOOL_CALL_CHARS {
+                        return .None
+                    }
+                    encoded
+                } else {
+                    return .None
+                }
+            }
+        }
+    } else {
+        "{}"
+    }
+    .Some(ToolCallDraft {
+        name: name,
+        arguments_json: arguments_json,
+    })
+}
+
+priv fn parse_tool_call_inner(inner: str, format: ToolCallFormat) -> Option<ToolCallDraft> {
+    if inner.len() > SERVE_MAX_TOOL_CALL_CHARS {
+        return .None
+    }
+    match format {
+        .Qwen4Xml => parse_qwen4_xml_tool_call(inner),
+        .HermesJson => parse_hermes_json_tool_call(inner),
+        .Auto => {
+            let trimmed = inner.trim()
+            if trimmed.starts_with("{") {
+                if parse_hermes_json_tool_call(inner) is .Some(draft) {
+                    return .Some(draft)
+                }
+                return parse_qwen4_xml_tool_call(inner)
+            }
+            if parse_qwen4_xml_tool_call(inner) is .Some(draft) {
+                return .Some(draft)
+            }
+            parse_hermes_json_tool_call(inner)
+        },
+    }
+}
+
+priv fn new_tool_call_splitter(enabled: bool, format: ToolCallFormat, req_seq: u64) -> ToolCallSplitter {
+    ToolCallSplitter {
+        enabled: enabled,
+        format: format,
+        req_seq: req_seq,
+        next_index: 0,
+        pending: "",
+        in_call: false,
+    }
+}
+
+priv fn tool_call_splitter_flush_open(mut splitter: ToolCallSplitter, mut content: str) {
+    content.push(SERVE_TOOL_OPEN)
+    if splitter.pending.len() > 0 {
+        content.push(splitter.pending)
+        splitter.pending = ""
+    }
+    splitter.in_call = false
+}
+
+priv fn tool_call_splitter_drain(mut splitter: ToolCallSplitter, flush: bool) -> ToolCallSplit {
+    let content = ""
+    let calls: Vec<ParsedToolCall> = []
+    if !splitter.enabled {
+        if splitter.pending.len() > 0 {
+            content.push(splitter.pending)
+            splitter.pending = ""
+        }
+        return ToolCallSplit { content: content, calls: calls }
+    }
+    loop {
+        if splitter.in_call {
+            if splitter.pending.contains(SERVE_TOOL_CLOSE) {
+                let at = splitter.pending.find(SERVE_TOOL_CLOSE) catch {
+                    NotFound => splitter.pending.len()
+                }
+                if at < splitter.pending.len() {
+                    let inner = serve_substr(splitter.pending, 0, at)
+                    if splitter.next_index < SERVE_MAX_TOOL_CALLS {
+                        if parse_tool_call_inner(inner, splitter.format) is .Some(draft) {
+                            calls.push(ParsedToolCall {
+                                id: tool_call_id_of(splitter.req_seq, splitter.next_index),
+                                name: draft.name,
+                                arguments_json: draft.arguments_json,
+                            })
+                            splitter.next_index += 1
+                        } else {
+                            content.push(SERVE_TOOL_OPEN)
+                            content.push(inner)
+                            content.push(SERVE_TOOL_CLOSE)
+                        }
+                    } else {
+                        content.push(SERVE_TOOL_OPEN)
+                        content.push(inner)
+                        content.push(SERVE_TOOL_CLOSE)
+                    }
+                    let after_at = at + SERVE_TOOL_CLOSE.len()
+                    splitter.pending = serve_substr(splitter.pending, after_at, splitter.pending.len())
+                    splitter.in_call = false
+                    continue
+                }
+            }
+            if splitter.pending.len() > SERVE_MAX_TOOL_CALL_CHARS {
+                tool_call_splitter_flush_open(mut splitter, mut content)
+                continue
+            }
+            if flush {
+                tool_call_splitter_flush_open(mut splitter, mut content)
+                break
+            }
+            break
+        } else {
+            if splitter.pending.contains(SERVE_TOOL_OPEN) {
+                let at = splitter.pending.find(SERVE_TOOL_OPEN) catch {
+                    NotFound => splitter.pending.len()
+                }
+                if at < splitter.pending.len() {
+                    let before = serve_substr(splitter.pending, 0, at)
+                    if before.len() > 0 {
+                        content.push(before)
+                    }
+                    let after_at = at + SERVE_TOOL_OPEN.len()
+                    splitter.pending = serve_substr(splitter.pending, after_at, splitter.pending.len())
+                    splitter.in_call = true
+                    continue
+                }
+            }
+            if flush {
+                if splitter.pending.len() > 0 {
+                    content.push(splitter.pending)
+                    splitter.pending = ""
+                }
+                break
+            }
+            let hold = reasoning_tag_holdback(splitter.pending, SERVE_TOOL_OPEN)
+            if hold >= splitter.pending.len() {
+                break
+            }
+            let emit_to = splitter.pending.len() - hold
+            let piece = serve_substr(splitter.pending, 0, emit_to)
+            if piece.len() > 0 {
+                content.push(piece)
+            }
+            splitter.pending = serve_substr(splitter.pending, emit_to, splitter.pending.len())
+            break
+        }
+    }
+    ToolCallSplit { content: content, calls: calls }
+}
+
+priv fn tool_call_splitter_push(mut splitter: ToolCallSplitter, piece: str) -> ToolCallSplit {
+    if piece.len() > 0 {
+        splitter.pending.push(piece)
+    }
+    tool_call_splitter_drain(mut splitter, false)
+}
+
+priv fn tool_call_splitter_finish(mut splitter: ToolCallSplitter) -> ToolCallSplit {
+    tool_call_splitter_drain(mut splitter, true)
+}
+
+priv fn extract_chat_tool_calls(enabled: bool, format: ToolCallFormat, req_seq: u64, content: str) -> ToolExtract {
+    let splitter = new_tool_call_splitter(enabled, format, req_seq)
+    let first = tool_call_splitter_push(mut splitter, content)
+    let last = tool_call_splitter_finish(mut splitter)
+    let out_content = first.content.clone()
+    out_content.push(last.content)
+    let calls: Vec<ParsedToolCall> = []
+    for call in first.calls {
+        calls.push(call.clone())
+    }
+    for call in last.calls {
+        calls.push(call.clone())
+    }
+    ToolExtract { content: out_content, calls: calls }
+}
+
+priv fn chat_finish_reason_of(reason: FinishReason, calls: [ParsedToolCall]) -> str {
+    if calls.len() > 0 {
+        return "tool_calls"
+    }
+    openai_finish_reason(reason)
+}
+
+priv fn append_tool_calls_json(mut out: std.bytes.Bytes, calls: [ParsedToolCall]) {
+    out.push_str("[")
+    for i in 0..calls.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        let call = calls[i].clone()
+        out.push_str("{\"id\":")
+        json_escape_into(mut out, call.id)
+        out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+        json_escape_into(mut out, call.name)
+        out.push_str(",\"arguments\":")
+        json_escape_into(mut out, call.arguments_json)
+        out.push_str("}}")
+    }
+    out.push_str("]")
+}
+
+priv fn chat_completion_json(id_seq: u64, created: u64, model_id: str, split: ReasoningSplit, calls: [ParsedToolCall], finish_reason: str, prompt_tokens: u32, completion_tokens: u32) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"id\":\"chatcmpl-")
     out.push_u64(id_seq)
@@ -956,10 +1716,18 @@ priv fn chat_completion_json(id_seq: u64, created: u64, model_id: str, split: Re
     out.push_str(",\"model\":")
     json_escape_into(mut out, model_id)
     out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
-    json_escape_into(mut out, split.content)
+    if calls.len() > 0 && split.content.len() == 0 {
+        out.push_str("null")
+    } else {
+        json_escape_into(mut out, split.content)
+    }
     if split.reasoning.len() > 0 {
         out.push_str(",\"reasoning_content\":")
         json_escape_into(mut out, split.reasoning)
+    }
+    if calls.len() > 0 {
+        out.push_str(",\"tool_calls\":")
+        append_tool_calls_json(mut out, calls)
     }
     out.push_str("},\"finish_reason\":")
     json_escape_into(mut out, finish_reason)
@@ -1004,6 +1772,21 @@ priv fn chat_chunk_reasoning_json(id_seq: u64, created: u64, model_id: str, piec
     out.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":")
     json_escape_into(mut out, piece)
     out.push_str("},\"finish_reason\":null}]}")
+    serve_json_text(move out)
+}
+
+priv fn chat_chunk_tool_call_json(id_seq: u64, created: u64, model_id: str, index: u64, call: ParsedToolCall) -> str {
+    let out = std.bytes.Bytes.new()
+    chat_chunk_prefix(mut out, id_seq, created, model_id)
+    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":")
+    out.push_u64(index)
+    out.push_str(",\"id\":")
+    json_escape_into(mut out, call.id)
+    out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+    json_escape_into(mut out, call.name)
+    out.push_str(",\"arguments\":")
+    json_escape_into(mut out, call.arguments_json)
+    out.push_str("}}]},\"finish_reason\":null}]}")
     serve_json_text(move out)
 }
 
@@ -1065,6 +1848,50 @@ priv fn chat_sse_write_split(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, c
     chat_sse_write_content(conn, limits, id_seq, created, model_id, split.content)
 }
 
+priv fn chat_sse_write_tool_call(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, created: u64, model_id: str, index: u64, call: ParsedToolCall) -> bool needs { std.os.Libc } {
+    write_sse_data(conn, chat_chunk_tool_call_json(id_seq, created, model_id, index, call), limits)
+}
+
+priv fn chat_sse_write_tool_split(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, created: u64, model_id: str, split: ToolCallSplit) -> bool needs { std.os.Libc } {
+    if !chat_sse_write_content(conn, limits, id_seq, created, model_id, split.content) {
+        return false
+    }
+    for call in split.calls {
+        let idx = serve_tool_call_index(call.id)
+        if !chat_sse_write_tool_call(conn, limits, id_seq, created, model_id, idx, call) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn serve_tool_call_index(id: str) -> u64 {
+    let last: u64 = 0
+    let found = false
+    for i in 0..id.len() {
+        if id.byte(i) == '_' {
+            last = i
+            found = true
+        }
+    }
+    if !found || last + 1 >= id.len() {
+        return 0
+    }
+    let digits = serve_substr(id, last + 1, id.len())
+    std.num.parse_u64(digits) catch {
+        std.Malformed => 0,
+        std.Overflow => 0,
+    }
+}
+
+priv fn chat_sse_write_reason_tools(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, created: u64, model_id: str, split: ReasoningSplit, mut tools: ToolCallSplitter) -> bool needs { std.os.Libc } {
+    if !chat_sse_write_reasoning(conn, limits, id_seq, created, model_id, split.reasoning) {
+        return false
+    }
+    let extracted = tool_call_splitter_push(mut tools, split.content)
+    chat_sse_write_tool_split(conn, limits, id_seq, created, model_id, extracted)
+}
+
 priv fn chat_sse_write_end(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, created: u64, model_id: str, finish_reason: str, prompt_tokens: u32, completion_tokens: u32, include_usage: bool) -> bool needs { std.os.Libc } {
     if !write_sse_data(conn, chat_chunk_finish_json(id_seq, created, model_id, finish_reason), limits) {
         return false
@@ -1077,15 +1904,42 @@ priv fn chat_sse_write_end(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, cre
     write_sse_done(conn, limits)
 }
 
-priv fn write_chat_sse_result(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, created: u64, model_id: str, prompt_ids: [u32], result: DecodeResult, include_usage: bool, thinking: ThinkingLevel, prompt_open: bool) -> bool needs { std.os.Libc } {
+priv fn write_chat_sse_result(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, created: u64, model_id: str, prompt_ids: [u32], result: DecodeResult, include_usage: bool, thinking: ThinkingLevel, prompt_open: bool, extract_tools: bool) -> bool needs { std.os.Libc } {
     if !chat_sse_write_role(conn, limits, id_seq, created, model_id) {
         return false
     }
     let split = split_chat_reasoning(thinking, prompt_open, result.text)
-    if !chat_sse_write_split(conn, limits, id_seq, created, model_id, split) {
+    let tools = new_tool_call_splitter(extract_tools, .Auto, id_seq)
+    if !chat_sse_write_reason_tools(conn, limits, id_seq, created, model_id, split, mut tools) {
         return false
     }
-    chat_sse_write_end(conn, limits, id_seq, created, model_id, openai_finish_reason(result.finish_reason), chat_result_prompt_tokens(prompt_ids, result), result.generated_tokens, include_usage)
+    let tail = tool_call_splitter_finish(mut tools)
+    if !chat_sse_write_tool_split(conn, limits, id_seq, created, model_id, tail) {
+        return false
+    }
+    let finish = if tools.next_index > 0 {
+        "tool_calls"
+    } else {
+        openai_finish_reason(result.finish_reason)
+    }
+    chat_sse_write_end(conn, limits, id_seq, created, model_id, finish, chat_result_prompt_tokens(prompt_ids, result), result.generated_tokens, include_usage)
+}
+
+priv fn chat_sse_finish_live(conn: std.os.Fd, limits: HttpLimits, id_seq: u64, created: u64, model_id: str, mut reasoning: ReasoningSplitter, mut tools: ToolCallSplitter, finish_reason: str, prompt_tokens: u32, completion_tokens: u32, include_usage: bool) -> bool needs { std.os.Libc } {
+    let tail = reasoning_splitter_finish(mut reasoning)
+    if !chat_sse_write_reason_tools(conn, limits, id_seq, created, model_id, tail, mut tools) {
+        return false
+    }
+    let tool_tail = tool_call_splitter_finish(mut tools)
+    if !chat_sse_write_tool_split(conn, limits, id_seq, created, model_id, tool_tail) {
+        return false
+    }
+    let finish = if tools.next_index > 0 {
+        "tool_calls"
+    } else {
+        finish_reason
+    }
+    chat_sse_write_end(conn, limits, id_seq, created, model_id, finish, prompt_tokens, completion_tokens, include_usage)
 }
 
 priv fn chat_request_error_response(err: ChatRequestError) -> HttpResponse {
@@ -1095,8 +1949,11 @@ priv fn chat_request_error_response(err: ChatRequestError) -> HttpResponse {
     }
 }
 
-priv fn encode_serve_chat_prompt(index: TokenizerIndex, messages: [ChatMessage], thinking: ThinkingLevel) -> Vec<u32> fails { ChatTemplateError } {
-    encode_chat_turn(index, messages, thinking)?
+priv fn encode_serve_chat_prompt(index: TokenizerIndex, messages: [ChatMessage], thinking: ThinkingLevel, tools: [ChatToolDef]) -> Vec<u32> fails { ChatTemplateError } {
+    let .Some(tmpl) = index.meta.chat_template else {
+        fail .Eval { message: "missing tokenizer.chat_template" }
+    }
+    encode_chat_prompt(index, tmpl, messages, tools, chat_render_options(index, thinking))?
 }
 
 priv fn chat_decode_config(host: ChatHost, req: ChatCompletionsRequest) -> DecodeConfig fails { ChatRequestError } {
@@ -1108,7 +1965,7 @@ priv fn chat_decode_config(host: ChatHost, req: ChatCompletionsRequest) -> Decod
 
 priv enum ChatPrep {
     Done { resp: HttpResponse }
-    Ready { prompt_ids: Vec<u32>, decode_cfg: DecodeConfig, stream: bool, include_usage: bool, thinking: ThinkingLevel, prompt_open: bool }
+    Ready { prompt_ids: Vec<u32>, decode_cfg: DecodeConfig, stream: bool, include_usage: bool, thinking: ThinkingLevel, prompt_open: bool, extract_tools: bool }
 }
 
 priv fn chat_template_error_response(err: ChatTemplateError) -> HttpResponse {
@@ -1142,8 +1999,10 @@ priv fn prepare_chat_completions(req: HttpRequest, host: ChatHost) -> ChatPrep {
             return .Done { resp: chat_request_error_response(e) }
         }
     }
+    let tools = chat_template_tools(parsed)
+    let extract_tools = chat_extract_tools_enabled(parsed.tools, parsed.tool_choice)
     let prompt_ids = try {
-        encode_serve_chat_prompt(host.index, parsed.messages, parsed.thinking)?
+        encode_serve_chat_prompt(host.index, parsed.messages, parsed.thinking, tools)?
     } catch {
         e => {
             return .Done { resp: chat_template_error_response(e) }
@@ -1163,18 +2022,20 @@ priv fn prepare_chat_completions(req: HttpRequest, host: ChatHost) -> ChatPrep {
         }
     }
     let prompt_open = chat_prompt_opens_think(host.index, prompt_ids, parsed.thinking)
-    .Ready { prompt_ids: prompt_ids, decode_cfg: decode_cfg, stream: parsed.stream, include_usage: parsed.include_usage, thinking: parsed.thinking, prompt_open: prompt_open }
+    .Ready { prompt_ids: prompt_ids, decode_cfg: decode_cfg, stream: parsed.stream, include_usage: parsed.include_usage, thinking: parsed.thinking, prompt_open: prompt_open, extract_tools: extract_tools }
 }
 
-priv fn finish_chat_completions(seq: u64, created: u64, model_id: str, prompt_ids: [u32], result: DecodeResult, thinking: ThinkingLevel, prompt_open: bool) -> HttpResponse {
+priv fn finish_chat_completions(seq: u64, created: u64, model_id: str, prompt_ids: [u32], result: DecodeResult, thinking: ThinkingLevel, prompt_open: bool, extract_tools: bool) -> HttpResponse {
     let split = split_chat_reasoning(thinking, prompt_open, result.text)
-    response_json(200, chat_completion_json(seq, created, model_id, split, openai_finish_reason(result.finish_reason), chat_result_prompt_tokens(prompt_ids, result), result.generated_tokens))
+    let extracted = extract_chat_tool_calls(extract_tools, .Auto, seq, split.content)
+    let out_split = ReasoningSplit { reasoning: split.reasoning, content: extracted.content }
+    response_json(200, chat_completion_json(seq, created, model_id, out_split, extracted.calls, chat_finish_reason_of(result.finish_reason, extracted.calls), chat_result_prompt_tokens(prompt_ids, result), result.generated_tokens))
 }
 
 priv fn complete_chat_stub(req: HttpRequest, host: ChatHost, seq: u64, created: u64, result: DecodeResult) -> HttpResponse {
     match prepare_chat_completions(req, host) {
         .Done { resp } => resp,
-        .Ready { prompt_ids, decode_cfg: _, stream: _, include_usage: _, thinking, prompt_open } => finish_chat_completions(seq, created, host.model_id, prompt_ids, result, thinking, prompt_open),
+        .Ready { prompt_ids, decode_cfg: _, stream: _, include_usage: _, thinking, prompt_open, extract_tools } => finish_chat_completions(seq, created, host.model_id, prompt_ids, result, thinking, prompt_open, extract_tools),
     }
 }
 
@@ -1273,11 +2134,11 @@ priv fn serve_one_chat_stub(listener: HttpListener, host: ChatHost, seq: u64, re
             .Done { resp } => {
                 write_http_response(conn, resp, listener.limits)?
             },
-            .Ready { prompt_ids, decode_cfg: _, stream, include_usage, thinking, prompt_open } => {
+            .Ready { prompt_ids, decode_cfg: _, stream, include_usage, thinking, prompt_open, extract_tools } => {
                 if stream {
-                    let _ = write_chat_sse_result(conn, listener.limits, seq, 0, host.model_id, prompt_ids, result, include_usage, thinking, prompt_open)
+                    let _ = write_chat_sse_result(conn, listener.limits, seq, 0, host.model_id, prompt_ids, result, include_usage, thinking, prompt_open, extract_tools)
                 } else {
-                    write_http_response(conn, finish_chat_completions(seq, 0, host.model_id, prompt_ids, result, thinking, prompt_open), listener.limits)?
+                    write_http_response(conn, finish_chat_completions(seq, 0, host.model_id, prompt_ids, result, thinking, prompt_open, extract_tools), listener.limits)?
                 }
             },
         }
@@ -1324,10 +2185,11 @@ priv fn serve_one_live(listener: HttpListener, host: ChatHost, mut seq: u64, ses
                 let _ = serve_reset_state(session, mut state)
                 write_http_response(conn, resp, listener.limits)?
             },
-            .Ready { prompt_ids, decode_cfg, stream, include_usage, thinking, prompt_open } => {
+            .Ready { prompt_ids, decode_cfg, stream, include_usage, thinking, prompt_open, extract_tools } => {
                 if stream {
                     let cancelled = false
                     let splitter = new_reasoning_splitter(thinking, prompt_open)
+                    let tools = new_tool_call_splitter(extract_tools, .Auto, seq)
                     if chat_sse_write_role(conn, listener.limits, seq, 0, host.model_id) {
                         try {
                             let result = run_decode_gpu(session, k, pk, ak, cfg_model, mut weights, mut state, fd, host.index, prompt_ids, decode_cfg, { chunk =>
@@ -1335,7 +2197,7 @@ priv fn serve_one_live(listener: HttpListener, host: ChatHost, mut seq: u64, ses
                                     false
                                 } else {
                                     let split = reasoning_splitter_push(mut splitter, chunk)
-                                    if !chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, split) {
+                                    if !chat_sse_write_reason_tools(conn, listener.limits, seq, 0, host.model_id, split, mut tools) {
                                         cancelled = true
                                         false
                                     } else {
@@ -1344,53 +2206,29 @@ priv fn serve_one_live(listener: HttpListener, host: ChatHost, mut seq: u64, ses
                                 }
                             })?
                             if !cancelled && result.finish_reason != .Cancelled {
-                                let tail = reasoning_splitter_finish(mut splitter)
-                                if chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, tail) {
-                                    let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, openai_finish_reason(result.finish_reason), chat_result_prompt_tokens(prompt_ids, result), result.generated_tokens, include_usage)
-                                }
+                                let _ = chat_sse_finish_live(conn, listener.limits, seq, 0, host.model_id, mut splitter, mut tools, openai_finish_reason(result.finish_reason), chat_result_prompt_tokens(prompt_ids, result), result.generated_tokens, include_usage)
                             }
                         } catch {
                             DecodeError.EmptyPrompt => {
-                                let tail = reasoning_splitter_finish(mut splitter)
-                                if chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, tail) {
-                                    let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
-                                }
+                                let _ = chat_sse_finish_live(conn, listener.limits, seq, 0, host.model_id, mut splitter, mut tools, "stop", prompt_ids.len().to_u32(), 0, include_usage)
                             },
                             DecodeError.InvalidConfig => {
-                                let tail = reasoning_splitter_finish(mut splitter)
-                                if chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, tail) {
-                                    let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
-                                }
+                                let _ = chat_sse_finish_live(conn, listener.limits, seq, 0, host.model_id, mut splitter, mut tools, "stop", prompt_ids.len().to_u32(), 0, include_usage)
                             },
                             DecodeError.ContextTooSmall => {
-                                let tail = reasoning_splitter_finish(mut splitter)
-                                if chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, tail) {
-                                    let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
-                                }
+                                let _ = chat_sse_finish_live(conn, listener.limits, seq, 0, host.model_id, mut splitter, mut tools, "stop", prompt_ids.len().to_u32(), 0, include_usage)
                             },
                             DecodeError.Forward { err: _ } => {
-                                let tail = reasoning_splitter_finish(mut splitter)
-                                if chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, tail) {
-                                    let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
-                                }
+                                let _ = chat_sse_finish_live(conn, listener.limits, seq, 0, host.model_id, mut splitter, mut tools, "stop", prompt_ids.len().to_u32(), 0, include_usage)
                             },
                             DecodeError.Sample { err: _ } => {
-                                let tail = reasoning_splitter_finish(mut splitter)
-                                if chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, tail) {
-                                    let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
-                                }
+                                let _ = chat_sse_finish_live(conn, listener.limits, seq, 0, host.model_id, mut splitter, mut tools, "stop", prompt_ids.len().to_u32(), 0, include_usage)
                             },
                             DecodeError.Tokenizer { err: _ } => {
-                                let tail = reasoning_splitter_finish(mut splitter)
-                                if chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, tail) {
-                                    let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
-                                }
+                                let _ = chat_sse_finish_live(conn, listener.limits, seq, 0, host.model_id, mut splitter, mut tools, "stop", prompt_ids.len().to_u32(), 0, include_usage)
                             },
                             DecodeError.StepperFailed { message: _ } => {
-                                let tail = reasoning_splitter_finish(mut splitter)
-                                if chat_sse_write_split(conn, listener.limits, seq, 0, host.model_id, tail) {
-                                    let _ = chat_sse_write_end(conn, listener.limits, seq, 0, host.model_id, "stop", prompt_ids.len().to_u32(), 0, include_usage)
-                                }
+                                let _ = chat_sse_finish_live(conn, listener.limits, seq, 0, host.model_id, mut splitter, mut tools, "stop", prompt_ids.len().to_u32(), 0, include_usage)
                             },
                         }
                     }
@@ -1400,7 +2238,7 @@ priv fn serve_one_live(listener: HttpListener, host: ChatHost, mut seq: u64, ses
                         let result = run_decode_gpu(session, k, pk, ak, cfg_model, mut weights, mut state, fd, host.index, prompt_ids, decode_cfg, { _chunk =>
                             true
                         })?
-                        finish_chat_completions(seq, 0, host.model_id, prompt_ids, result, thinking, prompt_open)
+                        finish_chat_completions(seq, 0, host.model_id, prompt_ids, result, thinking, prompt_open, extract_tools)
                     } catch {
                         e => decode_error_response(e),
                     }
