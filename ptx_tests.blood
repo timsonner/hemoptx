@@ -3956,6 +3956,8 @@ test "emitted lightning_indexer_f32 PTX is QSA pooled block scoring" {
     let saw_out_limit = false
     let saw_span = false
     let saw_mad = false
+    let saw_mad_u64_addend = false
+    let saw_tid_widen = false
     let saw_wide = false
     let saw_shr = false
     let saw_and = false
@@ -4043,6 +4045,12 @@ test "emitted lightning_indexer_f32 PTX is QSA pooled block scoring" {
             }
             if line.contains("mad.wide.u32") {
                 saw_mad = true
+                assert line.contains("mad.wide.u32 %rd12, %r4, %r5, %rd30;")
+                assert !line.contains("%r6")
+                saw_mad_u64_addend = true
+            }
+            if line.contains("cvt.u64.u32 %rd30, %r6;") {
+                saw_tid_widen = true
             }
             if line.contains("mul.wide.u32") {
                 saw_wide = true
@@ -4120,6 +4128,8 @@ test "emitted lightning_indexer_f32 PTX is QSA pooled block scoring" {
     assert saw_out_limit
     assert saw_span
     assert saw_mad
+    assert saw_mad_u64_addend
+    assert saw_tid_widen
     assert saw_wide
     assert saw_shr
     assert saw_and
