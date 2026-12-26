@@ -3404,6 +3404,127 @@ pub fn launch_ple_gate_f32(s: Session, func: u64, d_key: u64, d_query: u64, d_va
     let _ = launched
 }
 
+priv fn free_ple_conv1d_bf16_f32_slots(p_x: u64, p_w: u64, p_out: u64, p_channels: u64, p_seq_tokens: u64, p_seqs: u64, p_kern: u64, p_dil: u64, p_hist: u64, p_len: u64, params: u64) needs { Dyn } {
+    free_ptr(params)
+    free_ptr(p_x)
+    free_ptr(p_w)
+    free_ptr(p_out)
+    free_ptr(p_channels)
+    free_ptr(p_seq_tokens)
+    free_ptr(p_seqs)
+    free_ptr(p_kern)
+    free_ptr(p_dil)
+    free_ptr(p_hist)
+    free_ptr(p_len)
+}
+
+pub fn launch_ple_conv1d_bf16_f32(s: Session, func: u64, d_x: u64, d_w: u64, d_out: u64, channels: u32, seq_tokens: u32, seqs: u32, kern: u32, dil: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if channels == 0 {
+        return
+    }
+    if seq_tokens == 0 {
+        return
+    }
+    if seqs == 0 {
+        return
+    }
+    if kern == 0 {
+        return
+    }
+    if dil == 0 {
+        return
+    }
+    let hist64 = (kern.to_u64() - 1) * dil.to_u64()
+    if hist64 > 4294967295 {
+        return
+    }
+    let len64 = hist64 + seq_tokens.to_u64()
+    if len64 > 4294967295 {
+        return
+    }
+    let cs64 = channels.to_u64() * seq_tokens.to_u64()
+    if cs64 > 4294967295 {
+        return
+    }
+    let count64 = cs64 * seqs.to_u64()
+    if count64 > 4294967295 {
+        return
+    }
+    let sc64 = seqs.to_u64() * channels.to_u64()
+    if sc64 > 4294967295 {
+        return
+    }
+    if sc64 * len64 > 4294967295 {
+        return
+    }
+    if channels.to_u64() * kern.to_u64() > 4294967295 {
+        return
+    }
+    let hist: u32 = hist64.to_u32()
+    let len: u32 = len64.to_u32()
+    let api = load_api(s.lib)?
+    let p_x: u64 = 0
+    let p_w: u64 = 0
+    let p_out: u64 = 0
+    let p_channels: u64 = 0
+    let p_seq_tokens: u64 = 0
+    let p_seqs: u64 = 0
+    let p_kern: u64 = 0
+    let p_dil: u64 = 0
+    let p_hist: u64 = 0
+    let p_len: u64 = 0
+    let params: u64 = 0
+    let launched = try {
+        p_x = slot_u64()?
+        p_w = slot_u64()?
+        p_out = slot_u64()?
+        p_channels = slot_i32()?
+        p_seq_tokens = slot_i32()?
+        p_seqs = slot_i32()?
+        p_kern = slot_i32()?
+        p_dil = slot_i32()?
+        p_hist = slot_i32()?
+        p_len = slot_i32()?
+        write_u64(p_x, d_x)
+        write_u64(p_w, d_w)
+        write_u64(p_out, d_out)
+        std.ffi.MutPtr.from_raw<u32>(p_channels).write(channels)
+        std.ffi.MutPtr.from_raw<u32>(p_seq_tokens).write(seq_tokens)
+        std.ffi.MutPtr.from_raw<u32>(p_seqs).write(seqs)
+        std.ffi.MutPtr.from_raw<u32>(p_kern).write(kern)
+        std.ffi.MutPtr.from_raw<u32>(p_dil).write(dil)
+        std.ffi.MutPtr.from_raw<u32>(p_hist).write(hist)
+        std.ffi.MutPtr.from_raw<u32>(p_len).write(len)
+        params = malloc_bytes(80)?
+        write_u64(params, p_x)
+        write_u64(params + 8, p_w)
+        write_u64(params + 16, p_out)
+        write_u64(params + 24, p_channels)
+        write_u64(params + 32, p_seq_tokens)
+        write_u64(params + 40, p_seqs)
+        write_u64(params + 48, p_kern)
+        write_u64(params + 56, p_dil)
+        write_u64(params + 64, p_hist)
+        write_u64(params + 72, p_len)
+        let count: u32 = count64.to_u32()
+        let block: u32 = 256
+        let grid = ((count - 1) / block) + 1
+        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
+        check(code)?
+        check(sync)?
+        true
+    } catch {
+        e => {
+            free_ple_conv1d_bf16_f32_slots(p_x, p_w, p_out, p_channels, p_seq_tokens, p_seqs, p_kern, p_dil, p_hist, p_len, params)
+            rethrow(e)?
+            false
+        }
+    }
+    free_ple_conv1d_bf16_f32_slots(p_x, p_w, p_out, p_channels, p_seq_tokens, p_seqs, p_kern, p_dil, p_hist, p_len, params)
+    let _ = launched
+}
+
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = load_api(s.lib)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?
