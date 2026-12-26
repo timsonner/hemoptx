@@ -1,0 +1,243 @@
+namespace hemoptx
+
+pub const QK5_1: u64 = 32
+pub const Q5_1_BYTES: u64 = 24
+pub const PLE_TABLE_TENSOR: str = "per_layer_token_embd.weight"
+pub const PLE_Q5_1_TYPE: u32 = 7
+
+@derive(Copy, Eq, Show)
+pub enum PleError {
+    BadLength
+    PleDisabled
+    MissingTensor
+    UnsupportedType { ggml_type: u32 }
+    BadShape
+    RowOutOfRange
+    Io
+    OutOfBounds
+}
+
+priv fn ple_f16(bytes: [u8], at: u64) -> f32 fails { PleError } {
+    f16_le_to_f32(bytes, at) catch {
+        CpuError.BadLength => fail .BadLength
+    }
+}
+
+priv fn ple_map_load_error(e: LoadError) -> PleError {
+    match e {
+        .Io => .Io,
+        .BadGguf { status: _ } => .OutOfBounds,
+        .RejectedQuant { ggml_type, message: _ } => .UnsupportedType { ggml_type: ggml_type },
+        .MissingTensor => .MissingTensor,
+        .OutOfBounds => .OutOfBounds,
+    }
+}
+
+pub fn dequant_q5_1_block(block: [u8], mut out: Vec<f32>) fails { PleError } {
+    if block.len() < Q5_1_BYTES {
+        fail .BadLength
+    }
+    let d = ple_f16(block, 0)?
+    let m = ple_f16(block, 2)?
+    let qh = std.bytes.load_u32_le(block, 4)
+    let qs = block[8..24]
+    for j in 0..16 {
+        let xh_0 = ((qh >> j.to_u32()) << 4) & 0x10
+        let x0 = (qs[j] & 0x0F) | xh_0.to_u8()
+        out.push(x0.to_f32() * d + m)
+    }
+    for j in 0..16 {
+        let xh_1 = (qh >> (j.to_u32() + 12)) & 0x10
+        let x1 = (qs[j] >> 4) | xh_1.to_u8()
+        out.push(x1.to_f32() * d + m)
+    }
+}
+
+pub fn dequant_q5_1_row(row: [u8], n: u64, mut out: Vec<f32>) fails { PleError } {
+    if n == 0 || n % QK5_1 != 0 {
+        fail .BadLength
+    }
+    let blocks = n / QK5_1
+    if blocks > std.u64.MAX / Q5_1_BYTES {
+        fail .BadLength
+    }
+    let need = blocks * Q5_1_BYTES
+    if row.len() < need {
+        fail .BadLength
+    }
+    for b in 0..blocks {
+        let at = b * Q5_1_BYTES
+        dequant_q5_1_block(row[at..at + Q5_1_BYTES], mut out)?
+    }
+}
+
+priv fn ple_token_id(ple: PleConfig, token: i32, is_embd: bool) -> i32 {
+    if is_embd {
+        ple.embd_token.to_i32()
+    } else {
+        token
+    }
+}
+
+priv fn ple_n_prev(ple: PleConfig) -> u64 {
+    if ple.ngram_size < 2 {
+        0
+    } else {
+        (ple.ngram_size - 1).to_u64()
+    }
+}
+
+priv fn ple_eos_i32(ple: PleConfig) -> i32 {
+    ple.eos_token_id.to_i32()
+}
+
+priv fn ple_is_eos(ple: PleConfig, token: i32) -> bool {
+    token >= 0 && token.to_u32() == ple.eos_token_id
+}
+
+pub fn ple_prev_tokens(ple: PleConfig, tokens: [i32]) -> Vec<i32> {
+    let n_prev = ple_n_prev(ple)
+    let prev: Vec<i32> = []
+    if n_prev == 0 {
+        return prev
+    }
+    for i in 0..tokens.len() {
+        for k in 0..n_prev {
+            let back = n_prev - k
+            if i >= back {
+                prev.push(tokens[i - back])
+            } else {
+                prev.push(-1)
+            }
+        }
+    }
+    prev
+}
+
+priv fn ple_require_hash(ple: PleConfig, tokens: [i32], prev: [i32]) fails { PleError } {
+    if !ple.enabled {
+        fail .PleDisabled
+    }
+    if ple.ngram_size < 2 || ple.heads_per_ngram == 0 || ple.n_heads == 0 {
+        fail .BadLength
+    }
+    let n_prev = (ple.ngram_size - 1).to_u64()
+    if ple.n_heads.to_u64() != n_prev * ple.heads_per_ngram.to_u64() {
+        fail .BadLength
+    }
+    if prev.len() != tokens.len() * n_prev {
+        fail .BadLength
+    }
+    if ple.layer_multipliers.len() < ple.ngram_size.to_u64() {
+        fail .BadLength
+    }
+    if ple.head_offsets.len() < ple.n_heads.to_u64() || ple.head_vocab_sizes.len() < ple.n_heads.to_u64() {
+        fail .BadLength
+    }
+    for h in 0..ple.n_heads.to_u64() {
+        if ple.head_vocab_sizes[h] == 0 {
+            fail .BadLength
+        }
+    }
+}
+
+priv fn ple_ctx_token(ple: PleConfig, token: i32) -> i32 {
+    if token < 0 {
+        ple_eos_i32(ple)
+    } else {
+        token
+    }
+}
+
+pub fn ple_ngram_rows(ple: PleConfig, tokens: [i32], prev: [i32]) -> Vec<u32> fails { PleError } {
+    ple_require_hash(ple, tokens, prev)?
+    let n_gram = ple.ngram_size.to_u64()
+    let n_prev = n_gram - 1
+    let per_gram = ple.heads_per_ngram.to_u64()
+    let rows: Vec<u32> = []
+    for i in 0..tokens.len() {
+        let ctx: Vec<i32> = []
+        ctx.push(ple_ctx_token(ple, tokens[i]))
+        let cut = false
+        for s in 1..n_gram {
+            let t = if cut {
+                -1
+            } else {
+                prev[i * n_prev + (n_prev - s)]
+            }
+            cut = cut || t < 0 || ple_is_eos(ple, t)
+            if cut {
+                ctx.push(ple_eos_i32(ple))
+            } else {
+                ctx.push(t)
+            }
+        }
+        for n in 2..=n_gram {
+            let mixed = ctx[0].to_u64().wrapping_mul(ple.layer_multipliers[0])
+            for j in 1..n {
+                mixed = mixed ^ ctx[j].to_u64().wrapping_mul(ple.layer_multipliers[j])
+            }
+            let base = (n - 2) * per_gram
+            for g in 0..per_gram {
+                let h = base + g
+                let row = mixed % ple.head_vocab_sizes[h] + ple.head_offsets[h]
+                rows.push(row.to_u32())
+            }
+        }
+    }
+    rows
+}
+
+priv fn ple_table_tensor(header: ModelHeader, ple: PleConfig) -> TensorMeta fails { PleError } {
+    let .Some(tensor) = find_tensor(header, PLE_TABLE_TENSOR) else {
+        fail .MissingTensor
+    }
+    if tensor.ggml_type != PLE_Q5_1_TYPE {
+        fail .UnsupportedType { ggml_type: tensor.ggml_type }
+    }
+    if tensor.n_dims < 2 || tensor.dims[0] != ple.head_dim.to_u64() || tensor.dims[0] % QK5_1 != 0 || tensor.dims[0] == 0 {
+        fail .BadShape
+    }
+    if tensor.dims[1] < ple.table_rows {
+        fail .BadShape
+    }
+    tensor
+}
+
+priv fn ple_row_bytes(head_dim: u64) -> u64 fails { PleError } {
+    if head_dim == 0 || head_dim % QK5_1 != 0 {
+        fail .BadShape
+    }
+    let blocks = head_dim / QK5_1
+    if blocks > std.u64.MAX / Q5_1_BYTES {
+        fail .BadShape
+    }
+    blocks * Q5_1_BYTES
+}
+
+pub fn ple_gather_rows_from_fd(fd: std.os.Fd, header: ModelHeader, ple: PleConfig, rows: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { PleError } {
+    let tensor = ple_table_tensor(header, ple)?
+    let row_bytes = ple_row_bytes(tensor.dims[0])?
+    let out: Vec<f32> = []
+    for r in rows {
+        if r.to_u64() >= tensor.dims[1] {
+            fail .RowOutOfRange
+        }
+        if row_bytes != 0 && r.to_u64() > std.u64.MAX / row_bytes {
+            fail .OutOfBounds
+        }
+        let bytes = read_tensor_slice_from_fd(fd, header, tensor, r.to_u64() * row_bytes, row_bytes) catch {
+            e => fail ple_map_load_error(e)
+        }
+        dequant_q5_1_row(bytes, tensor.dims[0], mut out)?
+    }
+    out
+}
+
+pub fn ple_gather_rows(path: str, header: ModelHeader, ple: PleConfig, rows: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { PleError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { .. } => fail .Io
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    ple_gather_rows_from_fd(fd, header, ple, rows)?
+}

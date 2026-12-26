@@ -1,0 +1,633 @@
+namespace hemoptx
+
+priv fn ple_push_str(mut w: std.bytes.Writer, s: str) {
+    w.push_u64_le(s.len())
+    w.push_bytes(s)
+}
+
+priv fn ple_pad32(mut w: std.bytes.Writer) {
+    while w.len() % 32 != 0 {
+        w.push_u8(0)
+    }
+}
+
+priv fn measured_ple() -> PleConfig {
+    PleConfig {
+        enabled: true,
+        layer: 1,
+        ngram_size: 3,
+        heads_per_ngram: 8,
+        n_heads: 16,
+        conv_kernel: 4,
+        eos_token_id: 248044,
+        image_token_id: .Some(248056),
+        embd_token: 248056,
+        head_dim: 128,
+        layer_multipliers: [23703573157769, 20109073645365, 8052911324071],
+        head_offsets: [0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747],
+        head_vocab_sizes: [10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339],
+        table_rows: 160003086,
+    }
+}
+
+priv fn disabled_ple() -> PleConfig {
+    PleConfig {
+        enabled: false,
+        layer: 0,
+        ngram_size: 0,
+        heads_per_ngram: 0,
+        n_heads: 0,
+        conv_kernel: 0,
+        eos_token_id: 0,
+        image_token_id: .None,
+        embd_token: 0,
+        head_dim: 0,
+        layer_multipliers: [],
+        head_offsets: [],
+        head_vocab_sizes: [],
+        table_rows: 0,
+    }
+}
+
+priv fn wrap_ple() -> PleConfig {
+    PleConfig {
+        enabled: true,
+        layer: 1,
+        ngram_size: 3,
+        heads_per_ngram: 1,
+        n_heads: 2,
+        conv_kernel: 4,
+        eos_token_id: 7,
+        image_token_id: .None,
+        embd_token: 7,
+        head_dim: 32,
+        layer_multipliers: [18446744073709551615, 18446744073709551614, 3],
+        head_offsets: [0, 100],
+        head_vocab_sizes: [97, 89],
+        table_rows: 189,
+    }
+}
+
+priv fn q5_1_block(d_bits: u16, m_bits: u16, qh: u32, qs: [u8]) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(d_bits)
+    w.push_u16_le(m_bits)
+    w.push_u32_le(qh)
+    for b in qs {
+        w.push_u8(b)
+    }
+    w.into_vec()
+}
+
+priv fn distinct_qs() -> Vec<u8> {
+    let qs: Vec<u8> = []
+    for i in 0..16 {
+        qs.push(((i * 17 + 3) & 0xFF).to_u8())
+    }
+    qs
+}
+
+priv fn filled_qs(v: u8) -> Vec<u8> {
+    let qs: Vec<u8> = []
+    for _ in 0..16 {
+        qs.push(v)
+    }
+    qs
+}
+
+priv fn expect_bits(got: [f32], bits: [u32]) -> bool {
+    if got.len() != bits.len() {
+        return false
+    }
+    for i in 0..got.len() {
+        if std.f32.to_bits(got[i]) != bits[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn expect_rows(got: [u32], expect: [u32]) -> bool {
+    if got.len() != expect.len() {
+        return false
+    }
+    for i in 0..got.len() {
+        if got[i] != expect[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hash_rows(ple: PleConfig, tokens: [i32]) -> Vec<u32> fails { PleError } {
+    let prev = ple_prev_tokens(ple, tokens)
+    ple_ngram_rows(ple, tokens, prev)?
+}
+
+test "q5_1 all-zero block with d=1 m=0 is 32 zeros" {
+    let block = q5_1_block(0x3c00, 0, 0, filled_qs(0))
+    let out: Vec<f32> = []
+    dequant_q5_1_block(block, mut out)?
+    assert out.len() == 32
+    for i in 0..32 {
+        assert out[i] == 0.0
+        assert std.f32.to_bits(out[i]) == 0
+    }
+}
+
+test "q5_1 unpacks every fifth bit for four qh patterns" {
+    let qs = distinct_qs()
+    let zero: Vec<f32> = []
+    dequant_q5_1_block(q5_1_block(0x3c00, 0, 0x00000000, qs), mut zero)?
+    assert expect_bits(zero, [
+        0x40400000, 0x40800000, 0x40a00000, 0x40c00000, 0x40e00000, 0x41000000, 0x41100000, 0x41200000,
+        0x41300000, 0x41400000, 0x41500000, 0x41600000, 0x41700000, 0x0, 0x3f800000, 0x40000000,
+        0x0, 0x3f800000, 0x40000000, 0x40400000, 0x40800000, 0x40a00000, 0x40c00000, 0x40e00000,
+        0x41000000, 0x41100000, 0x41200000, 0x41300000, 0x41400000, 0x41600000, 0x41700000, 0x0,
+    ])
+    let ones: Vec<f32> = []
+    dequant_q5_1_block(q5_1_block(0x3c00, 0, 0xffffffff, qs), mut ones)?
+    assert expect_bits(ones, [
+        0x41980000, 0x41a00000, 0x41a80000, 0x41b00000, 0x41b80000, 0x41c00000, 0x41c80000, 0x41d00000,
+        0x41d80000, 0x41e00000, 0x41e80000, 0x41f00000, 0x41f80000, 0x41800000, 0x41880000, 0x41900000,
+        0x41800000, 0x41880000, 0x41900000, 0x41980000, 0x41a00000, 0x41a80000, 0x41b00000, 0x41b80000,
+        0x41c00000, 0x41c80000, 0x41d00000, 0x41d80000, 0x41e00000, 0x41f00000, 0x41f80000, 0x41800000,
+    ])
+    let even: Vec<f32> = []
+    dequant_q5_1_block(q5_1_block(0x3c00, 0, 0xaaaaaaaa, qs), mut even)?
+    assert expect_bits(even, [
+        0x40400000, 0x41a00000, 0x40a00000, 0x41b00000, 0x40e00000, 0x41c00000, 0x41100000, 0x41d00000,
+        0x41300000, 0x41e00000, 0x41500000, 0x41f00000, 0x41700000, 0x41800000, 0x3f800000, 0x41900000,
+        0x0, 0x41880000, 0x40000000, 0x41980000, 0x40800000, 0x41a80000, 0x40c00000, 0x41b80000,
+        0x41000000, 0x41c80000, 0x41200000, 0x41d80000, 0x41400000, 0x41f00000, 0x41700000, 0x41800000,
+    ])
+    let odd: Vec<f32> = []
+    dequant_q5_1_block(q5_1_block(0x3c00, 0, 0x55555555, qs), mut odd)?
+    assert expect_bits(odd, [
+        0x41980000, 0x40800000, 0x41a80000, 0x40c00000, 0x41b80000, 0x41000000, 0x41c80000, 0x41200000,
+        0x41d80000, 0x41400000, 0x41e80000, 0x41600000, 0x41f80000, 0x0, 0x41880000, 0x40000000,
+        0x41800000, 0x3f800000, 0x41900000, 0x40400000, 0x41a00000, 0x40a00000, 0x41b00000, 0x40e00000,
+        0x41c00000, 0x41100000, 0x41d00000, 0x41300000, 0x41e00000, 0x41600000, 0x41f80000, 0x0,
+    ])
+}
+
+test "q5_1 negative subnormal and fractional f16 scales keep exact f32 bits" {
+    let qs = filled_qs(0xa5)
+    let neg_d: Vec<f32> = []
+    dequant_q5_1_block(q5_1_block(0xbc00, 0, 0xa5a5a5a5, qs), mut neg_d)?
+    assert expect_bits(neg_d, [
+        0xc1a80000, 0xc0a00000, 0xc1a80000, 0xc0a00000, 0xc0a00000, 0xc1a80000, 0xc0a00000, 0xc1a80000,
+        0xc1a80000, 0xc0a00000, 0xc1a80000, 0xc0a00000, 0xc0a00000, 0xc1a80000, 0xc0a00000, 0xc1a80000,
+        0xc1d00000, 0xc1200000, 0xc1d00000, 0xc1200000, 0xc1200000, 0xc1d00000, 0xc1200000, 0xc1d00000,
+        0xc1d00000, 0xc1200000, 0xc1d00000, 0xc1200000, 0xc1200000, 0xc1d00000, 0xc1200000, 0xc1d00000,
+    ])
+    let neg_m: Vec<f32> = []
+    dequant_q5_1_block(q5_1_block(0x3c00, 0xbc00, 0xa5a5a5a5, qs), mut neg_m)?
+    assert expect_bits(neg_m, [
+        0x41a00000, 0x40800000, 0x41a00000, 0x40800000, 0x40800000, 0x41a00000, 0x40800000, 0x41a00000,
+        0x41a00000, 0x40800000, 0x41a00000, 0x40800000, 0x40800000, 0x41a00000, 0x40800000, 0x41a00000,
+        0x41c80000, 0x41100000, 0x41c80000, 0x41100000, 0x41100000, 0x41c80000, 0x41100000, 0x41c80000,
+        0x41c80000, 0x41100000, 0x41c80000, 0x41100000, 0x41100000, 0x41c80000, 0x41100000, 0x41c80000,
+    ])
+    let sub_d: Vec<f32> = []
+    dequant_q5_1_block(q5_1_block(0x0001, 0, 0xa5a5a5a5, qs), mut sub_d)?
+    assert expect_bits(sub_d, [
+        0x35a80000, 0x34a00000, 0x35a80000, 0x34a00000, 0x34a00000, 0x35a80000, 0x34a00000, 0x35a80000,
+        0x35a80000, 0x34a00000, 0x35a80000, 0x34a00000, 0x34a00000, 0x35a80000, 0x34a00000, 0x35a80000,
+        0x35d00000, 0x35200000, 0x35d00000, 0x35200000, 0x35200000, 0x35d00000, 0x35200000, 0x35d00000,
+        0x35d00000, 0x35200000, 0x35d00000, 0x35200000, 0x35200000, 0x35d00000, 0x35200000, 0x35d00000,
+    ])
+    let sub_m: Vec<f32> = []
+    dequant_q5_1_block(q5_1_block(0x3c00, 0x0001, 0xa5a5a5a5, qs), mut sub_m)?
+    assert expect_bits(sub_m, [
+        0x41a80000, 0x40a00000, 0x41a80000, 0x40a00000, 0x40a00000, 0x41a80000, 0x40a00000, 0x41a80000,
+        0x41a80000, 0x40a00000, 0x41a80000, 0x40a00000, 0x40a00000, 0x41a80000, 0x40a00000, 0x41a80000,
+        0x41d00000, 0x41200000, 0x41d00000, 0x41200000, 0x41200000, 0x41d00000, 0x41200000, 0x41d00000,
+        0x41d00000, 0x41200000, 0x41d00000, 0x41200000, 0x41200000, 0x41d00000, 0x41200000, 0x41d00000,
+    ])
+    let frac: Vec<f32> = []
+    dequant_q5_1_block(q5_1_block(0x3800, 0x3400, 0xa5a5a5a5, qs), mut frac)?
+    assert expect_bits(frac, [
+        0x412c0000, 0x40300000, 0x412c0000, 0x40300000, 0x40300000, 0x412c0000, 0x40300000, 0x412c0000,
+        0x412c0000, 0x40300000, 0x412c0000, 0x40300000, 0x40300000, 0x412c0000, 0x40300000, 0x412c0000,
+        0x41540000, 0x40a80000, 0x41540000, 0x40a80000, 0x40a80000, 0x41540000, 0x40a80000, 0x41540000,
+        0x41540000, 0x40a80000, 0x41540000, 0x40a80000, 0x40a80000, 0x41540000, 0x40a80000, 0x41540000,
+    ])
+    let neg_frac: Vec<f32> = []
+    dequant_q5_1_block(q5_1_block(0xb800, 0xb400, 0xa5a5a5a5, qs), mut neg_frac)?
+    assert expect_bits(neg_frac, [
+        0xc12c0000, 0xc0300000, 0xc12c0000, 0xc0300000, 0xc0300000, 0xc12c0000, 0xc0300000, 0xc12c0000,
+        0xc12c0000, 0xc0300000, 0xc12c0000, 0xc0300000, 0xc0300000, 0xc12c0000, 0xc0300000, 0xc12c0000,
+        0xc1540000, 0xc0a80000, 0xc1540000, 0xc0a80000, 0xc0a80000, 0xc1540000, 0xc0a80000, 0xc1540000,
+        0xc1540000, 0xc0a80000, 0xc1540000, 0xc0a80000, 0xc0a80000, 0xc1540000, 0xc0a80000, 0xc1540000,
+    ])
+}
+
+test "q5_1 row of four blocks dequantizes in order" {
+    let row: Vec<u8> = []
+    for b in 0..4 {
+        let qs: Vec<u8> = []
+        for i in 0..16 {
+            qs.push((b * 16 + i).to_u8())
+        }
+        let block = q5_1_block(0x3c00, 0, b.to_u32(), qs)
+        for byte in block {
+            row.push(byte)
+        }
+    }
+    let out: Vec<f32> = []
+    dequant_q5_1_row(row, 128, mut out)?
+    assert out.len() == 128
+    for b in 0..4 {
+        let one: Vec<f32> = []
+        let qs: Vec<u8> = []
+        for i in 0..16 {
+            qs.push((b * 16 + i).to_u8())
+        }
+        dequant_q5_1_block(q5_1_block(0x3c00, 0, b.to_u32(), qs), mut one)?
+        for i in 0..32 {
+            assert std.f32.to_bits(out[b * 32 + i]) == std.f32.to_bits(one[i])
+        }
+    }
+}
+
+test "q5_1 short block short row n=0 and n not multiple of 32 fail BadLength" {
+    let short_block: Vec<u8> = []
+    for _ in 0..23 {
+        short_block.push(0)
+    }
+    let out: Vec<f32> = []
+    let bad_block = try {
+        dequant_q5_1_block(short_block, mut out)?
+        false
+    } catch {
+        PleError.BadLength => true,
+        PleError.PleDisabled => false,
+        PleError.MissingTensor => false,
+        PleError.UnsupportedType { ggml_type: _ } => false,
+        PleError.BadShape => false,
+        PleError.RowOutOfRange => false,
+        PleError.Io => false,
+        PleError.OutOfBounds => false,
+    }
+    assert bad_block
+    let row = q5_1_block(0x3c00, 0, 0, filled_qs(0))
+    let bad_row = try {
+        dequant_q5_1_row(row, 64, mut out)?
+        false
+    } catch {
+        PleError.BadLength => true,
+        PleError.PleDisabled => false,
+        PleError.MissingTensor => false,
+        PleError.UnsupportedType { ggml_type: _ } => false,
+        PleError.BadShape => false,
+        PleError.RowOutOfRange => false,
+        PleError.Io => false,
+        PleError.OutOfBounds => false,
+    }
+    assert bad_row
+    let zero_n = try {
+        dequant_q5_1_row(row, 0, mut out)?
+        false
+    } catch {
+        PleError.BadLength => true,
+        PleError.PleDisabled => false,
+        PleError.MissingTensor => false,
+        PleError.UnsupportedType { ggml_type: _ } => false,
+        PleError.BadShape => false,
+        PleError.RowOutOfRange => false,
+        PleError.Io => false,
+        PleError.OutOfBounds => false,
+    }
+    assert zero_n
+    let bad_n = try {
+        dequant_q5_1_row(row, 31, mut out)?
+        false
+    } catch {
+        PleError.BadLength => true,
+        PleError.PleDisabled => false,
+        PleError.MissingTensor => false,
+        PleError.UnsupportedType { ggml_type: _ } => false,
+        PleError.BadShape => false,
+        PleError.RowOutOfRange => false,
+        PleError.Io => false,
+        PleError.OutOfBounds => false,
+    }
+    assert bad_n
+}
+
+test "ple hash of a start token uses EOS predecessors" {
+    let ple = measured_ple()
+    let tokens: Vec<i32> = [42]
+    let prev = ple_prev_tokens(ple, tokens)
+    assert prev.len() == 2
+    assert prev[0] == -1
+    assert prev[1] == -1
+    let rows = ple_ngram_rows(ple, tokens, prev)?
+    assert expect_rows(rows, [
+        5998820, 14601799, 24612208, 37333136, 42379258, 50490979, 65956499, 74891934,
+        89619142, 92046996, 108749534, 110789850, 124470921, 136329843, 141801273, 152159428,
+    ])
+}
+
+test "ple hash of two and three token sequences uses real predecessors" {
+    let ple = measured_ple()
+    let two: Vec<i32> = [10, 20]
+    let two_prev = ple_prev_tokens(ple, two)
+    assert two_prev.len() == 4
+    assert two_prev[0] == -1
+    assert two_prev[1] == -1
+    assert two_prev[2] == -1
+    assert two_prev[3] == 10
+    let two_rows = ple_ngram_rows(ple, two, two_prev)?
+    assert expect_rows(two_rows[0..16], [
+        5034035, 15106116, 23687950, 32831337, 44294837, 53119280, 68556019, 74605985,
+        85215053, 90313123, 105022174, 119730361, 126966995, 133268796, 142945875, 159263319,
+    ])
+    assert expect_rows(two_rows[16..32], [
+        2576470, 13502223, 29878907, 32163675, 44450580, 52482677, 64933257, 75258124,
+        87379129, 90976653, 100398880, 119749919, 121121339, 136431645, 140270961, 158491135,
+    ])
+    let three: Vec<i32> = [10, 20, 30]
+    let three_rows = hash_rows(ple, three)?
+    assert expect_rows(three_rows[16..24], [2576470, 13502223, 29878907, 32163675, 44450580, 52482677, 64933257, 75258124])
+    assert expect_rows(three_rows[24..32], [87379129, 90976653, 100398880, 119749919, 121121339, 136431645, 140270961, 158491135])
+    assert expect_rows(three_rows[32..40], [9065167, 19186384, 21257103, 35318623, 49387325, 58728844, 69517714, 72948863])
+    assert expect_rows(three_rows[40..48], [82165544, 98475413, 107408550, 113721154, 125472529, 132663402, 149687825, 157615052])
+}
+
+test "ple EOS predecessor cuts older context and current EOS keeps predecessors" {
+    let ple = measured_ple()
+    let cut_tokens: Vec<i32> = [10, 248044, 30]
+    let cut_rows = hash_rows(ple, cut_tokens)?
+    assert expect_rows(cut_rows[32..48], [
+        7504151, 12174247, 28605638, 31139916, 45997722, 52977261, 62589882, 70199026,
+        85402032, 91806661, 100437806, 116454322, 122102665, 133920408, 147256410, 151454662,
+    ])
+    let eos_now: Vec<i32> = [10, 248044]
+    let eos_rows = hash_rows(ple, eos_now)?
+    assert expect_rows(eos_rows[16..32], [
+        7447368, 18626584, 25631266, 30334180, 43136467, 50244155, 69138202, 71933518,
+        81061271, 94489979, 107848834, 116659650, 121055822, 136165097, 146296468, 152190116,
+    ])
+}
+
+test "ple explicit prev with -1 entries reads as EOS" {
+    let ple = measured_ple()
+    let tokens: Vec<i32> = [99]
+    let prev: Vec<i32> = [-1, -1]
+    let rows = ple_ngram_rows(ple, tokens, prev)?
+    assert expect_rows(rows, [
+        4225167, 12575615, 28426307, 38005338, 49890802, 50983398, 68158078, 76857766,
+        82316627, 92165467, 101136702, 110602306, 124185180, 138424101, 143531311, 158516302,
+    ])
+}
+
+test "ple image position hashes embd_token 248056" {
+    let ple = measured_ple()
+    let tokens: Vec<i32> = [ple_token_id(ple, 1, true)]
+    assert tokens[0] == 248056
+    let rows = hash_rows(ple, tokens)?
+    assert expect_rows(rows, [
+        2367000, 16458577, 20067499, 39013874, 47593949, 55808736, 63302398, 78641587,
+        83066803, 91131648, 100025903, 111224212, 124040441, 139519072, 141671635, 154476692,
+    ])
+}
+
+test "ple hash output length is tokens times 16 and rows stay in head ranges" {
+    let ple = measured_ple()
+    let tokens: Vec<i32> = [10, 20, 30, 248056]
+    let rows = hash_rows(ple, tokens)?
+    assert rows.len() == tokens.len() * 16
+    for i in 0..tokens.len() {
+        for h in 0..16 {
+            let row = rows[i * 16 + h].to_u64()
+            let offset = ple.head_offsets[h]
+            let vocab = ple.head_vocab_sizes[h]
+            assert row >= offset
+            assert row < offset + vocab
+        }
+    }
+}
+
+test "ple wrapping_mul hash matches mod 2^64 arithmetic" {
+    let ple = wrap_ple()
+    let tokens: Vec<i32> = [100000]
+    let rows = hash_rows(ple, tokens)?
+    assert rows.len() == 2
+    assert 100000u64.wrapping_mul(18446744073709551615) == 18446744073709451616
+    assert expect_rows(rows, [76, 128])
+}
+
+test "ple disabled hash fails PleDisabled and wrong prev length fails BadLength" {
+    let disabled = try {
+        let tokens: Vec<i32> = [1]
+        let prev: Vec<i32> = []
+        ple_ngram_rows(disabled_ple(), tokens, prev)?
+        false
+    } catch {
+        PleError.PleDisabled => true,
+        PleError.BadLength => false,
+        PleError.MissingTensor => false,
+        PleError.UnsupportedType { ggml_type: _ } => false,
+        PleError.BadShape => false,
+        PleError.RowOutOfRange => false,
+        PleError.Io => false,
+        PleError.OutOfBounds => false,
+    }
+    assert disabled
+    let bad_prev = try {
+        let tokens: Vec<i32> = [1]
+        let prev: Vec<i32> = [-1]
+        ple_ngram_rows(measured_ple(), tokens, prev)?
+        false
+    } catch {
+        PleError.BadLength => true,
+        PleError.PleDisabled => false,
+        PleError.MissingTensor => false,
+        PleError.UnsupportedType { ggml_type: _ } => false,
+        PleError.BadShape => false,
+        PleError.RowOutOfRange => false,
+        PleError.Io => false,
+        PleError.OutOfBounds => false,
+    }
+    assert bad_prev
+}
+
+priv fn ple_row_bytes_fixture(row: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in 0..4 {
+        let w = std.bytes.Writer.new()
+        w.push_u16_le(0x3c00)
+        w.push_u16_le(0)
+        w.push_u32_le((row * 4 + b).to_u32())
+        for i in 0..16 {
+            w.push_u8(((row * 17 + b * 3 + i) & 0xFF).to_u8())
+        }
+        let block = w.into_vec()
+        for byte in block {
+            out.push(byte)
+        }
+    }
+    out
+}
+
+priv fn build_ple_table_fixture(name: str, ggml_type: u32, dim0: u64, rows: u64) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3)
+    w.push_u64_le(1)
+    w.push_u64_le(1)
+    ple_push_str(mut w, "general.architecture")
+    w.push_u32_le(gguf.ValueType.String.to_u32())
+    ple_push_str(mut w, "hemoptx")
+    ple_push_str(mut w, name)
+    w.push_u32_le(2)
+    w.push_u64_le(dim0)
+    w.push_u64_le(rows)
+    w.push_u32_le(ggml_type)
+    w.push_u64_le(0)
+    ple_pad32(mut w)
+    if ggml_type == 7 && dim0 == 128 {
+        for r in 0..rows {
+            w.push_bytes(ple_row_bytes_fixture(r))
+        }
+    } else {
+        let nbytes = if ggml_type == 7 {
+            (dim0 / 32) * 24 * rows
+        } else {
+            dim0 * rows * 4
+        }
+        for _ in 0..nbytes {
+            w.push_u8(0)
+        }
+    }
+    ple_pad32(mut w)
+    w.into_vec()
+}
+
+priv fn fixture_ple(table_rows: u64) -> PleConfig {
+    PleConfig {
+        enabled: true,
+        layer: 1,
+        ngram_size: 3,
+        heads_per_ngram: 8,
+        n_heads: 16,
+        conv_kernel: 4,
+        eos_token_id: 248044,
+        image_token_id: .Some(248056),
+        embd_token: 248056,
+        head_dim: 128,
+        layer_multipliers: [23703573157769, 20109073645365, 8052911324071],
+        head_offsets: [0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747],
+        head_vocab_sizes: [10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339],
+        table_rows: table_rows,
+    }
+}
+
+test "ple gather returns dequantized Q5_1 rows in token-major head dim order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemoptx-ple-gather")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("ple.gguf")?
+        let buf = build_ple_table_fixture("per_layer_token_embd.weight", 7, 128, 8)
+        std.sys.Fs.write(path, buf)?
+        let header = read_gguf_header(path)?
+        let ple = fixture_ple(8)
+        let rows: Vec<u32> = [2, 0, 7, 2]
+        let got = ple_gather_rows(path, header, ple, rows)?
+        assert got.len() == 4 * 128
+        for i in 0..rows.len() {
+            let expect: Vec<f32> = []
+            dequant_q5_1_row(ple_row_bytes_fixture(rows[i].to_u64()), 128, mut expect)?
+            for d in 0..128 {
+                assert std.f32.to_bits(got[i * 128 + d]) == std.f32.to_bits(expect[d])
+            }
+        }
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let from_fd = ple_gather_rows_from_fd(fd, header, ple, rows)?
+        assert from_fd.len() == got.len()
+        for i in 0..got.len() {
+            assert std.f32.to_bits(from_fd[i]) == std.f32.to_bits(got[i])
+        }
+    }
+}
+
+test "ple gather rejects missing tensor wrong type bad shape and out of range rows" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemoptx-ple-gather-err")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let missing_path = dir.join("missing.gguf")?
+        std.sys.Fs.write(missing_path, build_ple_table_fixture("blk.0.weight", 7, 128, 4))?
+        let missing_header = read_gguf_header(missing_path)?
+        let missing = try {
+            ple_gather_rows(missing_path, missing_header, fixture_ple(4), [0])?
+            false
+        } catch {
+            PleError.MissingTensor => true,
+            PleError.BadLength => false,
+            PleError.PleDisabled => false,
+            PleError.UnsupportedType { ggml_type: _ } => false,
+            PleError.BadShape => false,
+            PleError.RowOutOfRange => false,
+            PleError.Io => false,
+            PleError.OutOfBounds => false,
+        }
+        assert missing
+        let type_path = dir.join("type.gguf")?
+        std.sys.Fs.write(type_path, build_ple_table_fixture("per_layer_token_embd.weight", 0, 128, 4))?
+        let type_header = read_gguf_header(type_path)?
+        let bad_type = try {
+            ple_gather_rows(type_path, type_header, fixture_ple(4), [0])?
+            false
+        } catch {
+            PleError.UnsupportedType { ggml_type } => {
+                assert ggml_type == 0
+                true
+            },
+            PleError.BadLength => false,
+            PleError.PleDisabled => false,
+            PleError.MissingTensor => false,
+            PleError.BadShape => false,
+            PleError.RowOutOfRange => false,
+            PleError.Io => false,
+            PleError.OutOfBounds => false,
+        }
+        assert bad_type
+        let shape_path = dir.join("shape.gguf")?
+        std.sys.Fs.write(shape_path, build_ple_table_fixture("per_layer_token_embd.weight", 7, 64, 4))?
+        let shape_header = read_gguf_header(shape_path)?
+        let bad_shape = try {
+            ple_gather_rows(shape_path, shape_header, fixture_ple(4), [0])?
+            false
+        } catch {
+            PleError.BadShape => true,
+            PleError.BadLength => false,
+            PleError.PleDisabled => false,
+            PleError.MissingTensor => false,
+            PleError.UnsupportedType { ggml_type: _ } => false,
+            PleError.RowOutOfRange => false,
+            PleError.Io => false,
+            PleError.OutOfBounds => false,
+        }
+        assert bad_shape
+        let ok_path = dir.join("ok.gguf")?
+        std.sys.Fs.write(ok_path, build_ple_table_fixture("per_layer_token_embd.weight", 7, 128, 4))?
+        let ok_header = read_gguf_header(ok_path)?
+        let bad_row = try {
+            ple_gather_rows(ok_path, ok_header, fixture_ple(4), [4])?
+            false
+        } catch {
+            PleError.RowOutOfRange => true,
+            PleError.BadLength => false,
+            PleError.PleDisabled => false,
+            PleError.MissingTensor => false,
+            PleError.UnsupportedType { ggml_type: _ } => false,
+            PleError.BadShape => false,
+            PleError.Io => false,
+            PleError.OutOfBounds => false,
+        }
+        assert bad_row
+    }
+}
