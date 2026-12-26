@@ -1,12 +1,12 @@
 namespace hemoptx
 
 priv fn usage() -> str {
-    "usage: hemoptx inspect <file.gguf> | emit-ptx | probe | ref-op | gpu-check | forward <file.gguf> --tokens <id,...> [--max-ctx <N>] [--top-k <K>] [--logit-rows <R>]\n"
+    "usage: hemoptx inspect <file.gguf> | emit-ptx | probe | ref-op | gpu-check | forward <file.gguf> --tokens <id,...> [--max-ctx <N>] [--top-k <K>] [--logit-rows <R>] | generate <file.gguf> (--prompt <text> | --tokens <id,...>) [options] | chat <file.gguf> [options]\n"
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 priv enum CliError {
-    BadArgs
+    BadArgs { message: str }
 }
 
 @derive(Eq, Show)
@@ -33,45 +33,45 @@ priv fn token_digits_only(s: str) -> bool {
 
 priv fn parse_token_csv(s: str) -> Vec<i32> fails { CliError } {
     if s.len() == 0 {
-        fail .BadArgs
+        fail .BadArgs { message: "invalid token list" }
     }
     let parts = s.split(",")
     if parts.len() == 0 {
-        fail .BadArgs
+        fail .BadArgs { message: "invalid token list" }
     }
     let out: Vec<i32> = []
     for p in parts {
         if !token_digits_only(p) {
-            fail .BadArgs
+            fail .BadArgs { message: "invalid token list" }
         }
         let v = std.num.parse_i32(p) catch {
-            std.Malformed => fail .BadArgs,
-            std.Overflow => fail .BadArgs,
+            std.Malformed => fail .BadArgs { message: "invalid token list" },
+            std.Overflow => fail .BadArgs { message: "invalid token list" },
         }
         out.push(v)
     }
     if out.len() == 0 {
-        fail .BadArgs
+        fail .BadArgs { message: "invalid token list" }
     }
     out
 }
 
 priv fn parse_u32_flag(s: str) -> u32 fails { CliError } {
     if !token_digits_only(s) {
-        fail .BadArgs
+        fail .BadArgs { message: "invalid integer" }
     }
     std.num.parse_u32(s) catch {
-        std.Malformed => fail .BadArgs,
-        std.Overflow => fail .BadArgs,
+        std.Malformed => fail .BadArgs { message: "invalid integer" },
+        std.Overflow => fail .BadArgs { message: "invalid integer" },
     }
 }
 
 priv fn parse_forward_cli(args: [str]) -> ForwardCli fails { CliError } {
     if args.len() < 4 {
-        fail .BadArgs
+        fail .BadArgs { message: "forward requires a model path and --tokens" }
     }
     if args[0] != "forward" {
-        fail .BadArgs
+        fail .BadArgs { message: "forward requires a model path and --tokens" }
     }
     let path = args[1].clone()
     let tokens: Vec<i32> = []
@@ -86,40 +86,40 @@ priv fn parse_forward_cli(args: [str]) -> ForwardCli fails { CliError } {
     while i < args.len() {
         let flag = args[i].clone()
         if i + 1 >= args.len() {
-            fail .BadArgs
+            fail .BadArgs { message: "missing flag value" }
         }
         let val = args[i + 1].clone()
         if flag == "--tokens" {
             if saw_tokens {
-                fail .BadArgs
+                fail .BadArgs { message: "duplicate --tokens" }
             }
             tokens = parse_token_csv(val)?
             saw_tokens = true
         } else if flag == "--max-ctx" {
             if saw_ctx {
-                fail .BadArgs
+                fail .BadArgs { message: "duplicate --max-ctx" }
             }
             max_ctx = parse_u32_flag(val)?
             saw_ctx = true
         } else if flag == "--top-k" {
             if saw_topk {
-                fail .BadArgs
+                fail .BadArgs { message: "duplicate --top-k" }
             }
             top_k = parse_u32_flag(val)?
             saw_topk = true
         } else if flag == "--logit-rows" {
             if saw_rows {
-                fail .BadArgs
+                fail .BadArgs { message: "duplicate --logit-rows" }
             }
             logit_rows = parse_u32_flag(val)?
             saw_rows = true
         } else {
-            fail .BadArgs
+            fail .BadArgs { message: "unknown flag" }
         }
         i = i + 2
     }
     if !saw_tokens {
-        fail .BadArgs
+        fail .BadArgs { message: "forward requires --tokens" }
     }
     ForwardCli {
         path: path,
@@ -135,7 +135,7 @@ priv fn catch_parse_tokens(s: str) -> bool {
         let _ = parse_token_csv(s)?
         false
     } catch {
-        CliError.BadArgs => true,
+        CliError.BadArgs { message: _ } => true,
     }
 }
 
@@ -144,7 +144,7 @@ priv fn catch_parse_cli(args: [str]) -> bool {
         let _ = parse_forward_cli(args)?
         false
     } catch {
-        CliError.BadArgs => true,
+        CliError.BadArgs { message: _ } => true,
     }
 }
 
@@ -762,7 +762,7 @@ priv fn cmd_forward(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.me
     let cli = try {
         parse_forward_cli(args)?
     } catch {
-        CliError.BadArgs => {
+        CliError.BadArgs { message: _ } => {
             let _ = say(usage())
             return 1
         }
@@ -981,24 +981,1264 @@ priv fn cmd_forward(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.me
     }
 }
 
-priv fn link_sample_engine() {
-    let logits: Vec<f32> = [1.0]
-    let recent: [u32] = []
-    let sampler = new_sampler(0)
-    let _ = argmax_token(logits) ?? 0
-    let _ = sample_token(mut sampler, logits, recent, default_sample_params()) ?? 0
-    let _ = sample_token(mut sampler, logits, recent, greedy_sample_params()) ?? 0
+@derive(Eq, Show)
+priv struct GenerateCli {
+    path: str
+    prompt: Option<str>
+    tokens: Vec<u32>
+    max_new: u32
+    max_ctx: u32
+    temperature: Option<f32>
+    top_k: Option<i32>
+    top_p: Option<f32>
+    repeat_penalty: f32
+    repeat_last_n: u32
+    seed: u64
+    stop: Vec<str>
+    thinking: ThinkingLevel
+    greedy: bool
+}
+
+@derive(Eq, Show)
+priv struct ChatCli {
+    path: str
+    max_new: u32
+    max_ctx: u32
+    temperature: Option<f32>
+    top_k: Option<i32>
+    top_p: Option<f32>
+    repeat_penalty: f32
+    repeat_last_n: u32
+    seed: u64
+    stop: Vec<str>
+    thinking: ThinkingLevel
+    system: Option<str>
+}
+
+@derive(Eq, Show)
+priv enum ReplCommand {
+    Exit
+    Reset
+    Empty
+    User { text: str }
+}
+
+priv fn parse_u64_flag(s: str) -> u64 fails { CliError } {
+    if !token_digits_only(s) {
+        fail .BadArgs { message: "invalid integer" }
+    }
+    std.num.parse_u64(s) catch {
+        std.Malformed => fail .BadArgs { message: "invalid integer" },
+        std.Overflow => fail .BadArgs { message: "invalid integer" },
+    }
+}
+
+priv fn parse_f32_flag(s: str) -> f32 fails { CliError } {
+    let v = std.num.parse_f32(s) catch {
+        std.Malformed => fail .BadArgs { message: "invalid number" }
+    }
+    if !std.f32.is_finite(v) {
+        fail .BadArgs { message: "invalid number" }
+    }
+    v
+}
+
+priv fn parse_token_csv_u32(s: str) -> Vec<u32> fails { CliError } {
+    let ids = parse_token_csv(s)?
+    let out: Vec<u32> = []
+    for id in ids {
+        if id < 0 {
+            fail .BadArgs { message: "invalid token list" }
+        }
+        out.push(id.to_u32())
+    }
+    out
+}
+
+priv fn parse_thinking_level(s: str) -> ThinkingLevel fails { CliError } {
+    if s == "off" {
+        return .Off
+    }
+    if s == "low" {
+        return .Low
+    }
+    if s == "medium" {
+        return .Medium
+    }
+    if s == "high" {
+        return .High
+    }
+    if s == "xhigh" {
+        return .XHigh
+    }
+    fail .BadArgs { message: "invalid --thinking" }
+}
+
+priv fn parse_top_k_sample(s: str) -> i32 fails { CliError } {
+    let v = parse_u32_flag(s)?
+    if v > 2147483647 {
+        fail .BadArgs { message: "invalid --top-k" }
+    }
+    v.to_i32()
+}
+
+priv fn require_positive_u32(v: u32, message: str) fails { CliError } {
+    if v == 0 {
+        fail .BadArgs { message: message.clone() }
+    }
+}
+
+priv fn parse_generate_cli(args: [str]) -> GenerateCli fails { CliError } {
+    if args.len() < 2 {
+        fail .BadArgs { message: "generate requires a model path" }
+    }
+    if args[0] != "generate" {
+        fail .BadArgs { message: "generate requires a model path" }
+    }
+    let path = args[1].clone()
+    if path.len() == 0 || path.starts_with("-") {
+        fail .BadArgs { message: "generate requires a model path" }
+    }
+    let prompt: Option<str> = .None
+    let tokens: Vec<u32> = []
+    let max_new: u32 = 256
+    let max_ctx: u32 = 4096
+    let temperature: Option<f32> = .None
+    let top_k: Option<i32> = .None
+    let top_p: Option<f32> = .None
+    let repeat_penalty: f32 = 1.0
+    let repeat_last_n: u32 = 64
+    let seed: u64 = 42
+    let stop: Vec<str> = []
+    let thinking: ThinkingLevel = .Medium
+    let greedy = false
+    let saw_prompt = false
+    let saw_tokens = false
+    let saw_max_new = false
+    let saw_ctx = false
+    let saw_temp = false
+    let saw_topk = false
+    let saw_topp = false
+    let saw_penalty = false
+    let saw_last_n = false
+    let saw_seed = false
+    let saw_thinking = false
+    let saw_greedy = false
+    let i: u64 = 2
+    while i < args.len() {
+        let flag = args[i].clone()
+        if flag == "--greedy" {
+            if saw_greedy {
+                fail .BadArgs { message: "duplicate --greedy" }
+            }
+            greedy = true
+            saw_greedy = true
+            i = i + 1
+            continue
+        }
+        if i + 1 >= args.len() {
+            fail .BadArgs { message: "missing flag value" }
+        }
+        let val = args[i + 1].clone()
+        if flag == "--prompt" {
+            if saw_prompt {
+                fail .BadArgs { message: "duplicate --prompt" }
+            }
+            if val.len() == 0 {
+                fail .BadArgs { message: "empty --prompt" }
+            }
+            prompt = .Some(val)
+            saw_prompt = true
+        } else if flag == "--tokens" {
+            if saw_tokens {
+                fail .BadArgs { message: "duplicate --tokens" }
+            }
+            tokens = parse_token_csv_u32(val)?
+            saw_tokens = true
+        } else if flag == "--max-new" {
+            if saw_max_new {
+                fail .BadArgs { message: "duplicate --max-new" }
+            }
+            max_new = parse_u32_flag(val)?
+            require_positive_u32(max_new, "--max-new must be > 0")?
+            saw_max_new = true
+        } else if flag == "--max-ctx" {
+            if saw_ctx {
+                fail .BadArgs { message: "duplicate --max-ctx" }
+            }
+            max_ctx = parse_u32_flag(val)?
+            require_positive_u32(max_ctx, "--max-ctx must be > 0")?
+            saw_ctx = true
+        } else if flag == "--temperature" {
+            if saw_temp {
+                fail .BadArgs { message: "duplicate --temperature" }
+            }
+            let t = parse_f32_flag(val)?
+            if t < 0.0 {
+                fail .BadArgs { message: "invalid --temperature" }
+            }
+            temperature = .Some(t)
+            saw_temp = true
+        } else if flag == "--top-k" {
+            if saw_topk {
+                fail .BadArgs { message: "duplicate --top-k" }
+            }
+            top_k = .Some(parse_top_k_sample(val)?)
+            saw_topk = true
+        } else if flag == "--top-p" {
+            if saw_topp {
+                fail .BadArgs { message: "duplicate --top-p" }
+            }
+            let p = parse_f32_flag(val)?
+            if p <= 0.0 || p > 1.0 {
+                fail .BadArgs { message: "invalid --top-p" }
+            }
+            top_p = .Some(p)
+            saw_topp = true
+        } else if flag == "--repeat-penalty" {
+            if saw_penalty {
+                fail .BadArgs { message: "duplicate --repeat-penalty" }
+            }
+            let p = parse_f32_flag(val)?
+            if p <= 0.0 {
+                fail .BadArgs { message: "invalid --repeat-penalty" }
+            }
+            repeat_penalty = p
+            saw_penalty = true
+        } else if flag == "--repeat-last-n" {
+            if saw_last_n {
+                fail .BadArgs { message: "duplicate --repeat-last-n" }
+            }
+            repeat_last_n = parse_u32_flag(val)?
+            saw_last_n = true
+        } else if flag == "--seed" {
+            if saw_seed {
+                fail .BadArgs { message: "duplicate --seed" }
+            }
+            seed = parse_u64_flag(val)?
+            saw_seed = true
+        } else if flag == "--stop" {
+            stop.push(val)
+        } else if flag == "--thinking" {
+            if saw_thinking {
+                fail .BadArgs { message: "duplicate --thinking" }
+            }
+            thinking = parse_thinking_level(val)?
+            saw_thinking = true
+        } else {
+            fail .BadArgs { message: "unknown flag" }
+        }
+        i = i + 2
+    }
+    if saw_prompt == saw_tokens {
+        fail .BadArgs { message: "generate requires exactly one of --prompt or --tokens" }
+    }
+    if greedy && saw_temp {
+        fail .BadArgs { message: "--greedy conflicts with --temperature" }
+    }
+    GenerateCli {
+        path: path,
+        prompt: prompt,
+        tokens: move tokens,
+        max_new: max_new,
+        max_ctx: max_ctx,
+        temperature: temperature,
+        top_k: top_k,
+        top_p: top_p,
+        repeat_penalty: repeat_penalty,
+        repeat_last_n: repeat_last_n,
+        seed: seed,
+        stop: move stop,
+        thinking: thinking,
+        greedy: greedy,
+    }
+}
+
+priv fn parse_chat_cli(args: [str]) -> ChatCli fails { CliError } {
+    if args.len() < 2 {
+        fail .BadArgs { message: "chat requires a model path" }
+    }
+    if args[0] != "chat" {
+        fail .BadArgs { message: "chat requires a model path" }
+    }
+    let path = args[1].clone()
+    if path.len() == 0 || path.starts_with("-") {
+        fail .BadArgs { message: "chat requires a model path" }
+    }
+    let max_new: u32 = 256
+    let max_ctx: u32 = 4096
+    let temperature: Option<f32> = .None
+    let top_k: Option<i32> = .None
+    let top_p: Option<f32> = .None
+    let repeat_penalty: f32 = 1.0
+    let repeat_last_n: u32 = 64
+    let seed: u64 = 42
+    let stop: Vec<str> = []
+    let thinking: ThinkingLevel = .Medium
+    let system: Option<str> = .None
+    let saw_max_new = false
+    let saw_ctx = false
+    let saw_temp = false
+    let saw_topk = false
+    let saw_topp = false
+    let saw_penalty = false
+    let saw_last_n = false
+    let saw_seed = false
+    let saw_thinking = false
+    let saw_system = false
+    let i: u64 = 2
+    while i < args.len() {
+        let flag = args[i].clone()
+        if i + 1 >= args.len() {
+            fail .BadArgs { message: "missing flag value" }
+        }
+        let val = args[i + 1].clone()
+        if flag == "--max-new" {
+            if saw_max_new {
+                fail .BadArgs { message: "duplicate --max-new" }
+            }
+            max_new = parse_u32_flag(val)?
+            require_positive_u32(max_new, "--max-new must be > 0")?
+            saw_max_new = true
+        } else if flag == "--max-ctx" {
+            if saw_ctx {
+                fail .BadArgs { message: "duplicate --max-ctx" }
+            }
+            max_ctx = parse_u32_flag(val)?
+            require_positive_u32(max_ctx, "--max-ctx must be > 0")?
+            saw_ctx = true
+        } else if flag == "--temperature" {
+            if saw_temp {
+                fail .BadArgs { message: "duplicate --temperature" }
+            }
+            let t = parse_f32_flag(val)?
+            if t < 0.0 {
+                fail .BadArgs { message: "invalid --temperature" }
+            }
+            temperature = .Some(t)
+            saw_temp = true
+        } else if flag == "--top-k" {
+            if saw_topk {
+                fail .BadArgs { message: "duplicate --top-k" }
+            }
+            top_k = .Some(parse_top_k_sample(val)?)
+            saw_topk = true
+        } else if flag == "--top-p" {
+            if saw_topp {
+                fail .BadArgs { message: "duplicate --top-p" }
+            }
+            let p = parse_f32_flag(val)?
+            if p <= 0.0 || p > 1.0 {
+                fail .BadArgs { message: "invalid --top-p" }
+            }
+            top_p = .Some(p)
+            saw_topp = true
+        } else if flag == "--repeat-penalty" {
+            if saw_penalty {
+                fail .BadArgs { message: "duplicate --repeat-penalty" }
+            }
+            let p = parse_f32_flag(val)?
+            if p <= 0.0 {
+                fail .BadArgs { message: "invalid --repeat-penalty" }
+            }
+            repeat_penalty = p
+            saw_penalty = true
+        } else if flag == "--repeat-last-n" {
+            if saw_last_n {
+                fail .BadArgs { message: "duplicate --repeat-last-n" }
+            }
+            repeat_last_n = parse_u32_flag(val)?
+            saw_last_n = true
+        } else if flag == "--seed" {
+            if saw_seed {
+                fail .BadArgs { message: "duplicate --seed" }
+            }
+            seed = parse_u64_flag(val)?
+            saw_seed = true
+        } else if flag == "--stop" {
+            stop.push(val)
+        } else if flag == "--thinking" {
+            if saw_thinking {
+                fail .BadArgs { message: "duplicate --thinking" }
+            }
+            thinking = parse_thinking_level(val)?
+            saw_thinking = true
+        } else if flag == "--system" {
+            if saw_system {
+                fail .BadArgs { message: "duplicate --system" }
+            }
+            system = .Some(val)
+            saw_system = true
+        } else {
+            fail .BadArgs { message: "unknown flag" }
+        }
+        i = i + 2
+    }
+    ChatCli {
+        path: path,
+        max_new: max_new,
+        max_ctx: max_ctx,
+        temperature: temperature,
+        top_k: top_k,
+        top_p: top_p,
+        repeat_penalty: repeat_penalty,
+        repeat_last_n: repeat_last_n,
+        seed: seed,
+        stop: move stop,
+        thinking: thinking,
+        system: system,
+    }
+}
+
+priv fn parse_repl_command(line: str) -> ReplCommand {
+    let trimmed = line.trim()
+    if trimmed.len() == 0 {
+        return .Empty
+    }
+    if trimmed == "/exit" {
+        return .Exit
+    }
+    if trimmed == "/reset" {
+        return .Reset
+    }
+    .User { text: trimmed.clone() }
+}
+
+priv fn catch_parse_generate(args: [str]) -> bool {
+    try {
+        let _ = parse_generate_cli(args)?
+        false
+    } catch {
+        CliError.BadArgs { message: _ } => true,
+    }
+}
+
+priv fn catch_parse_chat(args: [str]) -> bool {
+    try {
+        let _ = parse_chat_cli(args)?
+        false
+    } catch {
+        CliError.BadArgs { message: _ } => true,
+    }
+}
+
+priv fn say_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn say_cli_error(e: CliError) -> u8 needs { std.sys.Stdio } {
+    match e {
+        .BadArgs { message } => {
+            say_err("$message\n")
+            let _ = say(usage())
+            1
+        },
+    }
+}
+
+priv fn finish_reason_name(reason: FinishReason) -> str {
+    match reason {
+        .StopToken => "stop_token",
+        .StopString => "stop_string",
+        .Length => "length",
+        .ContextFull => "context_full",
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn say_tokenizer_error(e: TokenizerError) -> u8 needs { std.sys.Stdio } {
+    match e {
+        .Io => say("failed to read model\n"),
+        .BadGguf { status } => say("gguf inspect failed: $status\n"),
+        .MissingKey { key } => say("missing key $key\n"),
+        .BadType { key, found: _ } => say("wrong type for $key\n"),
+        .Bounds => say("tokenizer bounds error\n"),
+        .InvalidUtf8 => say("tokenizer invalid utf8\n"),
+        .LengthMismatch { key, expected: _, found: _ } => say("wrong array length for $key\n"),
+        .BadTokenId { key, id: _ } => say("bad token id for $key\n"),
+        .UnsupportedPreTokenizer { pre } => say("unsupported pre tokenizer $pre\n"),
+        .UnknownToken => say("unknown token\n"),
+        .InvalidTokenId { id } => say("invalid token id $id\n"),
+    }
+}
+
+priv fn say_chat_template_error(e: ChatTemplateError) -> u8 needs { std.sys.Stdio } {
+    match e {
+        .Lex { message } => say("chat template lex error: $message\n"),
+        .Parse { message } => say("chat template parse error: $message\n"),
+        .Eval { message } => say("chat template eval error: $message\n"),
+        .TemplateException { message } => say("chat template exception: $message\n"),
+        .EvalLimit => say("chat template eval limit\n"),
+        .Tokenize => say("chat template tokenize failed\n"),
+    }
+}
+
+priv fn say_decode_error(e: DecodeError) -> u8 needs { std.sys.Stdio } {
+    match e {
+        .EmptyPrompt => say("empty prompt\n"),
+        .InvalidConfig => say("invalid decode config\n"),
+        .ContextTooSmall => say("prompt exceeds max_ctx\n"),
+        .Forward { err } => say_forward_error(err),
+        .Sample { err } => {
+            match err {
+                .EmptyLogits => say("empty logits\n"),
+                .NonFiniteLogits => say("non finite logits\n"),
+                .InvalidParam => say("invalid sample param\n"),
+            }
+        },
+        .Tokenizer { err } => say_tokenizer_error(err),
+        .StepperFailed { message } => say("decode stepper failed: $message\n"),
+    }
+}
+
+priv fn cli_chat_message(role: str, content: str) -> ChatMessage {
+    ChatMessage {
+        role: role.clone(),
+        content: content.clone(),
+        reasoning_content: .None,
+        tool_calls: [],
+        tool_call_id: .None,
+        name: .None,
+    }
+}
+
+priv fn token_text_of(index: TokenizerIndex, id: u32) -> Option<str> {
+    if id.to_u64() >= index.meta.tokens.len() {
+        return .None
+    }
+    .Some(index.meta.tokens[id.to_u64()].clone())
+}
+
+priv fn chat_render_options(index: TokenizerIndex, thinking: ThinkingLevel) -> ChatRenderOptions {
+    let bos: Option<str> = if index.meta.bos_token_id is .Some(id) {
+        token_text_of(index, id)
+    } else {
+        .None
+    }
+    let eos: Option<str> = if index.meta.eos_token_id is .Some(id) {
+        token_text_of(index, id)
+    } else {
+        .None
+    }
+    ChatRenderOptions {
+        add_generation_prompt: true,
+        thinking: thinking,
+        preserve_thinking: true,
+        bos_token: bos,
+        eos_token: eos,
+    }
+}
+
+priv fn copy_u32_ids(ids: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for id in ids {
+        out.push(id)
+    }
+    out
+}
+
+priv fn maybe_prepend_bos(index: TokenizerIndex, move ids: Vec<u32>) -> Vec<u32> {
+    if !index.meta.add_bos_token {
+        return ids
+    }
+    let .Some(bos) = index.meta.bos_token_id else {
+        return ids
+    }
+    if ids.len() > 0 && ids[0] == bos {
+        return ids
+    }
+    let out: Vec<u32> = [bos]
+    for id in ids {
+        out.push(id)
+    }
+    out
+}
+
+priv fn stop_token_ids_of(index: TokenizerIndex) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if index.meta.eos_token_id is .Some(id) {
+        out.push(id)
+    }
+    out
+}
+
+priv fn resolve_sample_params(temperature: Option<f32>, top_k: Option<i32>, top_p: Option<f32>, greedy: bool, repeat_penalty: f32, repeat_last_n: u32, defaults: SamplingDefaults) -> SampleParams fails { CliError } {
+    let greedy_base = greedy_sample_params()
+    let default_base = default_sample_params()
+    let temp = if greedy {
+        greedy_base.temperature
+    } else {
+        if temperature is .Some(t) {
+            t
+        } else {
+            if defaults.temp is .Some(t) {
+                t
+            } else {
+                0.7
+            }
+        }
+    }
+    let k = if top_k is .Some(v) {
+        v
+    } else {
+        if defaults.top_k is .Some(v) {
+            v
+        } else {
+            40
+        }
+    }
+    let p = if top_p is .Some(v) {
+        v
+    } else {
+        if defaults.top_p is .Some(v) {
+            v
+        } else {
+            default_base.top_p
+        }
+    }
+    if !std.f32.is_finite(temp) || temp < 0.0 {
+        fail .BadArgs { message: "invalid temperature" }
+    }
+    if !std.f32.is_finite(p) || p <= 0.0 || p > 1.0 {
+        fail .BadArgs { message: "invalid top_p" }
+    }
+    if !std.f32.is_finite(repeat_penalty) || repeat_penalty <= 0.0 {
+        fail .BadArgs { message: "invalid repeat_penalty" }
+    }
+    SampleParams {
+        temperature: temp,
+        top_k: k,
+        top_p: p,
+        repeat_penalty: repeat_penalty,
+        repeat_last_n: repeat_last_n,
+    }
+}
+
+priv fn prefill_chunk_of(max_ctx: u32) -> u32 {
+    if max_ctx < 512 {
+        max_ctx
+    } else {
+        512
+    }
+}
+
+priv fn copy_stop_strings(stops: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in stops {
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn decode_config_of(max_new: u32, max_ctx: u32, sample_params: SampleParams, seed: u64, move stop_token_ids: Vec<u32>, move stop_strings: Vec<str>) -> DecodeConfig {
+    DecodeConfig {
+        max_new_tokens: max_new,
+        max_ctx: max_ctx,
+        prefill_chunk: prefill_chunk_of(max_ctx),
+        sample_params: sample_params,
+        seed: seed,
+        stop_token_ids: move stop_token_ids,
+        stop_strings: move stop_strings,
+        skip_special_tokens: true,
+    }
+}
+
+priv fn encode_generate_prompt(index: TokenizerIndex, prompt: str, thinking: ThinkingLevel) -> Vec<u32> fails { TokenizerError, ChatTemplateError } {
+    if index.meta.chat_template is .Some(tmpl) {
+        let messages: Vec<ChatMessage> = [cli_chat_message("user", prompt)]
+        let tools: [ChatToolDef] = []
+        let ids = encode_chat_prompt(index, tmpl, messages, tools, chat_render_options(index, thinking)) catch {
+            e => fail e
+        }
+        return ids
+    }
+    let ids = encode(index, prompt, true)?
+    maybe_prepend_bos(index, ids)
+}
+
+priv fn encode_chat_turn(index: TokenizerIndex, messages: [ChatMessage], thinking: ThinkingLevel) -> Vec<u32> fails { ChatTemplateError } {
+    let .Some(tmpl) = index.meta.chat_template else {
+        fail .Eval { message: "missing tokenizer.chat_template" }
+    }
+    let tools: [ChatToolDef] = []
+    encode_chat_prompt(index, tmpl, messages, tools, chat_render_options(index, thinking))?
+}
+
+priv fn drop_last_chat_message(mut messages: Vec<ChatMessage>) {
+    let _ = try {
+        messages.pop()?
+        true
+    } catch {
+        NotFound => false,
+    }
+}
+
+priv fn reset_chat_history(system: Option<str>) -> Vec<ChatMessage> {
+    let messages: Vec<ChatMessage> = []
+    if system is .Some(text) {
+        messages.push(cli_chat_message("system", text))
+    }
+    messages
+}
+
+priv fn require_cuda_ready() -> u8 needs { std.sys.Stdio, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+    let p = probe()
+    if p is .NoDriver {
+        let _ = say("no CUDA driver\n")
+        return 1
+    }
+    if p is .Failed { code } {
+        if code == 100 {
+            let _ = say("no CUDA device (code 100)\n")
+            return 1
+        }
+        let _ = say("CUDA driver error $code\n")
+        return 1
+    }
+    0
+}
+
+priv fn stream_decode_text(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, index: TokenizerIndex, prompt_ids: [u32], decode_cfg: DecodeConfig) -> DecodeResult needs { std.sys.Fs, std.sys.Stdio, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { DecodeError } {
+    run_decode_gpu(session, k, pk, ak, cfg, mut weights, mut state, fd, index, prompt_ids, decode_cfg, { chunk =>
+        say(chunk) == 0
+    })?
+}
+
+priv fn cmd_generate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+    let cli = try {
+        parse_generate_cli(args)?
+    } catch {
+        e => {
+            return say_cli_error(e)
+        }
+    }
+    let cfg = try {
+        match read_model_config(cli.path)? {
+            .Qwen4Exp { config } => config,
+        }
+    } catch {
+        e => {
+            let _ = say_config_error(e)
+            return 1
+        }
+    }
+    if cli.max_ctx > cfg.context_length {
+        let _ = say("max_ctx ${cli.max_ctx} exceeds context_length ${cfg.context_length}\n")
+        return 1
+    }
+    let meta = try {
+        load_tokenizer_meta(cli.path)?
+    } catch {
+        e => {
+            let _ = say_tokenizer_error(e)
+            return 1
+        }
+    }
+    let index = build_tokenizer_index(meta)
+    let prompt_ids = try {
+        if cli.prompt is .Some(text) {
+            encode_generate_prompt(index, text, cli.thinking)?
+        } else {
+            maybe_prepend_bos(index, copy_u32_ids(cli.tokens))
+        }
+    } catch {
+        TokenizerError.Io => {
+            let _ = say_tokenizer_error(.Io)
+            return 1
+        },
+        TokenizerError.BadGguf { status } => {
+            let _ = say_tokenizer_error(.BadGguf { status: status })
+            return 1
+        },
+        TokenizerError.MissingKey { key } => {
+            let _ = say_tokenizer_error(.MissingKey { key: key })
+            return 1
+        },
+        TokenizerError.BadType { key, found } => {
+            let _ = say_tokenizer_error(.BadType { key: key, found: found })
+            return 1
+        },
+        TokenizerError.Bounds => {
+            let _ = say_tokenizer_error(.Bounds)
+            return 1
+        },
+        TokenizerError.InvalidUtf8 => {
+            let _ = say_tokenizer_error(.InvalidUtf8)
+            return 1
+        },
+        TokenizerError.LengthMismatch { key, expected, found } => {
+            let _ = say_tokenizer_error(.LengthMismatch { key: key, expected: expected, found: found })
+            return 1
+        },
+        TokenizerError.BadTokenId { key, id } => {
+            let _ = say_tokenizer_error(.BadTokenId { key: key, id: id })
+            return 1
+        },
+        TokenizerError.UnsupportedPreTokenizer { pre } => {
+            let _ = say_tokenizer_error(.UnsupportedPreTokenizer { pre: pre })
+            return 1
+        },
+        TokenizerError.UnknownToken => {
+            let _ = say_tokenizer_error(.UnknownToken)
+            return 1
+        },
+        TokenizerError.InvalidTokenId { id } => {
+            let _ = say_tokenizer_error(.InvalidTokenId { id: id })
+            return 1
+        },
+        ChatTemplateError.Lex { message } => {
+            let _ = say_chat_template_error(.Lex { message: message })
+            return 1
+        },
+        ChatTemplateError.Parse { message } => {
+            let _ = say_chat_template_error(.Parse { message: message })
+            return 1
+        },
+        ChatTemplateError.Eval { message } => {
+            let _ = say_chat_template_error(.Eval { message: message })
+            return 1
+        },
+        ChatTemplateError.TemplateException { message } => {
+            let _ = say_chat_template_error(.TemplateException { message: message })
+            return 1
+        },
+        ChatTemplateError.EvalLimit => {
+            let _ = say_chat_template_error(.EvalLimit)
+            return 1
+        },
+        ChatTemplateError.Tokenize => {
+            let _ = say_chat_template_error(.Tokenize)
+            return 1
+        },
+    }
+    if prompt_ids.len() == 0 {
+        let _ = say("empty prompt\n")
+        return 1
+    }
+    if prompt_ids.len() > cli.max_ctx.to_u64() {
+        let _ = say("prompt exceeds max_ctx\n")
+        return 1
+    }
+    let sample_params = try {
+        resolve_sample_params(cli.temperature, cli.top_k, cli.top_p, cli.greedy, cli.repeat_penalty, cli.repeat_last_n, index.meta.sampling_defaults)?
+    } catch {
+        e => {
+            return say_cli_error(e)
+        }
+    }
+    if require_cuda_ready() != 0 {
+        return 1
+    }
+    let session = try {
+        open_session()?
+    } catch {
+        e => {
+            let _ = say_cuda_error(e)
+            return 1
+        }
+    }
+    let k = try {
+        load_layer_kernels(session)?
+    } catch {
+        e => {
+            unload_forward(session, 0)
+            let _ = say_forward_error(e)
+            return 1
+        }
+    }
+    let pk = try {
+        load_ple_kernels(session, k.module)?
+    } catch {
+        e => {
+            unload_forward(session, k.module)
+            let _ = say_forward_error(e)
+            return 1
+        }
+    }
+    let ak = try {
+        load_attn_kernels(session, k.module)?
+    } catch {
+        e => {
+            unload_forward(session, k.module)
+            let _ = say_forward_error(e)
+            return 1
+        }
+    }
+    let weights = try {
+        load_qwen4_weights(session, cli.path, cfg)?
+    } catch {
+        e => {
+            unload_forward(session, k.module)
+            let _ = say_weights_error(e)
+            return 1
+        }
+    }
+    let vocab = weights.token_embd.meta.dims[1].to_u32()
+    for id in prompt_ids {
+        if id >= vocab {
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("bad token id $id\n")
+            return 1
+        }
+    }
+    let chunk = prefill_chunk_of(cli.max_ctx)
+    let params = StateParams {
+        n_seqs: 1,
+        max_ctx: cli.max_ctx,
+        max_tokens: chunk,
+        n_logit_rows: 1,
+        vocab_size: vocab,
+    }
+    let state = try {
+        alloc_qwen4_state(session, cfg, params)?
+    } catch {
+        e => {
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say_state_error(e)
+            return 1
+        }
+    }
+    let fd = try {
+        std.sys.Fs.open(cli.path, .Read) catch {
+            std.sys.IoError { .. } => fail LoadError.Io
+        }
+    } catch {
+        LoadError.Io => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.path}\n")
+            return 1
+        },
+        LoadError.BadGguf { status: _ } => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.path}\n")
+            return 1
+        },
+        LoadError.RejectedQuant { ggml_type: _, message: _ } => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.path}\n")
+            return 1
+        },
+        LoadError.MissingTensor => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.path}\n")
+            return 1
+        },
+        LoadError.OutOfBounds => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.path}\n")
+            return 1
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let decode_cfg = decode_config_of(cli.max_new, cli.max_ctx, sample_params, cli.seed, stop_token_ids_of(index), copy_stop_strings(cli.stop))
+    let result = try {
+        stream_decode_text(session, k, pk, ak, cfg, mut weights, mut state, fd, index, prompt_ids, decode_cfg)?
+    } catch {
+        e => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say_decode_error(e)
+            return 1
+        }
+    }
+    let print_ok = say("\n") == 0
+    say_err("tokens ${result.generated_tokens} stop ${finish_reason_name(result.finish_reason)}\n")
+    free_qwen4_state(session, mut state)
+    free_qwen4_weights(session, mut weights)
+    unload_forward(session, k.module)
+    if print_ok {
+        0
+    } else {
+        1
+    }
+}
+
+priv fn cmd_chat(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+    let cli = try {
+        parse_chat_cli(args)?
+    } catch {
+        e => {
+            return say_cli_error(e)
+        }
+    }
+    let cfg = try {
+        match read_model_config(cli.path)? {
+            .Qwen4Exp { config } => config,
+        }
+    } catch {
+        e => {
+            let _ = say_config_error(e)
+            return 1
+        }
+    }
+    if cli.max_ctx > cfg.context_length {
+        let _ = say("max_ctx ${cli.max_ctx} exceeds context_length ${cfg.context_length}\n")
+        return 1
+    }
+    let meta = try {
+        load_tokenizer_meta(cli.path)?
+    } catch {
+        e => {
+            let _ = say_tokenizer_error(e)
+            return 1
+        }
+    }
+    let index = build_tokenizer_index(meta)
+    if index.meta.chat_template is .None {
+        let _ = say("missing tokenizer.chat_template\n")
+        return 1
+    }
+    let sample_params = try {
+        resolve_sample_params(cli.temperature, cli.top_k, cli.top_p, false, cli.repeat_penalty, cli.repeat_last_n, index.meta.sampling_defaults)?
+    } catch {
+        e => {
+            return say_cli_error(e)
+        }
+    }
+    if require_cuda_ready() != 0 {
+        return 1
+    }
+    let session = try {
+        open_session()?
+    } catch {
+        e => {
+            let _ = say_cuda_error(e)
+            return 1
+        }
+    }
+    let k = try {
+        load_layer_kernels(session)?
+    } catch {
+        e => {
+            unload_forward(session, 0)
+            let _ = say_forward_error(e)
+            return 1
+        }
+    }
+    let pk = try {
+        load_ple_kernels(session, k.module)?
+    } catch {
+        e => {
+            unload_forward(session, k.module)
+            let _ = say_forward_error(e)
+            return 1
+        }
+    }
+    let ak = try {
+        load_attn_kernels(session, k.module)?
+    } catch {
+        e => {
+            unload_forward(session, k.module)
+            let _ = say_forward_error(e)
+            return 1
+        }
+    }
+    let weights = try {
+        load_qwen4_weights(session, cli.path, cfg)?
+    } catch {
+        e => {
+            unload_forward(session, k.module)
+            let _ = say_weights_error(e)
+            return 1
+        }
+    }
+    let vocab = weights.token_embd.meta.dims[1].to_u32()
+    let chunk = prefill_chunk_of(cli.max_ctx)
+    let params = StateParams {
+        n_seqs: 1,
+        max_ctx: cli.max_ctx,
+        max_tokens: chunk,
+        n_logit_rows: 1,
+        vocab_size: vocab,
+    }
+    let state = try {
+        alloc_qwen4_state(session, cfg, params)?
+    } catch {
+        e => {
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say_state_error(e)
+            return 1
+        }
+    }
+    let fd = try {
+        std.sys.Fs.open(cli.path, .Read) catch {
+            std.sys.IoError { .. } => fail LoadError.Io
+        }
+    } catch {
+        LoadError.Io => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.path}\n")
+            return 1
+        },
+        LoadError.BadGguf { status: _ } => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.path}\n")
+            return 1
+        },
+        LoadError.RejectedQuant { ggml_type: _, message: _ } => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.path}\n")
+            return 1
+        },
+        LoadError.MissingTensor => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.path}\n")
+            return 1
+        },
+        LoadError.OutOfBounds => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.path}\n")
+            return 1
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let messages = reset_chat_history(cli.system)
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    let exit_code: u8 = 0
+    let running = true
+    while running {
+        say_err("> ")
+        let line_opt = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { .. } => {
+                exit_code = 1
+                running = false
+                .None
+            },
+            std.Malformed { .. } => {
+                exit_code = 1
+                running = false
+                .None
+            },
+            std.io.TooLong { max: _ } => {
+                exit_code = 1
+                running = false
+                .None
+            },
+        }
+        if !running {
+            break
+        }
+        let .Some(line) = line_opt else {
+            break
+        }
+        match parse_repl_command(line) {
+            .Exit => {
+                running = false
+            },
+            .Reset => {
+                messages = reset_chat_history(cli.system)
+                say_err("conversation reset\n")
+            },
+            .Empty => {},
+            .User { text } => {
+                messages.push(cli_chat_message("user", text))
+                let prompt_ids = try {
+                    encode_chat_turn(index, messages, cli.thinking)?
+                } catch {
+                    e => {
+                        drop_last_chat_message(mut messages)
+                        let _ = say_chat_template_error(e)
+                        exit_code = 1
+                        running = false
+                        []
+                    }
+                }
+                if !running {
+                    break
+                }
+                if prompt_ids.len() == 0 || prompt_ids.len() > cli.max_ctx.to_u64() {
+                    let _ = say("prompt exceeds max_ctx\n")
+                    drop_last_chat_message(mut messages)
+                    continue
+                }
+                let reset_ok = try {
+                    reset_qwen4_state(session, mut state)?
+                    true
+                } catch {
+                    e => {
+                        let _ = say_state_error(e)
+                        false
+                    }
+                }
+                if !reset_ok {
+                    exit_code = 1
+                    running = false
+                    break
+                }
+                let decode_cfg = decode_config_of(cli.max_new, cli.max_ctx, sample_params, cli.seed, stop_token_ids_of(index), copy_stop_strings(cli.stop))
+                let result = try {
+                    stream_decode_text(session, k, pk, ak, cfg, mut weights, mut state, fd, index, prompt_ids, decode_cfg)?
+                } catch {
+                    e => {
+                        let _ = say_decode_error(e)
+                        exit_code = 1
+                        running = false
+                        DecodeResult {
+                            generated_ids: [],
+                            text: "",
+                            prompt_tokens: 0,
+                            generated_tokens: 0,
+                            finish_reason: .Cancelled,
+                            matched_stop_string: .None,
+                        }
+                    }
+                }
+                if !running {
+                    break
+                }
+                if say("\n") != 0 {
+                    exit_code = 1
+                    running = false
+                    break
+                }
+                say_err("tokens ${result.generated_tokens} stop ${finish_reason_name(result.finish_reason)}\n")
+                messages.push(cli_chat_message("assistant", result.text))
+            },
+        }
+    }
+    free_qwen4_state(session, mut state)
+    free_qwen4_weights(session, mut weights)
+    unload_forward(session, k.module)
+    exit_code
 }
 
 pub fn main() -> u8 needs { std.sys.Host, std.sys.Env } {
     provide { std.mem.Arena, Dyn, std.Unsafe } {
         provide { Driver } {
-            link_sample_engine()
             let args = std.os.args()
             if args.len() == 0 {
                 return say(usage())
             }
             let cmd = args[0]
+            if cmd == "--help" || cmd == "-h" || cmd == "help" {
+                return say(usage())
+            }
             if cmd == "inspect" {
                 if args.len() < 2 {
                     let _ = say(usage())
@@ -1020,6 +2260,12 @@ pub fn main() -> u8 needs { std.sys.Host, std.sys.Env } {
             }
             if cmd == "forward" {
                 return cmd_forward(args)
+            }
+            if cmd == "generate" {
+                return cmd_generate(args)
+            }
+            if cmd == "chat" {
+                return cmd_chat(args)
             }
             let _ = say(usage())
             1
