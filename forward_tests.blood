@@ -1,0 +1,817 @@
+namespace hemoptx
+
+priv fn fwd_fill_u32s(value: u32, n: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _ in 0..n {
+        out.push(value)
+    }
+    out
+}
+
+priv fn fwd_measured_cfg() -> Qwen4ExpConfig {
+    let recurrent: Vec<bool> = []
+    let compress: Vec<u32> = []
+    for i in 0..40 {
+        if (i + 1) % 4 == 0 {
+            recurrent.push(false)
+            compress.push(4)
+        } else {
+            recurrent.push(true)
+            compress.push(0)
+        }
+    }
+    Qwen4ExpConfig {
+        name: .Some("Qwen4-35B-A3B"),
+        block_count: 40,
+        context_length: 1048576,
+        embedding_length: 2048,
+        head_count: fwd_fill_u32s(16, 40),
+        head_count_kv: fwd_fill_u32s(2, 40),
+        key_length: 256,
+        value_length: 256,
+        rms_epsilon: 0.000001,
+        rope_dimension_count: 64,
+        rope_sections: [11, 11, 10, 0],
+        rope_freq_base: 10000000.0,
+        expert_count: 256,
+        expert_used_count: fwd_fill_u32s(8, 40),
+        expert_feed_forward_length: fwd_fill_u32s(512, 40),
+        expert_shared_feed_forward_length: 512,
+        ssm_conv_kernel: 4,
+        ssm_state_size: 128,
+        ssm_group_count: 16,
+        ssm_time_step_rank: 32,
+        ssm_inner_size: 4096,
+        hc_count: 4,
+        hc_low_rank: 256,
+        hc_dim: 8192,
+        indexer_head_count: 4,
+        indexer_key_length: 128,
+        indexer_top_k: 2048,
+        compress_ratios: move compress,
+        indexer_compress_ratio: 4,
+        full_attention_interval: 4,
+        recurrent_layers: move recurrent,
+        ple: measured_state_ple(),
+    }
+}
+
+priv fn fwd_nbytes(ggml_type: u32, d0: u64, d1: u64, d2: u64, n_dims: u32) -> u64 {
+    let .Some(layout) = gguf.block_layout(ggml_type) else {
+        return 0
+    }
+    let elems = d0
+    if n_dims >= 2 {
+        elems = elems * d1
+    }
+    if n_dims >= 3 {
+        elems = elems * d2
+    }
+    (elems / layout.elements) * layout.bytes
+}
+
+priv fn fwd_tensor(name: str, ggml_type: u32, d0: u64, d1: u64, d2: u64, n_dims: u32) -> TensorMeta {
+    TensorMeta {
+        name: name.clone(),
+        ggml_type: ggml_type,
+        dims: [d0, d1, d2, 1],
+        n_dims: n_dims,
+        offset: 0,
+        byte_len: fwd_nbytes(ggml_type, d0, d1, d2, n_dims),
+    }
+}
+
+priv fn fwd_push(move tensors: Vec<TensorMeta>, name: str, ggml_type: u32, d0: u64, d1: u64, d2: u64, n_dims: u32) -> Vec<TensorMeta> {
+    tensors.push(fwd_tensor(name, ggml_type, d0, d1, d2, n_dims))
+    tensors
+}
+
+priv fn fwd_q6_qkv(layer: u32) -> bool {
+    layer == 0 || layer == 1 || layer == 2 || layer == 4 || layer == 10 || layer == 13 || layer == 16 || layer == 22 || layer == 25 || layer == 28 || layer == 34 || layer == 36 || layer == 37 || layer == 38
+}
+
+priv fn fwd_q6_down(layer: u32) -> bool {
+    layer == 0 || layer == 1 || layer == 2 || layer == 3 || layer == 4 || layer == 7 || layer == 10 || layer == 13 || layer == 16 || layer == 19 || layer == 22 || layer == 25 || layer == 28 || layer == 31 || layer == 34 || layer == 35 || layer == 36 || layer == 37 || layer == 38 || layer == 39
+}
+
+priv fn fwd_measured_header() -> ModelHeader {
+    let tensors: Vec<TensorMeta> = []
+    tensors = fwd_push(move tensors, "token_embd.weight", 14, 2048, 8, 1, 2)
+    tensors = fwd_push(move tensors, "output.weight", 14, 2048, 8, 1, 2)
+    tensors = fwd_push(move tensors, "output_hc_norm.weight", 0, 8192, 1, 1, 1)
+    tensors = fwd_push(move tensors, "output_hc_down.weight", 30, 8192, 256, 1, 2)
+    tensors = fwd_push(move tensors, "output_hc_up.weight", 30, 256, 8192, 1, 2)
+    tensors = fwd_push(move tensors, "per_layer_token_embd.weight", 7, 128, 160003086, 1, 2)
+    for il in 0..40 {
+        let p = "blk.${il}."
+        tensors = fwd_push(move tensors, "${p}hc_attn_norm.weight", 0, 8192, 1, 1, 1)
+        tensors = fwd_push(move tensors, "${p}hc_attn_up.weight", 30, 256, 8192, 1, 2)
+        tensors = fwd_push(move tensors, "${p}hc_attn_down_inject.weight", 30, 8192, 260, 1, 2)
+        tensors = fwd_push(move tensors, "${p}hc_ffn_norm.weight", 0, 8192, 1, 1, 1)
+        tensors = fwd_push(move tensors, "${p}hc_ffn_up.weight", 30, 256, 8192, 1, 2)
+        tensors = fwd_push(move tensors, "${p}hc_ffn_down_inject.weight", 30, 8192, 260, 1, 2)
+        if (il + 1) % 4 != 0 {
+            let qkv_ty = if fwd_q6_qkv(il.to_u32()) { 14 } else { 12 }
+            tensors = fwd_push(move tensors, "${p}attn_qkv_gate.weight", qkv_ty, 2048, 12288, 1, 2)
+            tensors = fwd_push(move tensors, "${p}ssm_conv1d.weight", 0, 4, 8192, 1, 2)
+            tensors = fwd_push(move tensors, "${p}ssm_dt.bias", 0, 32, 1, 1, 1)
+            tensors = fwd_push(move tensors, "${p}ssm_a", 0, 32, 1, 1, 1)
+            tensors = fwd_push(move tensors, "${p}ssm_beta_alpha.weight", 30, 2048, 64, 1, 2)
+            tensors = fwd_push(move tensors, "${p}ssm_norm.weight", 0, 128, 1, 1, 1)
+            tensors = fwd_push(move tensors, "${p}ssm_out.weight", 12, 4096, 2048, 1, 2)
+        } else {
+            tensors = fwd_push(move tensors, "${p}attn_q.weight", 12, 2048, 8192, 1, 2)
+            tensors = fwd_push(move tensors, "${p}attn_k.weight", 12, 2048, 512, 1, 2)
+            tensors = fwd_push(move tensors, "${p}attn_v.weight", 12, 2048, 512, 1, 2)
+            tensors = fwd_push(move tensors, "${p}attn_output.weight", 12, 4096, 2048, 1, 2)
+            tensors = fwd_push(move tensors, "${p}attn_q_norm.weight", 0, 256, 1, 1, 1)
+            tensors = fwd_push(move tensors, "${p}attn_k_norm.weight", 0, 256, 1, 1, 1)
+            tensors = fwd_push(move tensors, "${p}indexer.q_proj.weight", 30, 2048, 512, 1, 2)
+            tensors = fwd_push(move tensors, "${p}indexer.k_proj.weight", 30, 2048, 128, 1, 2)
+            tensors = fwd_push(move tensors, "${p}indexer.q_norm.weight", 0, 128, 1, 1, 1)
+            tensors = fwd_push(move tensors, "${p}indexer.k_norm.weight", 0, 128, 1, 1, 1)
+        }
+        if il == 1 {
+            tensors = fwd_push(move tensors, "${p}ple_key.weight", 30, 2048, 8192, 1, 2)
+            tensors = fwd_push(move tensors, "${p}ple_value.weight", 30, 2048, 2048, 1, 2)
+            tensors = fwd_push(move tensors, "${p}ple_norm_key.weight", 0, 8192, 1, 1, 1)
+            tensors = fwd_push(move tensors, "${p}ple_norm_query.weight", 0, 8192, 1, 1, 1)
+            tensors = fwd_push(move tensors, "${p}ple_norm_conv.weight", 0, 8192, 1, 1, 1)
+            tensors = fwd_push(move tensors, "${p}ple_conv1d.weight", 30, 4, 8192, 1, 2)
+        }
+        tensors = fwd_push(move tensors, "${p}ffn_gate_inp.weight", 0, 2048, 256, 1, 2)
+        tensors = fwd_push(move tensors, "${p}ffn_gate_inp_shexp.weight", 0, 2048, 1, 1, 1)
+        tensors = fwd_push(move tensors, "${p}ffn_gate_shexp.weight", 12, 2048, 512, 1, 2)
+        tensors = fwd_push(move tensors, "${p}ffn_up_shexp.weight", 12, 2048, 512, 1, 2)
+        let down_ty = if fwd_q6_down(il.to_u32()) { 14 } else { 12 }
+        tensors = fwd_push(move tensors, "${p}ffn_down_shexp.weight", down_ty, 512, 2048, 1, 2)
+        tensors = fwd_push(move tensors, "${p}ffn_gate_exps.weight", 12, 2048, 512, 256, 3)
+        tensors = fwd_push(move tensors, "${p}ffn_up_exps.weight", 12, 2048, 512, 256, 3)
+        tensors = fwd_push(move tensors, "${p}ffn_down_exps.weight", down_ty, 512, 2048, 256, 3)
+    }
+    ModelHeader {
+        version: 3,
+        tensor_count: tensors.len(),
+        alignment: 32,
+        tensors: move tensors,
+        data_offset: 0,
+        file_size: 0,
+    }
+}
+
+priv fn fwd_plan_weights() -> Qwen4Weights fails { WeightsError } {
+    plan_qwen4_weights(fwd_measured_header(), fwd_measured_cfg())?
+}
+
+priv fn catch_plan_gdn(cfg: Qwen4ExpConfig, weights: Qwen4Weights, layer: u32, tokens: u32) -> ForwardError {
+    try {
+        let _ = plan_gdn_layer(cfg, weights, layer, tokens)?
+        ForwardError.Io
+    } catch {
+        ForwardError.Cuda { source } => ForwardError.Cuda { source },
+        ForwardError.Weights { source } => ForwardError.Weights { source },
+        ForwardError.State { source } => ForwardError.State { source },
+        ForwardError.Load { source } => ForwardError.Load { source },
+        ForwardError.LayerOutOfRange => ForwardError.LayerOutOfRange,
+        ForwardError.NotRecurrentLayer { layer: got_layer } => ForwardError.NotRecurrentLayer { layer: got_layer },
+        ForwardError.PleLayerUnsupported { layer: got_layer } => ForwardError.PleLayerUnsupported { layer: got_layer },
+        ForwardError.UnsupportedTokens { tokens: got_tokens } => ForwardError.UnsupportedTokens { tokens: got_tokens },
+        ForwardError.MissingWeight { suffix } => ForwardError.MissingWeight { suffix },
+        ForwardError.BadWeightType { suffix, ggml_type } => ForwardError.BadWeightType { suffix, ggml_type },
+        ForwardError.BadLaunchArg { step } => ForwardError.BadLaunchArg { step },
+        ForwardError.BadExpertId { id } => ForwardError.BadExpertId { id },
+        ForwardError.StageMismatch => ForwardError.StageMismatch,
+        ForwardError.Io => ForwardError.Io,
+    }
+}
+
+priv fn catch_decode_ids(bytes: [u8], expert_count: u32) -> ForwardError {
+    try {
+        let _ = decode_expert_ids(bytes, expert_count)?
+        ForwardError.Io
+    } catch {
+        ForwardError.Cuda { source } => ForwardError.Cuda { source },
+        ForwardError.Weights { source } => ForwardError.Weights { source },
+        ForwardError.State { source } => ForwardError.State { source },
+        ForwardError.Load { source } => ForwardError.Load { source },
+        ForwardError.LayerOutOfRange => ForwardError.LayerOutOfRange,
+        ForwardError.NotRecurrentLayer { layer: got_layer } => ForwardError.NotRecurrentLayer { layer: got_layer },
+        ForwardError.PleLayerUnsupported { layer: got_layer } => ForwardError.PleLayerUnsupported { layer: got_layer },
+        ForwardError.UnsupportedTokens { tokens: got_tokens } => ForwardError.UnsupportedTokens { tokens: got_tokens },
+        ForwardError.MissingWeight { suffix } => ForwardError.MissingWeight { suffix },
+        ForwardError.BadWeightType { suffix, ggml_type } => ForwardError.BadWeightType { suffix, ggml_type },
+        ForwardError.BadLaunchArg { step } => ForwardError.BadLaunchArg { step },
+        ForwardError.BadExpertId { id } => ForwardError.BadExpertId { id },
+        ForwardError.StageMismatch => ForwardError.StageMismatch,
+        ForwardError.Io => ForwardError.Io,
+    }
+}
+
+priv fn fwd_close(a: f32, b: f32) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d <= 0.0001
+}
+
+priv fn fwd_close_vec(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if !fwd_close(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fwd_tiny_fill(n: u64, seed: u32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..n {
+        let v = ((seed.to_u64() * 13 + i * 7) % 17).to_f32() - 8.0
+        out.push(v * 0.07)
+    }
+    out
+}
+
+priv fn fwd_tiny_weights() -> HostTinyWeights {
+    HostTinyWeights {
+        hc_attn_norm: fwd_tiny_fill(32, 1),
+        hc_attn_down: fwd_tiny_fill(32 * 8, 2),
+        hc_attn_up: fwd_tiny_fill(4 * 32, 3),
+        attn_qkv: fwd_tiny_fill(48 * 8, 4),
+        ssm_conv: fwd_tiny_fill(4 * 32, 5),
+        ssm_dt: fwd_tiny_fill(4, 6),
+        ssm_a: fwd_tiny_fill(4, 7),
+        ssm_ba: fwd_tiny_fill(8 * 8, 8),
+        ssm_norm: fwd_tiny_fill(4, 9),
+        ssm_out: fwd_tiny_fill(8 * 16, 10),
+        hc_ffn_norm: fwd_tiny_fill(32, 11),
+        hc_ffn_down: fwd_tiny_fill(32 * 8, 12),
+        hc_ffn_up: fwd_tiny_fill(4 * 32, 13),
+        ffn_gate_inp: fwd_tiny_fill(8 * 8, 14),
+        ffn_gate_inp_shexp: fwd_tiny_fill(8, 15),
+        ffn_gate_shexp: fwd_tiny_fill(4 * 8, 16),
+        ffn_up_shexp: fwd_tiny_fill(4 * 8, 17),
+        ffn_down_shexp: fwd_tiny_fill(8 * 4, 18),
+        gate_exps: fwd_tiny_fill(8 * 4 * 8, 19),
+        up_exps: fwd_tiny_fill(8 * 4 * 8, 20),
+        down_exps: fwd_tiny_fill(8 * 8 * 4, 21),
+    }
+}
+
+priv fn fwd_ind_silu(x: f32) -> f32 {
+    x / (1.0 + std.f32.exp(-x))
+}
+
+priv fn fwd_ind_sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + std.f32.exp(-x))
+}
+
+priv fn fwd_ind_softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        std.f32.ln(1.0 + std.f32.exp(x))
+    }
+}
+
+priv fn fwd_ind_matvec(w: [f32], x: [f32], rows: u32, cols: u32) -> Vec<f32> {
+    let y: Vec<f32> = []
+    for r in 0..rows.to_u64() {
+        let acc = 0.0
+        for c in 0..cols.to_u64() {
+            acc += w[r * cols.to_u64() + c] * x[c]
+        }
+        y.push(acc)
+    }
+    y
+}
+
+priv fn fwd_ind_rms(x: [f32], gamma: [f32], rows: u32, n: u32, w_rows: u32, eps: f32) -> Vec<f32> {
+    let y: Vec<f32> = []
+    for r in 0..rows.to_u64() {
+        let ss = 0.0
+        for i in 0..n.to_u64() {
+            let v = x[r * n.to_u64() + i]
+            ss += v * v
+        }
+        let inv = 1.0 / std.f32.sqrt(ss / n.to_f32() + eps)
+        let wr = r % w_rows.to_u64()
+        for i in 0..n.to_u64() {
+            y.push(x[r * n.to_u64() + i] * inv * gamma[wr * n.to_u64() + i])
+        }
+    }
+    y
+}
+
+priv fn fwd_ind_hc_mix(x: [f32], gamma: [f32], down: [f32], up: [f32], eps: f32) -> (Vec<f32>, Vec<f32>) {
+    let xn = fwd_ind_rms(x, gamma, 4, 8, 4, eps)
+    let lo_inject = fwd_ind_matvec(down, xn, 8, 32)
+    let scaled: Vec<f32> = []
+    for v in lo_inject {
+        scaled.push(v * 0.25)
+    }
+    let lo: Vec<f32> = []
+    let inject: Vec<f32> = []
+    for i in 0..4 {
+        lo.push(fwd_ind_silu(scaled[i]))
+        inject.push(scaled[4 + i])
+    }
+    let gate = fwd_ind_matvec(up, lo, 32, 4)
+    let mixed: Vec<f32> = []
+    for i in 0..8 {
+        let acc = xn[i] * fwd_ind_sigmoid(gate[i]) + xn[8 + i] * fwd_ind_sigmoid(gate[8 + i]) + xn[16 + i] * fwd_ind_sigmoid(gate[16 + i]) + xn[24 + i] * fwd_ind_sigmoid(gate[24 + i])
+        mixed.push(acc * 0.25)
+    }
+    (move mixed, move inject)
+}
+
+priv fn fwd_ind_hc_combine(residual: [f32], block_out: [f32], inject: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for s in 0..4 {
+        let w = 2.0 * fwd_ind_sigmoid(inject[s])
+        for i in 0..8 {
+            out.push(residual[s * 8 + i] + block_out[i] * w)
+        }
+    }
+    out
+}
+
+priv fn fwd_independent_trace(embd: [f32], w: HostTinyWeights, eps: f32) -> HostLayerTrace {
+    let hc_res: Vec<f32> = []
+    for _ in 0..4 {
+        for v in embd {
+            hc_res.push(v)
+        }
+    }
+    let mix_a = fwd_ind_hc_mix(hc_res, w.hc_attn_norm, w.hc_attn_down, w.hc_attn_up, eps)
+    let mixed = mix_a.0
+    let inject_a = mix_a.1
+    let qkvz = fwd_ind_matvec(w.attn_qkv, mixed, 48, 8)
+    let ba = fwd_ind_matvec(w.ssm_ba, mixed, 8, 8)
+    let beta: Vec<f32> = []
+    let g: Vec<f32> = []
+    for i in 0..4 {
+        beta.push(fwd_ind_sigmoid(ba[i]))
+        g.push(fwd_ind_softplus(ba[4 + i] + w.ssm_dt[i]) * w.ssm_a[i])
+    }
+    let hist: Vec<f32> = []
+    for _ in 0..96 {
+        hist.push(0.0)
+    }
+    let qkv: Vec<f32> = []
+    for i in 0..32 {
+        qkv.push(qkvz[i])
+    }
+    let sx = conv_assemble_host(hist, qkv, 32, 3, 1)
+    let conv_raw: Vec<f32> = []
+    for c in 0..32 {
+        let acc = 0.0
+        for k in 0..4 {
+            acc += w.ssm_conv[c * 4 + k] * sx[c * 4 + k]
+        }
+        conv_raw.push(acc)
+    }
+    let conv_out: Vec<f32> = []
+    for v in conv_raw {
+        conv_out.push(fwd_ind_silu(v))
+    }
+    let q: Vec<f32> = []
+    let k: Vec<f32> = []
+    for h in 0..2 {
+        let qss = 0.0
+        let kss = 0.0
+        for i in 0..4 {
+            qss += conv_out[h * 4 + i] * conv_out[h * 4 + i]
+            kss += conv_out[8 + h * 4 + i] * conv_out[8 + h * 4 + i]
+        }
+        let qinv = 1.0 / std.f32.sqrt(qss + eps)
+        let kinv = 1.0 / std.f32.sqrt(kss + eps)
+        for i in 0..4 {
+            q.push(conv_out[h * 4 + i] * qinv)
+            k.push(conv_out[8 + h * 4 + i] * kinv)
+        }
+    }
+    let state: Vec<f32> = []
+    for _ in 0..64 {
+        state.push(0.0)
+    }
+    let core: Vec<f32> = []
+    let scale = 1.0 / std.f32.sqrt(4.0)
+    for hv in 0..4 {
+        let hk = hv % 2
+        let decay = std.f32.exp(g[hv])
+        for row in 0..4 {
+            let sbase = (hv * 4 + row) * 4
+            for i in 0..4 {
+                state[sbase + i] = state[sbase + i] * decay
+            }
+            let kv = 0.0
+            for i in 0..4 {
+                kv += state[sbase + i] * k[hk * 4 + i]
+            }
+            let delta = (conv_out[16 + hv * 4 + row] - kv) * beta[hv]
+            for i in 0..4 {
+                state[sbase + i] = state[sbase + i] + k[hk * 4 + i] * delta
+            }
+            let acc = 0.0
+            for i in 0..4 {
+                acc += state[sbase + i] * q[hk * 4 + i]
+            }
+            core.push(acc * scale)
+        }
+    }
+    let normed = fwd_ind_rms(core, w.ssm_norm, 4, 4, 1, eps)
+    let gated: Vec<f32> = []
+    for i in 0..16 {
+        gated.push(normed[i] * fwd_ind_sigmoid(qkvz[32 + i]))
+    }
+    let attn_out = fwd_ind_matvec(w.ssm_out, gated, 8, 16)
+    let hc_next = fwd_ind_hc_combine(hc_res, attn_out, inject_a)
+    let mix_f = fwd_ind_hc_mix(hc_next, w.hc_ffn_norm, w.hc_ffn_down, w.hc_ffn_up, eps)
+    let mixed_f = mix_f.0
+    let inject_f = mix_f.1
+    let logits = fwd_ind_matvec(w.ffn_gate_inp, mixed_f, 8, 8)
+    let m = logits[0]
+    for i in 1..8 {
+        if logits[i] > m {
+            m = logits[i]
+        }
+    }
+    let probs: Vec<f32> = []
+    let psum = 0.0
+    for i in 0..8 {
+        let e = std.f32.exp(logits[i] - m)
+        probs.push(e)
+        psum += e
+    }
+    for i in 0..8 {
+        probs[i] = probs[i] / psum
+    }
+    let ids: Vec<u32> = []
+    let moe_w: Vec<f32> = []
+    for _ in 0..2 {
+        let best_i = 0
+        let best_v = std.f32.NEG_INFINITY
+        for i in 0..8 {
+            let taken = false
+            for prev in ids {
+                if prev == i.to_u32() {
+                    taken = true
+                }
+            }
+            if !taken {
+                if probs[i] > best_v || (probs[i] == best_v && i.to_u32() < best_i) {
+                    best_v = probs[i]
+                    best_i = i.to_u32()
+                }
+            }
+        }
+        ids.push(best_i)
+        moe_w.push(best_v)
+    }
+    let wsum = moe_w[0] + moe_w[1]
+    let denom = std.f32.max(wsum, 0.00006103515625)
+    moe_w[0] = moe_w[0] / denom
+    moe_w[1] = moe_w[1] / denom
+    let slots: Vec<f32> = []
+    for s in 0..2 {
+        let id = ids[s]
+        let gate_w: Vec<f32> = []
+        let up_w: Vec<f32> = []
+        let down_w: Vec<f32> = []
+        let base_gu = id.to_u64() * 32
+        let base_d = id.to_u64() * 32
+        for i in 0..32 {
+            gate_w.push(w.gate_exps[base_gu + i])
+            up_w.push(w.up_exps[base_gu + i])
+            down_w.push(w.down_exps[base_d + i])
+        }
+        let gate = fwd_ind_matvec(gate_w, mixed_f, 4, 8)
+        let up = fwd_ind_matvec(up_w, mixed_f, 4, 8)
+        let act: Vec<f32> = []
+        for i in 0..4 {
+            act.push(fwd_ind_silu(gate[i]) * up[i])
+        }
+        let down = fwd_ind_matvec(down_w, act, 8, 4)
+        for v in down {
+            slots.push(v)
+        }
+    }
+    let moe_out: Vec<f32> = []
+    for i in 0..8 {
+        moe_out.push(moe_w[0] * slots[i] + moe_w[1] * slots[8 + i])
+    }
+    let shexp_gate = fwd_ind_matvec(w.ffn_gate_inp_shexp, mixed_f, 1, 8)
+    let sg = fwd_ind_matvec(w.ffn_gate_shexp, mixed_f, 4, 8)
+    let su = fwd_ind_matvec(w.ffn_up_shexp, mixed_f, 4, 8)
+    let sa: Vec<f32> = []
+    for i in 0..4 {
+        sa.push(fwd_ind_silu(sg[i]) * su[i])
+    }
+    let shared = fwd_ind_matvec(w.ffn_down_shexp, sa, 8, 4)
+    let block_out: Vec<f32> = []
+    let gs = fwd_ind_sigmoid(shexp_gate[0])
+    for i in 0..8 {
+        block_out.push(moe_out[i] + shared[i] * gs)
+    }
+    let l_last = fwd_ind_hc_combine(hc_next, block_out, inject_f)
+    HostLayerTrace {
+        hc_mixed: mixed,
+        conv_out: conv_out,
+        core: core,
+        gated_norm: gated,
+        block_out: block_out,
+        moe_ids: ids,
+        moe_w: moe_w,
+        moe_out: moe_out,
+        l_last: l_last,
+    }
+}
+
+priv fn fwd_ids_bytes(ids: [u32]) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    for id in ids {
+        w.push_u32_le(id)
+    }
+    w.into_vec()
+}
+
+test "matvec_kind_for maps Q4_K Q6_K BF16 and F32" {
+    assert matvec_kind_for(12) == .Some(.Q4K)
+    assert matvec_kind_for(14) == .Some(.Q6K)
+    assert matvec_kind_for(30) == .Some(.Bf16)
+    assert matvec_kind_for(0) == .Some(.F32)
+    assert matvec_kind_for(7) == .None
+    assert matvec_kind_for(8) == .None
+}
+
+test "Layer 0 dispatch plan step order matches HC GDN and MoE sequence" {
+    let weights = fwd_plan_weights()?
+    let plan = plan_gdn_layer(fwd_measured_cfg(), weights, 0, 1)?
+    assert plan.layer == 0
+    assert plan.tokens == 1
+    assert validate_forward_plan(plan)
+    let ops: Vec<ForwardOp> = []
+    for i in 0..plan.steps.len() {
+        ops.push(plan.steps[i].op)
+    }
+    let expect: Vec<ForwardOp> = []
+    expect.push(.RmsNormBcast)
+    expect.push(.Matvec)
+    expect.push(.Scale)
+    expect.push(.CopyDtod)
+    expect.push(.CopyDtod)
+    expect.push(.Silu)
+    expect.push(.Matvec)
+    expect.push(.Sigmoid)
+    expect.push(.HcMix)
+    expect.push(.Matvec)
+    expect.push(.Matvec)
+    expect.push(.Sigmoid)
+    expect.push(.AlphaGate)
+    expect.push(.HostConvAssemble)
+    expect.push(.Conv1d)
+    expect.push(.HostConvStore)
+    expect.push(.Silu)
+    expect.push(.L2Norm)
+    expect.push(.L2Norm)
+    expect.push(.DeltaNet)
+    expect.push(.RmsNorm)
+    expect.push(.CopyStrided)
+    expect.push(.Sigmoid)
+    expect.push(.MulRow)
+    expect.push(.Matvec)
+    expect.push(.Sigmoid)
+    expect.push(.HcCombine)
+    expect.push(.RmsNormBcast)
+    expect.push(.Matvec)
+    expect.push(.Scale)
+    expect.push(.CopyDtod)
+    expect.push(.CopyDtod)
+    expect.push(.Silu)
+    expect.push(.Matvec)
+    expect.push(.Sigmoid)
+    expect.push(.HcMix)
+    expect.push(.Matvec)
+    expect.push(.Softmax)
+    expect.push(.TopkNorm)
+    expect.push(.HostReadIds)
+    expect.push(.StageExperts)
+    for _ in 0..8 {
+        expect.push(.Matvec)
+        expect.push(.Matvec)
+        expect.push(.Swiglu)
+        expect.push(.Matvec)
+    }
+    expect.push(.MoeWeightedSum)
+    expect.push(.Matvec)
+    expect.push(.Matvec)
+    expect.push(.Matvec)
+    expect.push(.Swiglu)
+    expect.push(.Matvec)
+    expect.push(.SharedGateAdd)
+    expect.push(.Sigmoid)
+    expect.push(.HcCombine)
+    assert ops.len() == expect.len()
+    for i in 0..ops.len() {
+        assert ops[i] == expect[i]
+    }
+}
+
+test "dtype routing follows tensor type for Layer 0 and a Q4_K recurrent layer" {
+    let weights = fwd_plan_weights()?
+    let plan0 = plan_gdn_layer(fwd_measured_cfg(), weights, 0, 1)?
+    assert plan0.steps[9].kind is .Q6K
+    assert plan0.steps[24].kind is .Q4K
+    assert plan0.steps[41].kind is .Q4K
+    assert plan0.steps[42].kind is .Q4K
+    assert plan0.steps[44].kind is .Q6K
+    assert plan0.steps[78].kind is .Q6K
+    let plan5 = plan_gdn_layer(fwd_measured_cfg(), weights, 5, 1)?
+    assert plan5.steps[9].kind is .Q4K
+    assert plan5.steps[44].kind is .Q4K
+    assert plan5.steps[78].kind is .Q4K
+}
+
+test "launch argument checks cover matvec norms GDN topk and conv" {
+    let weights = fwd_plan_weights()?
+    let plan = plan_gdn_layer(fwd_measured_cfg(), weights, 0, 1)?
+    assert plan.steps[1].rows == 260
+    assert plan.steps[1].cols == 8192
+    assert plan.steps[6].rows == 8192
+    assert plan.steps[6].cols == 256
+    assert plan.steps[9].rows == 12288
+    assert plan.steps[9].cols == 2048
+    assert plan.steps[24].rows == 2048
+    assert plan.steps[24].cols == 4096
+    assert plan.steps[0].n == 2048
+    assert plan.steps[0].w_rows == 4
+    assert plan.steps[0].rows == 4
+    assert plan.steps[19].s_dim == 128
+    assert plan.steps[19].h_k == 16
+    assert plan.steps[19].h_v == 32
+    assert plan.steps[19].stride_v_head == 128
+    assert plan.steps[19].stride_v_token == 8192
+    assert plan.steps[19].stride_beta_head == 1
+    assert plan.steps[19].stride_beta_token == 64
+    assert plan.steps[38].cols == 256
+    assert plan.steps[38].k == 8
+    assert plan.steps[38].norm_floor == 0.00006103515625
+    assert plan.steps[38].scale == 1.0
+    assert plan.steps[14].d_conv == 4
+    assert plan.steps[14].conv_dim == 8192
+    assert plan.steps[41].rows == 512
+    assert plan.steps[41].cols == 2048
+    assert plan.steps[44].rows == 2048
+    assert plan.steps[44].cols == 512
+}
+
+test "buffer wiring keeps HC residual combine and expert slot order" {
+    let weights = fwd_plan_weights()?
+    let plan = plan_gdn_layer(fwd_measured_cfg(), weights, 0, 1)?
+    assert plan.steps[26].src_a == BUF_HC_RES
+    assert plan.steps[26].dst == BUF_HC_NEXT
+    assert plan.steps[27].src_a == BUF_HC_NEXT
+    assert plan.steps[81].src_a == BUF_HC_NEXT
+    assert plan.steps[81].dst == BUF_HC_RES
+    assert plan.steps[19].k == BUF_STATE_SSM
+    assert plan.steps[19].dst == BUF_GDN_CORE
+    for slot in 0..8 {
+        let down = plan.steps[44 + slot * 4].clone()
+        assert down.dst == BUF_MOE_SLOTS
+        assert down.off_dst == slot * 2048 * 4
+        assert down.slot == slot
+    }
+    for i in 0..plan.steps.len() {
+        let dst = plan.steps[i].dst
+        assert dst < 100 || dst > 117
+    }
+}
+
+test "guard rejections cover attention PLE range tokens and bad launch args" {
+    let weights = fwd_plan_weights()?
+    let cfg = fwd_measured_cfg()
+    assert catch_plan_gdn(cfg, weights, 3, 1) is .NotRecurrentLayer { layer: 3 }
+    assert catch_plan_gdn(cfg, weights, 1, 1) is .PleLayerUnsupported { layer: 1 }
+    assert catch_plan_gdn(cfg, weights, 40, 1) is .LayerOutOfRange
+    assert catch_plan_gdn(cfg, weights, 0, 2) is .UnsupportedTokens { tokens: 2 }
+    let plan = plan_gdn_layer(fwd_measured_cfg(), weights, 0, 1)?
+    let bad_q6 = plan.clone()
+    bad_q6.steps[9].cols = 2047
+    assert !validate_forward_plan(bad_q6)
+    let bad_zero = plan.clone()
+    bad_zero.steps[5].n = 0
+    assert !validate_forward_plan(bad_zero)
+}
+
+test "decode_expert_ids reads eight ids and rejects bad values" {
+    let ok = decode_expert_ids(fwd_ids_bytes([0, 1, 2, 3, 4, 5, 6, 255]), 256)?
+    assert ok.len() == 8
+    assert ok[0] == 0
+    assert ok[7] == 255
+    let wneg = std.bytes.Writer.new()
+    wneg.push_u32_le(0)
+    wneg.push_u32_le(1)
+    wneg.push_u32_le(2)
+    wneg.push_u32_le(3)
+    wneg.push_u32_le(4)
+    wneg.push_u32_le(5)
+    wneg.push_u32_le(6)
+    wneg.push_u32_le(4294967295)
+    assert catch_decode_ids(wneg.into_vec(), 256) is .BadExpertId { id: -1 }
+    assert catch_decode_ids(fwd_ids_bytes([0, 1, 2, 3, 4, 5, 6, 256]), 256) is .BadExpertId { id: 256 }
+    assert catch_decode_ids([0, 1, 2], 256) is .BadExpertId { id: -1 }
+}
+
+test "conv assemble and store match hand computed history layouts" {
+    let hist: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+    let qkv: Vec<f32> = [13.0, 14.0, 15.0, 16.0]
+    let sx = conv_assemble_host(hist, qkv, 4, 3, 1)
+    let expect: Vec<f32> = [1.0, 2.0, 3.0, 13.0, 4.0, 5.0, 6.0, 14.0, 7.0, 8.0, 9.0, 15.0, 10.0, 11.0, 12.0, 16.0]
+    assert sx.len() == expect.len()
+    for i in 0..sx.len() {
+        assert sx[i] == expect[i]
+    }
+    let stored = conv_store_host(sx, 4, 3, 1)
+    let expect_store: Vec<f32> = [2.0, 3.0, 13.0, 5.0, 6.0, 14.0, 8.0, 9.0, 15.0, 11.0, 12.0, 16.0]
+    assert stored.len() == expect_store.len()
+    for i in 0..stored.len() {
+        assert stored[i] == expect_store[i]
+    }
+    let sx3: Vec<f32> = []
+    for c in 0..4 {
+        for u in 0..6 {
+            sx3.push((c * 10 + u).to_f32())
+        }
+    }
+    let stored3 = conv_store_host(sx3, 4, 3, 3)
+    assert stored3.len() == 12
+    assert stored3[0] == 3.0
+    assert stored3[1] == 4.0
+    assert stored3[2] == 5.0
+    assert stored3[3] == 13.0
+    let rolled = conv_assemble_host(stored, [21.0, 22.0, 23.0, 24.0], 4, 3, 1)
+    let rolled_store = conv_store_host(rolled, 4, 3, 1)
+    assert rolled_store[0] == 3.0
+    assert rolled_store[1] == 13.0
+    assert rolled_store[2] == 21.0
+}
+
+test "Layer 0 subset byte math matches resident and stage totals" {
+    let weights = fwd_plan_weights()?
+    assert weights.layers[0].resident_bytes == 46875392
+    assert weights.stage.bytes == 16318464
+    assert weights.layers[0].resident_bytes + weights.stage.bytes == 63193856
+    assert LAYER0_RESIDENT_BYTES == 46875392
+    assert LAYER0_STAGE_BYTES == 16318464
+    assert LAYER0_DEVICE_BYTES == 63193856
+    let sum = 0
+    for t in weights.layers[0].resident {
+        sum = sum + t.meta.byte_len
+    }
+    assert sum == 46875392
+    let params = StateParams {
+        n_seqs: 1,
+        max_ctx: 4096,
+        max_tokens: 1,
+        n_logit_rows: 1,
+        vocab_size: 248320,
+    }
+    let st = plan_qwen4_state(fwd_measured_cfg(), params)?
+    assert st.seq_layers[0].conv.bytes + st.seq_layers[0].ssm.bytes == 2195456
+    assert st.scratch_bytes == 2162944
+}
+
+test "synthetic small layer host reference matches independent stage values" {
+    let embd = fwd_tiny_fill(8, 99)
+    let w = fwd_tiny_weights()
+    let got = host_layer_ref(embd, w, 0.000001)
+    let expect = fwd_independent_trace(embd, w, 0.000001)
+    assert got.hc_mixed.len() == 8
+    assert got.conv_out.len() == 32
+    assert got.core.len() == 16
+    assert got.gated_norm.len() == 16
+    assert got.block_out.len() == 8
+    assert got.moe_ids.len() == 2
+    assert got.moe_w.len() == 2
+    assert got.moe_out.len() == 8
+    assert got.l_last.len() == 32
+    assert fwd_close_vec(got.hc_mixed, expect.hc_mixed)
+    assert fwd_close_vec(got.conv_out, expect.conv_out)
+    assert fwd_close_vec(got.core, expect.core)
+    assert fwd_close_vec(got.gated_norm, expect.gated_norm)
+    assert fwd_close_vec(got.block_out, expect.block_out)
+    assert got.moe_ids[0] == expect.moe_ids[0]
+    assert got.moe_ids[1] == expect.moe_ids[1]
+    assert fwd_close_vec(got.moe_w, expect.moe_w)
+    assert fwd_close_vec(got.moe_out, expect.moe_out)
+    assert fwd_close_vec(got.l_last, expect.l_last)
+    let nonzero = false
+    for v in got.l_last {
+        if v != 0.0 {
+            nonzero = true
+        }
+    }
+    assert nonzero
+}

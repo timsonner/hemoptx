@@ -1,0 +1,1994 @@
+namespace hemoptx
+
+priv const FWD_GGML_F32: u32 = 0
+priv const FWD_GGML_Q4_K: u32 = 12
+priv const FWD_GGML_Q6_K: u32 = 14
+priv const FWD_GGML_BF16: u32 = 30
+priv const FWD_F32_BYTES: u64 = 4
+priv const FWD_I32_BYTES: u64 = 4
+priv const FWD_Q6_K_BLOCK: u64 = 256
+priv const FWD_Q6_K_BLOCK_BYTES: u64 = 210
+priv const LAYER0_RESIDENT_BYTES: u64 = 46875392
+priv const LAYER0_STAGE_BYTES: u64 = 16318464
+priv const LAYER0_DEVICE_BYTES: u64 = 63193856
+priv const LAYER0_STATE_BYTES: u64 = 2195456
+priv const DECODE_SCRATCH_BYTES: u64 = 2162944
+priv const FORWARD_BUDGET_MARGIN: u64 = 268435456
+priv const TOPK_NORM_FLOOR: f32 = 0.00006103515625
+priv const HC_INV: f32 = 0.25
+
+priv const BUF_NONE: u32 = 0
+priv const BUF_HC_RES: u32 = 1
+priv const BUF_HC_NEXT: u32 = 2
+priv const BUF_HC_NORM: u32 = 3
+priv const BUF_HC_LO_INJECT: u32 = 4
+priv const BUF_HC_LO_ACT: u32 = 5
+priv const BUF_HC_GATE: u32 = 6
+priv const BUF_HC_MIXED: u32 = 7
+priv const BUF_HC_INJECT_W: u32 = 8
+priv const BUF_BLOCK_OUT: u32 = 9
+priv const BUF_GDN_QKVZ: u32 = 10
+priv const BUF_GDN_BA: u32 = 11
+priv const BUF_GDN_CONV_IN: u32 = 12
+priv const BUF_GDN_CONV_OUT: u32 = 13
+priv const BUF_GDN_Q: u32 = 14
+priv const BUF_GDN_K: u32 = 15
+priv const BUF_GDN_CORE: u32 = 16
+priv const BUF_GDN_Z: u32 = 17
+priv const BUF_GDN_NORMED: u32 = 18
+priv const BUF_MOE_LOGITS: u32 = 19
+priv const BUF_MOE_PROBS: u32 = 20
+priv const BUF_MOE_IDS: u32 = 21
+priv const BUF_MOE_W: u32 = 22
+priv const BUF_MOE_SHEXP_GATE: u32 = 23
+priv const BUF_MOE_EXP_GATE: u32 = 24
+priv const BUF_MOE_EXP_UP: u32 = 25
+priv const BUF_MOE_EXP_ACT: u32 = 26
+priv const BUF_MOE_EXP_DOWN: u32 = 27
+priv const BUF_MOE_SLOTS: u32 = 28
+priv const BUF_MOE_SHARED: u32 = 29
+priv const BUF_MOE_OUT: u32 = 30
+priv const BUF_EMBD: u32 = 31
+priv const BUF_STATE_CONV: u32 = 40
+priv const BUF_STATE_SSM: u32 = 41
+priv const BUF_STAGE_GATE: u32 = 50
+priv const BUF_STAGE_UP: u32 = 51
+priv const BUF_STAGE_DOWN: u32 = 52
+priv const BUF_W_HC_ATTN_NORM: u32 = 100
+priv const BUF_W_HC_ATTN_DOWN: u32 = 101
+priv const BUF_W_HC_ATTN_UP: u32 = 102
+priv const BUF_W_ATTN_QKV: u32 = 103
+priv const BUF_W_SSM_CONV: u32 = 104
+priv const BUF_W_SSM_DT: u32 = 105
+priv const BUF_W_SSM_A: u32 = 106
+priv const BUF_W_SSM_BA: u32 = 107
+priv const BUF_W_SSM_NORM: u32 = 108
+priv const BUF_W_SSM_OUT: u32 = 109
+priv const BUF_W_HC_FFN_NORM: u32 = 110
+priv const BUF_W_HC_FFN_DOWN: u32 = 111
+priv const BUF_W_HC_FFN_UP: u32 = 112
+priv const BUF_W_FFN_GATE_INP: u32 = 113
+priv const BUF_W_FFN_GATE_INP_SHEXP: u32 = 114
+priv const BUF_W_FFN_GATE_SHEXP: u32 = 115
+priv const BUF_W_FFN_UP_SHEXP: u32 = 116
+priv const BUF_W_FFN_DOWN_SHEXP: u32 = 117
+
+@derive(Copy, Eq, Show)
+priv enum MatvecKind {
+    Q4K
+    Q6K
+    Bf16
+    F32
+}
+
+@derive(Copy, Eq, Show)
+priv enum ForwardOp {
+    DequantRow
+    Matvec
+    RmsNorm
+    RmsNormBcast
+    Silu
+    Sigmoid
+    Scale
+    HcMix
+    HcCombine
+    Conv1d
+    L2Norm
+    AlphaGate
+    DeltaNet
+    MulRow
+    CopyStrided
+    Softmax
+    TopkNorm
+    Swiglu
+    MoeWeightedSum
+    SharedGateAdd
+    CopyDtod
+    HostConvAssemble
+    HostConvStore
+    HostReadIds
+    StageExperts
+}
+
+@derive(Eq, Show)
+priv struct ForwardStep {
+    op: ForwardOp
+    kind: MatvecKind
+    src_a: u32
+    src_b: u32
+    dst: u32
+    rows: u32
+    cols: u32
+    slot: u32
+    n: u32
+    k: u32
+    w_rows: u32
+    s_dim: u32
+    h_k: u32
+    h_v: u32
+    stride_v_head: u32
+    stride_v_token: u32
+    stride_v_seq: u32
+    stride_beta_head: u32
+    stride_beta_token: u32
+    stride_beta_seq: u32
+    d_conv: u32
+    conv_dim: u32
+    scale: f32
+    norm_floor: f32
+    off_a: u32
+    off_b: u32
+    off_dst: u32
+    src_offset: u32
+    s1: u32
+    s2: u32
+    d0: u32
+    d1: u32
+    d2: u32
+}
+
+@derive(Eq, Show)
+priv struct ForwardPlan {
+    layer: u32
+    tokens: u32
+    steps: Vec<ForwardStep>
+}
+
+@derive(Eq, Show)
+priv struct LayerKernels {
+    module: u64
+    q6k_dequant_row: u64
+    q4k_matvec: u64
+    q6k_matvec: u64
+    bf16_matvec: u64
+    f32_matvec: u64
+    rms_norm: u64
+    rms_norm_bcast: u64
+    silu: u64
+    sigmoid: u64
+    scale: u64
+    hc_mix: u64
+    hc_combine: u64
+    conv1d: u64
+    l2_norm: u64
+    alpha_gate: u64
+    delta_net: u64
+    mul_row: u64
+    copy_strided: u64
+    softmax: u64
+    topk_norm: u64
+    swiglu: u64
+    moe_weighted_sum: u64
+    shared_gate_add: u64
+}
+
+@derive(Eq, Show)
+priv enum ForwardError {
+    Cuda { source: CudaError }
+    Weights { source: WeightsError }
+    State { source: StateError }
+    Load { source: LoadError }
+    LayerOutOfRange
+    NotRecurrentLayer { layer: u32 }
+    PleLayerUnsupported { layer: u32 }
+    UnsupportedTokens { tokens: u32 }
+    MissingWeight { suffix: str }
+    BadWeightType { suffix: str, ggml_type: u32 }
+    BadLaunchArg { step: u32 }
+    BadExpertId { id: i32 }
+    StageMismatch
+    Io
+}
+
+@derive(Eq, Show)
+priv struct HostLayerTrace {
+    hc_mixed: Vec<f32>
+    conv_out: Vec<f32>
+    core: Vec<f32>
+    gated_norm: Vec<f32>
+    block_out: Vec<f32>
+    moe_ids: Vec<u32>
+    moe_w: Vec<f32>
+    moe_out: Vec<f32>
+    l_last: Vec<f32>
+}
+
+priv fn map_cuda_fwd(e: CudaError) -> ForwardError {
+    ForwardError.Cuda { source: e }
+}
+
+priv fn map_weights_fwd(e: WeightsError) -> ForwardError {
+    ForwardError.Weights { source: e.clone() }
+}
+
+priv fn map_state_fwd(e: StateError) -> ForwardError {
+    ForwardError.State { source: e.clone() }
+}
+
+priv fn map_load_fwd(e: LoadError) -> ForwardError {
+    ForwardError.Load { source: e.clone() }
+}
+
+priv fn empty_step() -> ForwardStep {
+    ForwardStep {
+        op: .Silu,
+        kind: .F32,
+        src_a: 0,
+        src_b: 0,
+        dst: 0,
+        rows: 0,
+        cols: 0,
+        slot: 0,
+        n: 0,
+        k: 0,
+        w_rows: 0,
+        s_dim: 0,
+        h_k: 0,
+        h_v: 0,
+        stride_v_head: 0,
+        stride_v_token: 0,
+        stride_v_seq: 0,
+        stride_beta_head: 0,
+        stride_beta_token: 0,
+        stride_beta_seq: 0,
+        d_conv: 0,
+        conv_dim: 0,
+        scale: 0.0,
+        norm_floor: 0.0,
+        off_a: 0,
+        off_b: 0,
+        off_dst: 0,
+        src_offset: 0,
+        s1: 0,
+        s2: 0,
+        d0: 0,
+        d1: 0,
+        d2: 0,
+    }
+}
+
+priv fn matvec_kind_for(ggml_type: u32) -> Option<MatvecKind> {
+    if ggml_type == FWD_GGML_Q4_K {
+        return .Some(.Q4K)
+    }
+    if ggml_type == FWD_GGML_Q6_K {
+        return .Some(.Q6K)
+    }
+    if ggml_type == FWD_GGML_BF16 {
+        return .Some(.Bf16)
+    }
+    if ggml_type == FWD_GGML_F32 {
+        return .Some(.F32)
+    }
+    .None
+}
+
+priv fn layer_name(layer: u32, suffix: str) -> str {
+    "blk.${layer}.${suffix}"
+}
+
+priv fn layer_weight(weights: Qwen4Weights, layer: u32, suffix: str) -> ResidentTensor fails { ForwardError } {
+    if layer.to_u64() >= weights.layers.len() {
+        fail .LayerOutOfRange
+    }
+    let .Some(t) = layer_tensor(weights.layers[layer.to_u64()], suffix) else {
+        fail .MissingWeight { suffix: suffix.clone() }
+    }
+    if t.meta.name != layer_name(layer, suffix) {
+        fail .MissingWeight { suffix: suffix.clone() }
+    }
+    t
+}
+
+priv fn weight_kind(t: ResidentTensor, suffix: str) -> MatvecKind fails { ForwardError } {
+    let .Some(kind) = matvec_kind_for(t.meta.ggml_type) else {
+        fail .BadWeightType { suffix: suffix.clone(), ggml_type: t.meta.ggml_type }
+    }
+    kind
+}
+
+priv fn expert_kind(t: ExpertTensor, suffix: str) -> MatvecKind fails { ForwardError } {
+    let .Some(kind) = matvec_kind_for(t.meta.ggml_type) else {
+        fail .BadWeightType { suffix: suffix.clone(), ggml_type: t.meta.ggml_type }
+    }
+    kind
+}
+
+priv fn require_layer_gdn(cfg: Qwen4ExpConfig, layer: u32, tokens: u32) fails { ForwardError } {
+    let .Some(kind) = cfg.layer_kind(layer) else {
+        fail .LayerOutOfRange
+    }
+    if kind is .FullAttention {
+        fail .NotRecurrentLayer { layer: layer }
+    }
+    if cfg.is_ple_layer(layer) {
+        fail .PleLayerUnsupported { layer: layer }
+    }
+    if tokens != 1 {
+        fail .UnsupportedTokens { tokens: tokens }
+    }
+}
+
+priv fn push_step(move steps: Vec<ForwardStep>, move step: ForwardStep) -> Vec<ForwardStep> {
+    steps.push(move step)
+    steps
+}
+
+priv fn step_matvec(kind: MatvecKind, src_w: u32, src_x: u32, dst: u32, rows: u32, cols: u32, slot: u32) -> ForwardStep {
+    let s = empty_step()
+    s.op = .Matvec
+    s.kind = kind
+    s.src_a = src_w
+    s.src_b = src_x
+    s.dst = dst
+    s.rows = rows
+    s.cols = cols
+    s.slot = slot
+    s
+}
+
+priv fn step_rms_bcast(src_x: u32, src_w: u32, dst: u32, rows: u32, n: u32, w_rows: u32) -> ForwardStep {
+    let s = empty_step()
+    s.op = .RmsNormBcast
+    s.src_a = src_x
+    s.src_b = src_w
+    s.dst = dst
+    s.rows = rows
+    s.n = n
+    s.w_rows = w_rows
+    s
+}
+
+priv fn step_rms(src_x: u32, src_w: u32, dst: u32, rows: u32, n: u32) -> ForwardStep {
+    let s = empty_step()
+    s.op = .RmsNorm
+    s.src_a = src_x
+    s.src_b = src_w
+    s.dst = dst
+    s.rows = rows
+    s.n = n
+    s
+}
+
+priv fn step_unary(op: ForwardOp, src: u32, dst: u32, n: u32) -> ForwardStep {
+    let s = empty_step()
+    s.op = op
+    s.src_a = src
+    s.dst = dst
+    s.n = n
+    s
+}
+
+priv fn step_scale(src: u32, dst: u32, n: u32, scale: f32) -> ForwardStep {
+    let s = empty_step()
+    s.op = .Scale
+    s.src_a = src
+    s.dst = dst
+    s.n = n
+    s.scale = scale
+    s
+}
+
+priv fn step_copy(src: u32, dst: u32, n: u32, off_a: u32, off_dst: u32) -> ForwardStep {
+    let s = empty_step()
+    s.op = .CopyDtod
+    s.src_a = src
+    s.dst = dst
+    s.n = n
+    s.off_a = off_a
+    s.off_dst = off_dst
+    s
+}
+
+priv fn push_hc_mix(move steps: Vec<ForwardStep>, x: u32, norm_w: u32, down_w: u32, up_w: u32, tokens: u32, n_embd: u32, hc: u32, hc_dim: u32, hc_lo: u32) -> Vec<ForwardStep> {
+    let inject_rows = hc_lo + hc
+    steps = push_step(move steps, step_rms_bcast(x, norm_w, BUF_HC_NORM, tokens * hc, n_embd, hc))
+    steps = push_step(move steps, step_matvec(.Bf16, down_w, BUF_HC_NORM, BUF_HC_LO_INJECT, inject_rows, hc_dim, 0))
+    steps = push_step(move steps, step_scale(BUF_HC_LO_INJECT, BUF_HC_LO_INJECT, tokens * inject_rows, HC_INV))
+    steps = push_step(move steps, step_copy(BUF_HC_LO_INJECT, BUF_HC_LO_ACT, hc_lo, 0, 0))
+    steps = push_step(move steps, step_copy(BUF_HC_LO_INJECT, BUF_HC_INJECT_W, hc, hc_lo * 4, 0))
+    steps = push_step(move steps, step_unary(.Silu, BUF_HC_LO_ACT, BUF_HC_LO_ACT, tokens * hc_lo))
+    steps = push_step(move steps, step_matvec(.Bf16, up_w, BUF_HC_LO_ACT, BUF_HC_GATE, hc_dim, hc_lo, 0))
+    steps = push_step(move steps, step_unary(.Sigmoid, BUF_HC_GATE, BUF_HC_GATE, tokens * hc_dim))
+    let mix = empty_step()
+    mix.op = .HcMix
+    mix.src_a = BUF_HC_NORM
+    mix.src_b = BUF_HC_GATE
+    mix.dst = BUF_HC_MIXED
+    mix.n = tokens * n_embd
+    mix.cols = n_embd
+    steps = push_step(move steps, mix)
+    steps
+}
+
+priv fn push_hc_combine(move steps: Vec<ForwardStep>, residual: u32, dst: u32, tokens: u32, n_embd: u32, hc: u32, hc_dim: u32) -> Vec<ForwardStep> {
+    steps = push_step(move steps, step_unary(.Sigmoid, BUF_HC_INJECT_W, BUF_HC_INJECT_W, tokens * hc))
+    let c = empty_step()
+    c.op = .HcCombine
+    c.src_a = residual
+    c.src_b = BUF_BLOCK_OUT
+    c.dst = dst
+    c.n = tokens * hc_dim
+    c.cols = n_embd
+    steps = push_step(move steps, c)
+    steps
+}
+
+priv fn plan_gdn_layer(cfg: Qwen4ExpConfig, weights: Qwen4Weights, layer: u32, tokens: u32) -> ForwardPlan fails { ForwardError } {
+    require_layer_gdn(cfg, layer, tokens)?
+    if layer.to_u64() >= weights.layers.len() {
+        fail .LayerOutOfRange
+    }
+    let n_embd = cfg.embedding_length
+    let hc = cfg.hc_count
+    let hc_dim = cfg.hc_dim
+    let hc_lo = cfg.hc_low_rank
+    let s_dim = cfg.ssm_state_size
+    let h_k = cfg.ssm_group_count
+    let h_v = cfg.ssm_time_step_rank
+    let inner = cfg.ssm_inner_size
+    let key_dim = s_dim * h_k
+    let conv_dim = key_dim * 2 + inner
+    let qkvz = conv_dim + inner
+    let ba = h_v * 2
+    let n_expert = cfg.expert_count
+    let n_used = cfg.expert_used_count[layer.to_u64()]
+    let n_ff = cfg.expert_feed_forward_length[layer.to_u64()]
+    let n_shexp = cfg.expert_shared_feed_forward_length
+    let qkv_w = layer_weight(weights, layer, "attn_qkv_gate.weight")?
+    let ssm_out_w = layer_weight(weights, layer, "ssm_out.weight")?
+    let down_shexp = layer_weight(weights, layer, "ffn_down_shexp.weight")?
+    let qkv_kind = weight_kind(qkv_w, "attn_qkv_gate.weight")?
+    let ssm_out_kind = weight_kind(ssm_out_w, "ssm_out.weight")?
+    let down_shexp_kind = weight_kind(down_shexp, "ffn_down_shexp.weight")?
+    let down_exps_kind = expert_kind(weights.layers[layer.to_u64()].down_exps, "ffn_down_exps.weight")?
+    let steps: Vec<ForwardStep> = []
+    steps = push_hc_mix(move steps, BUF_HC_RES, BUF_W_HC_ATTN_NORM, BUF_W_HC_ATTN_DOWN, BUF_W_HC_ATTN_UP, tokens, n_embd, hc, hc_dim, hc_lo)
+    steps = push_step(move steps, step_matvec(qkv_kind, BUF_W_ATTN_QKV, BUF_HC_MIXED, BUF_GDN_QKVZ, qkvz, n_embd, 0))
+    steps = push_step(move steps, step_matvec(.Bf16, BUF_W_SSM_BA, BUF_HC_MIXED, BUF_GDN_BA, ba, n_embd, 0))
+    steps = push_step(move steps, step_unary(.Sigmoid, BUF_GDN_BA, BUF_GDN_BA, h_v))
+    let ag = empty_step()
+    ag.op = .AlphaGate
+    ag.src_a = BUF_GDN_BA
+    ag.src_b = BUF_W_SSM_DT
+    ag.dst = BUF_GDN_NORMED
+    ag.rows = tokens
+    ag.n = h_v
+    ag.off_a = h_v * 4
+    steps = push_step(move steps, ag)
+    let ha = empty_step()
+    ha.op = .HostConvAssemble
+    ha.src_a = BUF_STATE_CONV
+    ha.src_b = BUF_GDN_QKVZ
+    ha.dst = BUF_GDN_CONV_IN
+    ha.conv_dim = conv_dim
+    ha.n = tokens
+    steps = push_step(move steps, ha)
+    let cv = empty_step()
+    cv.op = .Conv1d
+    cv.src_a = BUF_GDN_CONV_IN
+    cv.src_b = BUF_W_SSM_CONV
+    cv.dst = BUF_GDN_CONV_OUT
+    cv.conv_dim = conv_dim
+    cv.d_conv = cfg.ssm_conv_kernel
+    cv.n = tokens
+    steps = push_step(move steps, cv)
+    let hs = empty_step()
+    hs.op = .HostConvStore
+    hs.src_a = BUF_GDN_CONV_IN
+    hs.dst = BUF_STATE_CONV
+    hs.conv_dim = conv_dim
+    hs.n = tokens
+    steps = push_step(move steps, hs)
+    steps = push_step(move steps, step_unary(.Silu, BUF_GDN_CONV_OUT, BUF_GDN_CONV_OUT, tokens * conv_dim))
+    let l2q = empty_step()
+    l2q.op = .L2Norm
+    l2q.src_a = BUF_GDN_CONV_OUT
+    l2q.dst = BUF_GDN_Q
+    l2q.n = s_dim
+    l2q.h_k = h_k
+    l2q.rows = tokens
+    l2q.stride_v_head = s_dim
+    l2q.stride_v_token = conv_dim
+    steps = push_step(move steps, l2q)
+    let l2k = empty_step()
+    l2k.op = .L2Norm
+    l2k.src_a = BUF_GDN_CONV_OUT
+    l2k.dst = BUF_GDN_K
+    l2k.n = s_dim
+    l2k.h_k = h_k
+    l2k.rows = tokens
+    l2k.stride_v_head = s_dim
+    l2k.stride_v_token = conv_dim
+    l2k.off_a = key_dim * 4
+    steps = push_step(move steps, l2k)
+    let dn = empty_step()
+    dn.op = .DeltaNet
+    dn.src_a = BUF_GDN_Q
+    dn.src_b = BUF_GDN_K
+    dn.dst = BUF_GDN_CORE
+    dn.s_dim = s_dim
+    dn.h_k = h_k
+    dn.h_v = h_v
+    dn.n = tokens
+    dn.rows = 1
+    dn.stride_v_head = s_dim
+    dn.stride_v_token = conv_dim
+    dn.stride_v_seq = conv_dim * tokens
+    dn.stride_beta_head = 1
+    dn.stride_beta_token = ba
+    dn.stride_beta_seq = ba * tokens
+    dn.off_a = key_dim * 2 * 4
+    dn.slot = BUF_GDN_NORMED
+    dn.k = BUF_STATE_SSM
+    dn.w_rows = BUF_GDN_BA
+    steps = push_step(move steps, dn)
+    steps = push_step(move steps, step_rms(BUF_GDN_CORE, BUF_W_SSM_NORM, BUF_GDN_NORMED, tokens * h_v, s_dim))
+    let cz = empty_step()
+    cz.op = .CopyStrided
+    cz.src_a = BUF_GDN_QKVZ
+    cz.dst = BUF_GDN_Z
+    cz.d0 = inner
+    cz.d1 = tokens
+    cz.d2 = 1
+    cz.s1 = qkvz
+    cz.s2 = 0
+    cz.src_offset = conv_dim
+    steps = push_step(move steps, cz)
+    steps = push_step(move steps, step_unary(.Sigmoid, BUF_GDN_Z, BUF_GDN_Z, tokens * inner))
+    let mr = empty_step()
+    mr.op = .MulRow
+    mr.src_a = BUF_GDN_NORMED
+    mr.src_b = BUF_GDN_Z
+    mr.dst = BUF_GDN_NORMED
+    mr.rows = 1
+    mr.n = tokens * inner
+    steps = push_step(move steps, mr)
+    steps = push_step(move steps, step_matvec(ssm_out_kind, BUF_W_SSM_OUT, BUF_GDN_NORMED, BUF_BLOCK_OUT, n_embd, inner, 0))
+    steps = push_hc_combine(move steps, BUF_HC_RES, BUF_HC_NEXT, tokens, n_embd, hc, hc_dim)
+    steps = push_hc_mix(move steps, BUF_HC_NEXT, BUF_W_HC_FFN_NORM, BUF_W_HC_FFN_DOWN, BUF_W_HC_FFN_UP, tokens, n_embd, hc, hc_dim, hc_lo)
+    steps = push_step(move steps, step_matvec(.F32, BUF_W_FFN_GATE_INP, BUF_HC_MIXED, BUF_MOE_LOGITS, n_expert, n_embd, 0))
+    let sm = empty_step()
+    sm.op = .Softmax
+    sm.src_a = BUF_MOE_LOGITS
+    sm.dst = BUF_MOE_PROBS
+    sm.rows = tokens
+    sm.cols = n_expert
+    steps = push_step(move steps, sm)
+    let tk = empty_step()
+    tk.op = .TopkNorm
+    tk.src_a = BUF_MOE_PROBS
+    tk.src_b = BUF_MOE_IDS
+    tk.dst = BUF_MOE_W
+    tk.rows = tokens
+    tk.cols = n_expert
+    tk.k = n_used
+    tk.norm_floor = TOPK_NORM_FLOOR
+    tk.scale = 1.0
+    steps = push_step(move steps, tk)
+    let rd = empty_step()
+    rd.op = .HostReadIds
+    rd.src_a = BUF_MOE_IDS
+    rd.n = n_used
+    steps = push_step(move steps, rd)
+    let stg = empty_step()
+    stg.op = .StageExperts
+    stg.n = n_used
+    steps = push_step(move steps, stg)
+    for slot in 0..n_used {
+        steps = push_step(move steps, step_matvec(.Q4K, BUF_STAGE_GATE, BUF_HC_MIXED, BUF_MOE_EXP_GATE, n_ff, n_embd, slot))
+        steps = push_step(move steps, step_matvec(.Q4K, BUF_STAGE_UP, BUF_HC_MIXED, BUF_MOE_EXP_UP, n_ff, n_embd, slot))
+        steps = push_step(move steps, step_unary(.Swiglu, BUF_MOE_EXP_GATE, BUF_MOE_EXP_ACT, n_ff))
+        let down = step_matvec(down_exps_kind, BUF_STAGE_DOWN, BUF_MOE_EXP_ACT, BUF_MOE_SLOTS, n_embd, n_ff, slot)
+        down.off_dst = slot * n_embd * 4
+        steps = push_step(move steps, down)
+    }
+    let ws = empty_step()
+    ws.op = .MoeWeightedSum
+    ws.src_a = BUF_MOE_SLOTS
+    ws.src_b = BUF_MOE_W
+    ws.dst = BUF_MOE_OUT
+    ws.rows = tokens
+    ws.k = n_used
+    ws.n = n_embd
+    steps = push_step(move steps, ws)
+    steps = push_step(move steps, step_matvec(.F32, BUF_W_FFN_GATE_INP_SHEXP, BUF_HC_MIXED, BUF_MOE_SHEXP_GATE, 1, n_embd, 0))
+    steps = push_step(move steps, step_matvec(.Q4K, BUF_W_FFN_GATE_SHEXP, BUF_HC_MIXED, BUF_MOE_EXP_GATE, n_shexp, n_embd, 0))
+    steps = push_step(move steps, step_matvec(.Q4K, BUF_W_FFN_UP_SHEXP, BUF_HC_MIXED, BUF_MOE_EXP_UP, n_shexp, n_embd, 0))
+    steps = push_step(move steps, step_unary(.Swiglu, BUF_MOE_EXP_GATE, BUF_MOE_EXP_ACT, n_shexp))
+    steps = push_step(move steps, step_matvec(down_shexp_kind, BUF_W_FFN_DOWN_SHEXP, BUF_MOE_EXP_ACT, BUF_MOE_SHARED, n_embd, n_shexp, 0))
+    let sg = empty_step()
+    sg.op = .SharedGateAdd
+    sg.src_a = BUF_MOE_OUT
+    sg.src_b = BUF_MOE_SHARED
+    sg.dst = BUF_BLOCK_OUT
+    sg.rows = tokens
+    sg.n = n_embd
+    sg.slot = BUF_MOE_SHEXP_GATE
+    steps = push_step(move steps, sg)
+    steps = push_hc_combine(move steps, BUF_HC_NEXT, BUF_HC_RES, tokens, n_embd, hc, hc_dim)
+    ForwardPlan {
+        layer: layer,
+        tokens: tokens,
+        steps: move steps,
+    }
+}
+
+priv fn is_weight_buf(id: u32) -> bool {
+    id >= 100 && id <= 117
+}
+
+priv fn is_stage_buf(id: u32) -> bool {
+    id == BUF_STAGE_GATE || id == BUF_STAGE_UP || id == BUF_STAGE_DOWN
+}
+
+priv fn validate_matvec_step(step: ForwardStep) -> bool {
+    if step.rows == 0 || step.cols == 0 {
+        return false
+    }
+    if step.kind is .Q6K {
+        if step.cols % 256 != 0 {
+            return false
+        }
+    }
+    if step.kind is .Q4K {
+        if step.cols % 256 != 0 {
+            return false
+        }
+    }
+    if step.kind is .Bf16 {
+        if step.cols < 8 || step.cols % 8 != 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_forward_plan(plan: ForwardPlan) -> bool {
+    if plan.tokens == 0 || plan.steps.len() == 0 {
+        return false
+    }
+    for i in 0..plan.steps.len() {
+        let step = plan.steps[i].clone()
+        if step.dst != BUF_NONE && is_weight_buf(step.dst) {
+            return false
+        }
+        if step.op is .Matvec {
+            if !validate_matvec_step(step) {
+                return false
+            }
+        } else if step.op is .RmsNorm {
+            if step.rows == 0 || step.n < 4 || step.n % 4 != 0 {
+                return false
+            }
+        } else if step.op is .RmsNormBcast {
+            if step.rows == 0 || step.n < 4 || step.n % 4 != 0 || step.w_rows < 1 {
+                return false
+            }
+        } else if step.op is .Silu || step.op is .Sigmoid || step.op is .Scale || step.op is .Swiglu || step.op is .CopyDtod {
+            if step.n == 0 {
+                return false
+            }
+        } else if step.op is .HcMix {
+            if step.n == 0 || step.cols == 0 || step.n % step.cols != 0 {
+                return false
+            }
+        } else if step.op is .HcCombine {
+            if step.n == 0 || step.cols == 0 || step.n % (4 * step.cols) != 0 {
+                return false
+            }
+        } else if step.op is .Conv1d {
+            if step.conv_dim == 0 || step.n == 0 || step.d_conv != 4 {
+                return false
+            }
+        } else if step.op is .L2Norm {
+            if step.n < 4 || step.n % 4 != 0 || step.h_k == 0 || step.rows == 0 {
+                return false
+            }
+            if step.stride_v_head < step.n || step.stride_v_head % 4 != 0 {
+                return false
+            }
+        } else if step.op is .AlphaGate {
+            if step.rows == 0 || step.n == 0 {
+                return false
+            }
+        } else if step.op is .DeltaNet {
+            if step.s_dim == 0 || step.s_dim > 128 || step.s_dim % 4 != 0 {
+                return false
+            }
+            if step.h_k == 0 || step.h_v == 0 || step.h_v % step.h_k != 0 {
+                return false
+            }
+            if step.n == 0 || step.rows == 0 {
+                return false
+            }
+            if step.stride_v_head < step.s_dim || step.stride_beta_head < 1 {
+                return false
+            }
+        } else if step.op is .MulRow {
+            if step.rows == 0 || step.n == 0 {
+                return false
+            }
+        } else if step.op is .CopyStrided {
+            if step.d0 == 0 || step.d1 == 0 || step.d2 == 0 {
+                return false
+            }
+        } else if step.op is .Softmax {
+            if step.rows == 0 || step.cols == 0 {
+                return false
+            }
+        } else if step.op is .TopkNorm {
+            if step.rows == 0 || step.cols == 0 || step.k == 0 || step.k > step.cols {
+                return false
+            }
+        } else if step.op is .MoeWeightedSum {
+            if step.rows == 0 || step.k == 0 || step.n == 0 {
+                return false
+            }
+        } else if step.op is .SharedGateAdd {
+            if step.rows == 0 || step.n == 0 {
+                return false
+            }
+        } else if step.op is .HostConvAssemble || step.op is .HostConvStore {
+            if step.conv_dim == 0 || step.n == 0 {
+                return false
+            }
+        } else if step.op is .HostReadIds || step.op is .StageExperts {
+            if step.n == 0 {
+                return false
+            }
+        } else if step.op is .DequantRow {
+            if step.n == 0 || step.n % 256 != 0 {
+                return false
+            }
+        }
+        let _ = i
+    }
+    true
+}
+
+priv fn decode_expert_ids(bytes: [u8], expert_count: u32) -> Vec<u32> fails { ForwardError } {
+    if bytes.len() != 32 {
+        fail .BadExpertId { id: -1 }
+    }
+    let out: Vec<u32> = []
+    for i in 0..8 {
+        let bits = std.bytes.load_u32_le(bytes, i * 4)
+        let id = bits.to_i32()
+        if id < 0 || bits >= expert_count {
+            fail .BadExpertId { id: id }
+        }
+        out.push(bits)
+    }
+    out
+}
+
+priv fn conv_assemble_host(hist: [f32], qkv: [f32], channels: u32, hist_len: u32, tokens: u32) -> Vec<f32> {
+    let cols = hist_len + tokens
+    let out: Vec<f32> = []
+    for c in 0..channels.to_u64() {
+        for u in 0..hist_len.to_u64() {
+            let idx = c * hist_len.to_u64() + u
+            if idx < hist.len() {
+                out.push(hist[idx])
+            } else {
+                out.push(0.0)
+            }
+        }
+        for t in 0..tokens.to_u64() {
+            let idx = t * channels.to_u64() + c
+            if idx < qkv.len() {
+                out.push(qkv[idx])
+            } else {
+                out.push(0.0)
+            }
+        }
+        let _ = cols
+    }
+    out
+}
+
+priv fn conv_store_host(sx: [f32], channels: u32, hist_len: u32, tokens: u32) -> Vec<f32> {
+    let cols = hist_len + tokens
+    let out: Vec<f32> = []
+    for c in 0..channels.to_u64() {
+        for u in 0..hist_len.to_u64() {
+            let src = c * cols.to_u64() + tokens.to_u64() + u
+            if src < sx.len() {
+                out.push(sx[src])
+            } else {
+                out.push(0.0)
+            }
+        }
+    }
+    out
+}
+
+priv fn zeros_f32(n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in 0..n {
+        out.push(0.0)
+    }
+    out
+}
+
+priv fn host_silu(x: f32) -> f32 {
+    x / (1.0 + std.f32.exp(-x))
+}
+
+priv fn host_sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + std.f32.exp(-x))
+}
+
+priv fn host_softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        std.f32.ln(1.0 + std.f32.exp(x))
+    }
+}
+
+priv fn host_matvec(w: [f32], x: [f32], rows: u32, cols: u32) -> Vec<f32> {
+    let y: Vec<f32> = []
+    for r in 0..rows.to_u64() {
+        let acc = 0.0
+        for c in 0..cols.to_u64() {
+            acc += w[r * cols.to_u64() + c] * x[c]
+        }
+        y.push(acc)
+    }
+    y
+}
+
+priv fn host_rms_rows(x: [f32], gamma: [f32], rows: u32, n: u32, w_rows: u32, eps: f32) -> Vec<f32> {
+    let y: Vec<f32> = []
+    for r in 0..rows.to_u64() {
+        let ss = 0.0
+        for i in 0..n.to_u64() {
+            let v = x[r * n.to_u64() + i]
+            ss += v * v
+        }
+        let inv = 1.0 / std.f32.sqrt(ss / n.to_f32() + eps)
+        let wr = r % w_rows.to_u64()
+        for i in 0..n.to_u64() {
+            y.push(x[r * n.to_u64() + i] * inv * gamma[wr * n.to_u64() + i])
+        }
+    }
+    y
+}
+
+priv fn host_l2_heads(x: [f32], n: u32, n_heads: u32, n_tokens: u32, stride_head: u32, stride_token: u32, src_off: u32, eps: f32) -> Vec<f32> {
+    let y: Vec<f32> = []
+    for t in 0..n_tokens.to_u64() {
+        for h in 0..n_heads.to_u64() {
+            let base = src_off.to_u64() + t * stride_token.to_u64() + h * stride_head.to_u64()
+            let ss = 0.0
+            for i in 0..n.to_u64() {
+                let v = x[base + i]
+                ss += v * v
+            }
+            let inv = 1.0 / std.f32.sqrt(ss + eps)
+            for i in 0..n.to_u64() {
+                y.push(x[base + i] * inv)
+            }
+        }
+    }
+    y
+}
+
+priv fn host_conv1d(sx: [f32], w: [f32], conv_dim: u32, tokens: u32) -> Vec<f32> {
+    let cols = tokens + 3
+    let y: Vec<f32> = []
+    for t in 0..tokens.to_u64() {
+        for c in 0..conv_dim.to_u64() {
+            let acc = 0.0
+            for k in 0..4 {
+                acc += w[c * 4 + k] * sx[c * cols.to_u64() + t + k]
+            }
+            y.push(acc)
+        }
+    }
+    y
+}
+
+priv fn host_delta_net(q: [f32], k: [f32], v: [f32], g: [f32], beta: [f32], move state_in: Vec<f32>, s_dim: u32, h_k: u32, h_v: u32, conv_dim: u32, v_off: u32) -> (Vec<f32>, Vec<f32>) {
+    let state = move state_in
+    let out = zeros_f32(h_v.to_u64() * s_dim.to_u64())
+    let scale = 1.0 / std.f32.sqrt(s_dim.to_f32())
+    for hv in 0..h_v.to_u64() {
+        let hk = hv % h_k.to_u64()
+        let decay = std.f32.exp(g[hv])
+        let b = beta[hv]
+        for row in 0..s_dim.to_u64() {
+            let sbase = (hv * s_dim.to_u64() + row) * s_dim.to_u64()
+            for i in 0..s_dim.to_u64() {
+                state[sbase + i] = state[sbase + i] * decay
+            }
+            let kv = 0.0
+            for i in 0..s_dim.to_u64() {
+                kv += state[sbase + i] * k[hk * s_dim.to_u64() + i]
+            }
+            let delta = (v[v_off.to_u64() + hv * s_dim.to_u64() + row] - kv) * b
+            for i in 0..s_dim.to_u64() {
+                state[sbase + i] = state[sbase + i] + k[hk * s_dim.to_u64() + i] * delta
+            }
+            let acc = 0.0
+            for i in 0..s_dim.to_u64() {
+                acc += state[sbase + i] * q[hk * s_dim.to_u64() + i]
+            }
+            out[hv * s_dim.to_u64() + row] = acc * scale
+        }
+        let _ = conv_dim
+    }
+    (out, move state)
+}
+
+priv fn host_softmax(x: [f32], cols: u32) -> Vec<f32> {
+    let m = x[0]
+    for i in 1..cols.to_u64() {
+        if x[i] > m {
+            m = x[i]
+        }
+    }
+    let y: Vec<f32> = []
+    let sum = 0.0
+    for i in 0..cols.to_u64() {
+        let e = std.f32.exp(x[i] - m)
+        y.push(e)
+        sum += e
+    }
+    for i in 0..cols.to_u64() {
+        y[i] = y[i] / sum
+    }
+    y
+}
+
+priv fn host_topk(probs: [f32], cols: u32, k: u32, floor: f32, scale: f32) -> (Vec<u32>, Vec<f32>) {
+    let ids: Vec<u32> = []
+    let ws: Vec<f32> = []
+    for _ in 0..k.to_u64() {
+        let best_i = 0
+        let best_v = std.f32.NEG_INFINITY
+        for i in 0..cols.to_u64() {
+            let taken = false
+            for prev in ids {
+                if prev == i.to_u32() {
+                    taken = true
+                }
+            }
+            if !taken {
+                if probs[i] > best_v || (probs[i] == best_v && i.to_u32() < best_i) {
+                    best_v = probs[i]
+                    best_i = i.to_u32()
+                }
+            }
+        }
+        ids.push(best_i)
+        ws.push(best_v)
+    }
+    let sum = 0.0
+    for w in ws {
+        sum += w
+    }
+    let denom = std.f32.max(sum, floor)
+    for i in 0..k.to_u64() {
+        ws[i] = ws[i] / denom * scale
+    }
+    (move ids, move ws)
+}
+
+priv fn host_hc_mix_ref(x: [f32], gamma: [f32], down: [f32], up: [f32], n_embd: u32, hc: u32, hc_lo: u32, eps: f32) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let hc_dim = n_embd * hc
+    let xn = host_rms_rows(x, gamma, hc, n_embd, hc, eps)
+    let lo_inject = host_matvec(down, xn, hc_lo + hc, hc_dim)
+    for v in mut lo_inject {
+        v = v * HC_INV
+    }
+    let lo: Vec<f32> = []
+    let inject: Vec<f32> = []
+    for i in 0..hc_lo.to_u64() {
+        lo.push(host_silu(lo_inject[i]))
+    }
+    for i in 0..hc.to_u64() {
+        inject.push(lo_inject[hc_lo.to_u64() + i])
+    }
+    let gate = host_matvec(up, lo, hc_dim, hc_lo)
+    let mixed: Vec<f32> = []
+    for i in 0..n_embd.to_u64() {
+        let acc = 0.0
+        for s in 0..hc.to_u64() {
+            let idx = s * n_embd.to_u64() + i
+            acc += xn[idx] * host_sigmoid(gate[idx])
+        }
+        mixed.push(acc * HC_INV)
+    }
+    (move mixed, move inject, move xn)
+}
+
+priv fn host_hc_combine_ref(residual: [f32], block_out: [f32], inject: [f32], n_embd: u32, hc: u32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for s in 0..hc.to_u64() {
+        let w = 2.0 * host_sigmoid(inject[s])
+        for i in 0..n_embd.to_u64() {
+            out.push(residual[s * n_embd.to_u64() + i] + block_out[i] * w)
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+priv struct HostTinyWeights {
+    hc_attn_norm: Vec<f32>
+    hc_attn_down: Vec<f32>
+    hc_attn_up: Vec<f32>
+    attn_qkv: Vec<f32>
+    ssm_conv: Vec<f32>
+    ssm_dt: Vec<f32>
+    ssm_a: Vec<f32>
+    ssm_ba: Vec<f32>
+    ssm_norm: Vec<f32>
+    ssm_out: Vec<f32>
+    hc_ffn_norm: Vec<f32>
+    hc_ffn_down: Vec<f32>
+    hc_ffn_up: Vec<f32>
+    ffn_gate_inp: Vec<f32>
+    ffn_gate_inp_shexp: Vec<f32>
+    ffn_gate_shexp: Vec<f32>
+    ffn_up_shexp: Vec<f32>
+    ffn_down_shexp: Vec<f32>
+    gate_exps: Vec<f32>
+    up_exps: Vec<f32>
+    down_exps: Vec<f32>
+}
+
+priv fn host_layer_ref(embd: [f32], w: HostTinyWeights, eps: f32) -> HostLayerTrace {
+    let n_embd: u32 = 8
+    let hc: u32 = 4
+    let hc_lo: u32 = 4
+    let s_dim: u32 = 4
+    let h_k: u32 = 2
+    let h_v: u32 = 4
+    let inner: u32 = 16
+    let conv_dim: u32 = 32
+    let n_expert: u32 = 8
+    let n_used: u32 = 2
+    let n_ff: u32 = 4
+    let hc_res: Vec<f32> = []
+    for _ in 0..hc {
+        for v in embd {
+            hc_res.push(v)
+        }
+    }
+    let mix_a = host_hc_mix_ref(hc_res, w.hc_attn_norm, w.hc_attn_down, w.hc_attn_up, n_embd, hc, hc_lo, eps)
+    let mixed = mix_a.0
+    let inject_a = mix_a.1
+    let qkvz = host_matvec(w.attn_qkv, mixed, 48, n_embd)
+    let ba = host_matvec(w.ssm_ba, mixed, 8, n_embd)
+    let beta: Vec<f32> = []
+    let alpha: Vec<f32> = []
+    for i in 0..4 {
+        beta.push(host_sigmoid(ba[i]))
+        alpha.push(ba[4 + i])
+    }
+    let g: Vec<f32> = []
+    for i in 0..4 {
+        g.push(host_softplus(alpha[i] + w.ssm_dt[i]) * w.ssm_a[i])
+    }
+    let hist = zeros_f32(3 * conv_dim.to_u64())
+    let qkv: Vec<f32> = []
+    for i in 0..conv_dim.to_u64() {
+        qkv.push(qkvz[i])
+    }
+    let sx = conv_assemble_host(hist, qkv, conv_dim, 3, 1)
+    let conv_raw = host_conv1d(sx, w.ssm_conv, conv_dim, 1)
+    let conv_out: Vec<f32> = []
+    for v in conv_raw {
+        conv_out.push(host_silu(v))
+    }
+    let q = host_l2_heads(conv_out, s_dim, h_k, 1, s_dim, conv_dim, 0, eps)
+    let k = host_l2_heads(conv_out, s_dim, h_k, 1, s_dim, conv_dim, h_k * s_dim, eps)
+    let state = zeros_f32(h_v.to_u64() * s_dim.to_u64() * s_dim.to_u64())
+    let rec = host_delta_net(q, k, conv_out, g, beta, move state, s_dim, h_k, h_v, conv_dim, 16)
+    let core = rec.0
+    let normed = host_rms_rows(core, w.ssm_norm, h_v, s_dim, 1, eps)
+    let gated: Vec<f32> = []
+    for i in 0..inner.to_u64() {
+        gated.push(normed[i] * host_sigmoid(qkvz[conv_dim.to_u64() + i]))
+    }
+    let attn_out = host_matvec(w.ssm_out, gated, n_embd, inner)
+    let hc_next = host_hc_combine_ref(hc_res, attn_out, inject_a, n_embd, hc)
+    let mix_f = host_hc_mix_ref(hc_next, w.hc_ffn_norm, w.hc_ffn_down, w.hc_ffn_up, n_embd, hc, hc_lo, eps)
+    let mixed_f = mix_f.0
+    let inject_f = mix_f.1
+    let logits = host_matvec(w.ffn_gate_inp, mixed_f, n_expert, n_embd)
+    let probs = host_softmax(logits, n_expert)
+    let top = host_topk(probs, n_expert, n_used, TOPK_NORM_FLOOR, 1.0)
+    let ids = top.0
+    let moe_w = top.1
+    let slots: Vec<f32> = []
+    for s in 0..n_used.to_u64() {
+        let id = ids[s]
+        let gate_w: Vec<f32> = []
+        let up_w: Vec<f32> = []
+        let down_w: Vec<f32> = []
+        let base_gu = id.to_u64() * n_ff.to_u64() * n_embd.to_u64()
+        let base_d = id.to_u64() * n_embd.to_u64() * n_ff.to_u64()
+        for i in 0..(n_ff.to_u64() * n_embd.to_u64()) {
+            gate_w.push(w.gate_exps[base_gu + i])
+            up_w.push(w.up_exps[base_gu + i])
+        }
+        for i in 0..(n_embd.to_u64() * n_ff.to_u64()) {
+            down_w.push(w.down_exps[base_d + i])
+        }
+        let gate = host_matvec(gate_w, mixed_f, n_ff, n_embd)
+        let up = host_matvec(up_w, mixed_f, n_ff, n_embd)
+        let act: Vec<f32> = []
+        for i in 0..n_ff.to_u64() {
+            act.push(host_silu(gate[i]) * up[i])
+        }
+        let down = host_matvec(down_w, act, n_embd, n_ff)
+        for v in down {
+            slots.push(v)
+        }
+    }
+    let moe_out: Vec<f32> = []
+    for i in 0..n_embd.to_u64() {
+        let acc = 0.0
+        for s in 0..n_used.to_u64() {
+            acc += moe_w[s] * slots[s * n_embd.to_u64() + i]
+        }
+        moe_out.push(acc)
+    }
+    let shexp_gate = host_matvec(w.ffn_gate_inp_shexp, mixed_f, 1, n_embd)
+    let sg = host_matvec(w.ffn_gate_shexp, mixed_f, n_ff, n_embd)
+    let su = host_matvec(w.ffn_up_shexp, mixed_f, n_ff, n_embd)
+    let sa: Vec<f32> = []
+    for i in 0..n_ff.to_u64() {
+        sa.push(host_silu(sg[i]) * su[i])
+    }
+    let shared = host_matvec(w.ffn_down_shexp, sa, n_embd, n_ff)
+    let block_out: Vec<f32> = []
+    let gs = host_sigmoid(shexp_gate[0])
+    for i in 0..n_embd.to_u64() {
+        block_out.push(moe_out[i] + shared[i] * gs)
+    }
+    let l_last = host_hc_combine_ref(hc_next, block_out, inject_f, n_embd, hc)
+    HostLayerTrace {
+        hc_mixed: mixed,
+        conv_out: conv_out,
+        core: core,
+        gated_norm: gated,
+        block_out: block_out,
+        moe_ids: ids,
+        moe_w: moe_w,
+        moe_out: moe_out,
+        l_last: l_last,
+    }
+}
+
+priv fn load_layer_kernels(session: Session) -> LayerKernels needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    let module = load_ptx(session, emit_module()) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    LayerKernels {
+        module: module,
+        q6k_dequant_row: module_function(session, module, KERNEL_Q6K_DEQUANT_ROW_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        q4k_matvec: module_function(session, module, KERNEL_Q4K_F32_MATVEC) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        q6k_matvec: module_function(session, module, KERNEL_Q6K_F32_MATVEC) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        bf16_matvec: module_function(session, module, KERNEL_BF16_F32_MATVEC) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        f32_matvec: module_function(session, module, KERNEL_F32_F32_MATVEC) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        rms_norm: module_function(session, module, KERNEL_RMS_NORM_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        rms_norm_bcast: module_function(session, module, KERNEL_RMS_NORM_BCAST_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        silu: module_function(session, module, KERNEL_SILU_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        sigmoid: module_function(session, module, KERNEL_SIGMOID_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        scale: module_function(session, module, KERNEL_SCALE_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        hc_mix: module_function(session, module, KERNEL_HC_MIX_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        hc_combine: module_function(session, module, KERNEL_HC_COMBINE_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        conv1d: module_function(session, module, KERNEL_SSM_CONV1D_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        l2_norm: module_function(session, module, KERNEL_L2_NORM_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        alpha_gate: module_function(session, module, KERNEL_SSM_ALPHA_GATE_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        delta_net: module_function(session, module, KERNEL_GATED_DELTA_NET_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        mul_row: module_function(session, module, KERNEL_MUL_ROW_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        copy_strided: module_function(session, module, KERNEL_COPY_STRIDED_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        softmax: module_function(session, module, KERNEL_SOFTMAX_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        topk_norm: module_function(session, module, KERNEL_TOPK_NORM_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        swiglu: module_function(session, module, KERNEL_SWIGLU_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        moe_weighted_sum: module_function(session, module, KERNEL_MOE_WEIGHTED_SUM_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        shared_gate_add: module_function(session, module, KERNEL_SHARED_GATE_ADD_F32) catch {
+            e => fail map_cuda_fwd(e)
+        },
+    }
+}
+
+priv fn layer0_resident_bytes_of(weights: Qwen4Weights) -> u64 {
+    let n = 0
+    if weights.layers.len() == 0 {
+        return 0
+    }
+    for t in weights.layers[0].resident {
+        n = n + t.meta.byte_len
+    }
+    n
+}
+
+priv fn load_layer0_weights(session: Session, path: str, cfg: Qwen4ExpConfig) -> Qwen4Weights needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    let header = read_gguf_header(path) catch {
+        e => fail map_load_fwd(e)
+    }
+    let weights = plan_qwen4_weights(header, cfg) catch {
+        e => fail map_weights_fwd(e)
+    }
+    if weights.layers.len() == 0 {
+        fail .LayerOutOfRange
+    }
+    let info = mem_info(session) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    let vocab = weights.token_embd.meta.dims[1]
+    if vocab == 0 || vocab > 4294967295 {
+        fail .BadLaunchArg { step: 0 }
+    }
+    let params = StateParams {
+        n_seqs: 1,
+        max_ctx: 4096,
+        max_tokens: 1,
+        n_logit_rows: 1,
+        vocab_size: vocab.to_u32(),
+    }
+    let st = plan_qwen4_state(cfg, params) catch {
+        e => fail map_state_fwd(e)
+    }
+    let layer0_state = st.seq_layers[0].conv.bytes + st.seq_layers[0].ssm.bytes
+    let needed = layer0_resident_bytes_of(weights) + weights.stage.bytes + layer0_state + st.scratch_bytes + FORWARD_BUDGET_MARGIN
+    if info.free_bytes < needed {
+        fail .Weights { source: WeightsError.Budget { needed: needed, free_bytes: info.free_bytes } }
+    }
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { .. } => fail .Io
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer free_qwen4_weights(session, mut weights)
+    for ti in 0..weights.layers[0].resident.len() {
+        let nbytes = weights.layers[0].resident[ti].meta.byte_len
+        let bytes = read_tensor_slice_from_fd(fd, weights.header, weights.layers[0].resident[ti].meta, 0, nbytes) catch {
+            e => fail map_load_fwd(e)
+        }
+        let dptr = mem_alloc(session, nbytes) catch {
+            e => fail map_cuda_fwd(e)
+        }
+        weights.layers[0].resident[ti].dptr = dptr
+        memcpy_htod(session, dptr, bytes) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    }
+    let stage_ptr = mem_alloc(session, weights.stage.bytes) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    weights.stage.dptr = stage_ptr
+    memset_zero(session, stage_ptr, weights.stage.bytes) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    let host: Vec<u8> = []
+    for _ in 0..weights.stage.bytes {
+        host.push(0)
+    }
+    weights.stage.host = move host
+    weights.stage.valid = false
+    weights
+}
+
+priv fn scratch_id_of(buf: u32) -> Option<ScratchId> {
+    if buf == BUF_HC_RES {
+        return .Some(.HcRes)
+    }
+    if buf == BUF_HC_NEXT {
+        return .Some(.HcNext)
+    }
+    if buf == BUF_HC_NORM {
+        return .Some(.HcNorm)
+    }
+    if buf == BUF_HC_LO_INJECT {
+        return .Some(.HcLoInject)
+    }
+    if buf == BUF_HC_LO_ACT {
+        return .Some(.HcLoAct)
+    }
+    if buf == BUF_HC_GATE {
+        return .Some(.HcGate)
+    }
+    if buf == BUF_HC_MIXED {
+        return .Some(.HcMixed)
+    }
+    if buf == BUF_HC_INJECT_W {
+        return .Some(.HcInjectW)
+    }
+    if buf == BUF_BLOCK_OUT {
+        return .Some(.BlockOut)
+    }
+    if buf == BUF_GDN_QKVZ {
+        return .Some(.GdnQkvz)
+    }
+    if buf == BUF_GDN_BA {
+        return .Some(.GdnBa)
+    }
+    if buf == BUF_GDN_CONV_IN {
+        return .Some(.GdnConvIn)
+    }
+    if buf == BUF_GDN_CONV_OUT {
+        return .Some(.GdnConvOut)
+    }
+    if buf == BUF_GDN_Q {
+        return .Some(.GdnQ)
+    }
+    if buf == BUF_GDN_K {
+        return .Some(.GdnK)
+    }
+    if buf == BUF_GDN_CORE {
+        return .Some(.GdnCore)
+    }
+    if buf == BUF_GDN_Z {
+        return .Some(.GdnZ)
+    }
+    if buf == BUF_GDN_NORMED {
+        return .Some(.GdnNormed)
+    }
+    if buf == BUF_MOE_LOGITS {
+        return .Some(.MoeLogits)
+    }
+    if buf == BUF_MOE_PROBS {
+        return .Some(.MoeProbs)
+    }
+    if buf == BUF_MOE_IDS {
+        return .Some(.MoeIds)
+    }
+    if buf == BUF_MOE_W {
+        return .Some(.MoeW)
+    }
+    if buf == BUF_MOE_SHEXP_GATE {
+        return .Some(.MoeShexpGate)
+    }
+    if buf == BUF_MOE_EXP_GATE {
+        return .Some(.MoeExpGate)
+    }
+    if buf == BUF_MOE_EXP_UP {
+        return .Some(.MoeExpUp)
+    }
+    if buf == BUF_MOE_EXP_ACT {
+        return .Some(.MoeExpAct)
+    }
+    if buf == BUF_MOE_EXP_DOWN {
+        return .Some(.MoeExpDown)
+    }
+    if buf == BUF_MOE_SLOTS {
+        return .Some(.MoeSlots)
+    }
+    if buf == BUF_MOE_SHARED {
+        return .Some(.MoeShared)
+    }
+    if buf == BUF_MOE_OUT {
+        return .Some(.MoeOut)
+    }
+    if buf == BUF_EMBD {
+        return .Some(.Embd)
+    }
+    .None
+}
+
+priv fn weight_suffix_of(buf: u32) -> str {
+    if buf == BUF_W_HC_ATTN_NORM {
+        return "hc_attn_norm.weight"
+    }
+    if buf == BUF_W_HC_ATTN_DOWN {
+        return "hc_attn_down_inject.weight"
+    }
+    if buf == BUF_W_HC_ATTN_UP {
+        return "hc_attn_up.weight"
+    }
+    if buf == BUF_W_ATTN_QKV {
+        return "attn_qkv_gate.weight"
+    }
+    if buf == BUF_W_SSM_CONV {
+        return "ssm_conv1d.weight"
+    }
+    if buf == BUF_W_SSM_DT {
+        return "ssm_dt.bias"
+    }
+    if buf == BUF_W_SSM_A {
+        return "ssm_a"
+    }
+    if buf == BUF_W_SSM_BA {
+        return "ssm_beta_alpha.weight"
+    }
+    if buf == BUF_W_SSM_NORM {
+        return "ssm_norm.weight"
+    }
+    if buf == BUF_W_SSM_OUT {
+        return "ssm_out.weight"
+    }
+    if buf == BUF_W_HC_FFN_NORM {
+        return "hc_ffn_norm.weight"
+    }
+    if buf == BUF_W_HC_FFN_DOWN {
+        return "hc_ffn_down_inject.weight"
+    }
+    if buf == BUF_W_HC_FFN_UP {
+        return "hc_ffn_up.weight"
+    }
+    if buf == BUF_W_FFN_GATE_INP {
+        return "ffn_gate_inp.weight"
+    }
+    if buf == BUF_W_FFN_GATE_INP_SHEXP {
+        return "ffn_gate_inp_shexp.weight"
+    }
+    if buf == BUF_W_FFN_GATE_SHEXP {
+        return "ffn_gate_shexp.weight"
+    }
+    if buf == BUF_W_FFN_UP_SHEXP {
+        return "ffn_up_shexp.weight"
+    }
+    if buf == BUF_W_FFN_DOWN_SHEXP {
+        return "ffn_down_shexp.weight"
+    }
+    ""
+}
+
+priv fn resolve_ptr(state: Qwen4State, weights: Qwen4Weights, layer: u32, buf: u32, slot: u32, off: u32) -> u64 fails { ForwardError } {
+    let base = 0
+    let .Some(sid) = scratch_id_of(buf) else {
+        if buf == BUF_STATE_CONV {
+            base = state_region_ptr(state, 0, layer, 0) catch {
+                e => fail map_state_fwd(e)
+            }
+        } else if buf == BUF_STATE_SSM {
+            base = state_region_ptr(state, 0, layer, 1) catch {
+                e => fail map_state_fwd(e)
+            }
+        } else if is_stage_buf(buf) {
+            if weights.stage.dptr == 0 {
+                fail .StageMismatch
+            }
+            let part = if buf == BUF_STAGE_GATE {
+                0
+            } else if buf == BUF_STAGE_UP {
+                1
+            } else {
+                2
+            }
+            base = weights.stage.dptr + expert_slot_offset(weights.stage, part, slot)
+        } else if is_weight_buf(buf) {
+            let suffix = weight_suffix_of(buf)
+            let t = layer_weight(weights, layer, suffix)?
+            if t.dptr == 0 {
+                fail .MissingWeight { suffix: suffix.clone() }
+            }
+            base = t.dptr
+        } else {
+            fail .BadLaunchArg { step: 0 }
+        }
+        return base + off.to_u64()
+    }
+    scratch_ptr(state, sid) + off.to_u64()
+}
+
+priv fn launch_matvec_kind(session: Session, k: LayerKernels, kind: MatvecKind, d_w: u64, d_x: u64, d_y: u64, rows: u32, cols: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    if kind is .Q4K {
+        launch_q4k_f32_matvec(session, k.q4k_matvec, d_w, d_x, d_y, rows, cols) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if kind is .Q6K {
+        launch_q6k_f32_matvec(session, k.q6k_matvec, d_w, d_x, d_y, rows, cols) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if kind is .Bf16 {
+        launch_bf16_f32_matvec(session, k.bf16_matvec, d_w, d_x, d_y, rows, cols) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else {
+        launch_f32_f32_matvec(session, k.f32_matvec, d_w, d_x, d_y, rows, cols) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    }
+}
+
+priv fn host_conv_assemble_device(session: Session, state: Qwen4State, layer: u32, conv_dim: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    let hist_bytes = 3 * conv_dim.to_u64() * FWD_F32_BYTES
+    let qkv_bytes = tokens.to_u64() * conv_dim.to_u64() * FWD_F32_BYTES
+    let conv_ptr = state_region_ptr(state, 0, layer, 0) catch {
+        e => fail map_state_fwd(e)
+    }
+    let hist_raw = memcpy_dtoh(session, hist_bytes, conv_ptr) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    let qkv_ptr = scratch_ptr(state, .GdnQkvz)
+    let qkv_raw = memcpy_dtoh(session, qkv_bytes, qkv_ptr) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    let hist = decode_f32_le(hist_raw) catch {
+        CpuError.BadLength => fail .Io
+    }
+    let qkv = decode_f32_le(qkv_raw) catch {
+        CpuError.BadLength => fail .Io
+    }
+    let sx = conv_assemble_host(hist, qkv, conv_dim, 3, tokens)
+    memcpy_htod(session, scratch_ptr(state, .GdnConvIn), encode_f32_le(sx)) catch {
+        e => fail map_cuda_fwd(e)
+    }
+}
+
+priv fn host_conv_store_device(session: Session, state: Qwen4State, layer: u32, conv_dim: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    let sx_bytes = (3 + tokens).to_u64() * conv_dim.to_u64() * FWD_F32_BYTES
+    let sx_raw = memcpy_dtoh(session, sx_bytes, scratch_ptr(state, .GdnConvIn)) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    let sx = decode_f32_le(sx_raw) catch {
+        CpuError.BadLength => fail .Io
+    }
+    let hist = conv_store_host(sx, conv_dim, 3, tokens)
+    let conv_ptr = state_region_ptr(state, 0, layer, 0) catch {
+        e => fail map_state_fwd(e)
+    }
+    memcpy_htod(session, conv_ptr, encode_f32_le(hist)) catch {
+        e => fail map_cuda_fwd(e)
+    }
+}
+
+priv fn layer0_hc_init(session: Session, k: LayerKernels, weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, token: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    let n_embd = 2048
+    if weights.token_embd.meta.dims[0] != n_embd.to_u64() {
+        fail .BadLaunchArg { step: 0 }
+    }
+    if token.to_u64() >= weights.token_embd.meta.dims[1] {
+        fail .BadLaunchArg { step: 0 }
+    }
+    let row_bytes = (n_embd.to_u64() / FWD_Q6_K_BLOCK) * FWD_Q6_K_BLOCK_BYTES
+    let d_row = 0
+    let owned = false
+    if weights.token_embd.dptr != 0 {
+        d_row = weights.token_embd.dptr + token.to_u64() * row_bytes
+    } else {
+        let bytes = read_tensor_slice_from_fd(fd, weights.header, weights.token_embd.meta, token.to_u64() * row_bytes, row_bytes) catch {
+            e => fail map_load_fwd(e)
+        }
+        d_row = mem_alloc(session, row_bytes) catch {
+            e => fail map_cuda_fwd(e)
+        }
+        owned = true
+        memcpy_htod(session, d_row, bytes) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    }
+    launch_q6k_dequant_row_f32(session, k.q6k_dequant_row, d_row, scratch_ptr(state, .Embd), n_embd) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    if owned {
+        mem_free(session, d_row) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    }
+    let hc = scratch_ptr(state, .HcRes)
+    let embd = scratch_ptr(state, .Embd)
+    for s in 0..4 {
+        memcpy_dtod(session, hc + s * n_embd.to_u64() * FWD_F32_BYTES, embd, n_embd.to_u64() * FWD_F32_BYTES) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    }
+    let _ = state
+}
+
+priv fn execute_step(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, layer: u32, step: ForwardStep, step_i: u32, move ids_in: Vec<u32>) -> Vec<u32> needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    let ids = move ids_in
+    if step.op is .Matvec {
+        let dw = resolve_ptr(state, weights, layer, step.src_a, step.slot, step.off_a)?
+        let dx = resolve_ptr(state, weights, layer, step.src_b, 0, step.off_b)?
+        let dy = resolve_ptr(state, weights, layer, step.dst, 0, step.off_dst)?
+        launch_matvec_kind(session, k, step.kind, dw, dx, dy, step.rows, step.cols)?
+    } else if step.op is .RmsNormBcast {
+        let dx = resolve_ptr(state, weights, layer, step.src_a, 0, step.off_a)?
+        let dw = resolve_ptr(state, weights, layer, step.src_b, 0, step.off_b)?
+        let dy = resolve_ptr(state, weights, layer, step.dst, 0, step.off_dst)?
+        launch_rms_norm_bcast_f32(session, k.rms_norm_bcast, dx, dw, dy, step.rows, step.n, step.w_rows, cfg.rms_epsilon) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .RmsNorm {
+        let dx = resolve_ptr(state, weights, layer, step.src_a, 0, step.off_a)?
+        let dw = resolve_ptr(state, weights, layer, step.src_b, 0, step.off_b)?
+        let dy = resolve_ptr(state, weights, layer, step.dst, 0, step.off_dst)?
+        launch_rms_norm_f32(session, k.rms_norm, dx, dw, dy, step.rows, step.n, cfg.rms_epsilon) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .Silu {
+        let dx = resolve_ptr(state, weights, layer, step.src_a, 0, step.off_a)?
+        let dy = resolve_ptr(state, weights, layer, step.dst, 0, step.off_dst)?
+        launch_silu_f32(session, k.silu, dx, dy, step.n) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .Sigmoid {
+        let dx = resolve_ptr(state, weights, layer, step.src_a, 0, step.off_a)?
+        let dy = resolve_ptr(state, weights, layer, step.dst, 0, step.off_dst)?
+        launch_sigmoid_f32(session, k.sigmoid, dx, dy, step.n) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .Scale {
+        let dx = resolve_ptr(state, weights, layer, step.src_a, 0, step.off_a)?
+        let dy = resolve_ptr(state, weights, layer, step.dst, 0, step.off_dst)?
+        launch_scale_f32(session, k.scale, dx, dy, step.n, step.scale) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .CopyDtod {
+        let dx = resolve_ptr(state, weights, layer, step.src_a, 0, step.off_a)?
+        let dy = resolve_ptr(state, weights, layer, step.dst, 0, step.off_dst)?
+        memcpy_dtod(session, dy, dx, step.n.to_u64() * FWD_F32_BYTES) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .HcMix {
+        let xn = resolve_ptr(state, weights, layer, step.src_a, 0, 0)?
+        let sig = resolve_ptr(state, weights, layer, step.src_b, 0, 0)?
+        let mixed = resolve_ptr(state, weights, layer, step.dst, 0, 0)?
+        launch_hc_mix_f32(session, k.hc_mix, xn, sig, mixed, step.n, step.cols) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .HcCombine {
+        let residual = resolve_ptr(state, weights, layer, step.src_a, 0, 0)?
+        let block = resolve_ptr(state, weights, layer, step.src_b, 0, 0)?
+        let sig = scratch_ptr(state, .HcInjectW)
+        let out = resolve_ptr(state, weights, layer, step.dst, 0, 0)?
+        launch_hc_combine_f32(session, k.hc_combine, residual, block, sig, out, step.n, step.cols) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .AlphaGate {
+        let alpha = resolve_ptr(state, weights, layer, step.src_a, 0, step.off_a)?
+        let dt = resolve_ptr(state, weights, layer, step.src_b, 0, 0)?
+        let a = layer_weight(weights, layer, "ssm_a")?
+        let out = resolve_ptr(state, weights, layer, step.dst, 0, 0)?
+        launch_ssm_alpha_gate_f32(session, k.alpha_gate, alpha, dt, a.dptr, out, step.rows, step.n) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .HostConvAssemble {
+        host_conv_assemble_device(session, state, layer, step.conv_dim, step.n)?
+    } else if step.op is .Conv1d {
+        let sx = resolve_ptr(state, weights, layer, step.src_a, 0, 0)?
+        let c = resolve_ptr(state, weights, layer, step.src_b, 0, 0)?
+        let y = resolve_ptr(state, weights, layer, step.dst, 0, 0)?
+        launch_ssm_conv1d_f32(session, k.conv1d, sx, c, y, step.conv_dim, step.d_conv, step.n) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .HostConvStore {
+        host_conv_store_device(session, state, layer, step.conv_dim, step.n)?
+    } else if step.op is .L2Norm {
+        let dx = resolve_ptr(state, weights, layer, step.src_a, 0, step.off_a)?
+        let dy = resolve_ptr(state, weights, layer, step.dst, 0, 0)?
+        if dx % 16 != 0 || dy % 16 != 0 {
+            fail .BadLaunchArg { step: step_i }
+        }
+        launch_l2_norm_f32(session, k.l2_norm, dx, dy, step.n, step.h_k, step.rows, step.stride_v_head, step.stride_v_token, cfg.rms_epsilon) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .DeltaNet {
+        let q = scratch_ptr(state, .GdnQ)
+        let kk = scratch_ptr(state, .GdnK)
+        let v = scratch_ptr(state, .GdnConvOut) + step.off_a.to_u64()
+        let g = scratch_ptr(state, .GdnNormed)
+        let beta = scratch_ptr(state, .GdnBa)
+        let st = state_region_ptr(state, 0, layer, 1) catch {
+            e => fail map_state_fwd(e)
+        }
+        let out = scratch_ptr(state, .GdnCore)
+        launch_gated_delta_net_f32(session, k.delta_net, q, kk, v, g, beta, st, out, st, step.s_dim, step.h_k, step.h_v, step.n, 1, step.stride_v_head, step.stride_v_token, step.stride_v_seq, step.stride_beta_head, step.stride_beta_token, step.stride_beta_seq) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .CopyStrided {
+        let src = resolve_ptr(state, weights, layer, step.src_a, 0, 0)?
+        let dst = resolve_ptr(state, weights, layer, step.dst, 0, 0)?
+        launch_copy_strided_f32(session, k.copy_strided, src, dst, step.d0, step.d1, step.d2, step.s1, step.s2, step.src_offset) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .MulRow {
+        let x = resolve_ptr(state, weights, layer, step.src_a, 0, 0)?
+        let w = resolve_ptr(state, weights, layer, step.src_b, 0, 0)?
+        let y = resolve_ptr(state, weights, layer, step.dst, 0, 0)?
+        launch_mul_row_f32(session, k.mul_row, x, w, y, step.rows, step.n) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .Softmax {
+        let x = resolve_ptr(state, weights, layer, step.src_a, 0, 0)?
+        let y = resolve_ptr(state, weights, layer, step.dst, 0, 0)?
+        launch_softmax_f32(session, k.softmax, x, y, step.rows, step.cols) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .TopkNorm {
+        let p = resolve_ptr(state, weights, layer, step.src_a, 0, 0)?
+        let ids_ptr = resolve_ptr(state, weights, layer, step.src_b, 0, 0)?
+        let w = resolve_ptr(state, weights, layer, step.dst, 0, 0)?
+        launch_topk_norm_f32(session, k.topk_norm, p, ids_ptr, w, step.rows, step.cols, step.k, step.norm_floor, step.scale) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .HostReadIds {
+        let raw = memcpy_dtoh(session, step.n.to_u64() * FWD_I32_BYTES, scratch_ptr(state, .MoeIds)) catch {
+            e => fail map_cuda_fwd(e)
+        }
+        ids = decode_expert_ids(raw, cfg.expert_count)?
+    } else if step.op is .StageExperts {
+        if ids.len() != step.n.to_u64() {
+            fail .StageMismatch
+        }
+        stage_layer_experts(session, mut weights, fd, layer, ids) catch {
+            e => fail map_weights_fwd(e)
+        }
+        if !weights.stage.valid || weights.stage.staged_layer != layer {
+            fail .StageMismatch
+        }
+    } else if step.op is .Swiglu {
+        let gate = scratch_ptr(state, .MoeExpGate)
+        let up = scratch_ptr(state, .MoeExpUp)
+        let y = scratch_ptr(state, .MoeExpAct)
+        launch_swiglu_f32(session, k.swiglu, gate, up, y, step.n) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .MoeWeightedSum {
+        launch_moe_weighted_sum_f32(session, k.moe_weighted_sum, scratch_ptr(state, .MoeSlots), scratch_ptr(state, .MoeW), scratch_ptr(state, .MoeOut), step.rows, step.k, step.n) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .SharedGateAdd {
+        launch_shared_gate_add_f32(session, k.shared_gate_add, scratch_ptr(state, .MoeOut), scratch_ptr(state, .MoeShared), scratch_ptr(state, .MoeShexpGate), scratch_ptr(state, .BlockOut), step.rows, step.n) catch {
+            e => fail map_cuda_fwd(e)
+        }
+    } else if step.op is .DequantRow {
+        fail .BadLaunchArg { step: step_i }
+    }
+    move ids
+}
+
+priv fn run_hc_mix(session: Session, k: LayerKernels, state: Qwen4State, x: u64, norm_w: u64, down_inject_w: u64, up_w: u64, tokens: u32, eps: f32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    if tokens != 1 {
+        fail .UnsupportedTokens { tokens: tokens }
+    }
+    launch_rms_norm_bcast_f32(session, k.rms_norm_bcast, x, norm_w, scratch_ptr(state, .HcNorm), tokens * 4, 2048, 4, eps) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_bf16_f32_matvec(session, k.bf16_matvec, down_inject_w, scratch_ptr(state, .HcNorm), scratch_ptr(state, .HcLoInject), 260, 8192) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_scale_f32(session, k.scale, scratch_ptr(state, .HcLoInject), scratch_ptr(state, .HcLoInject), 260, HC_INV) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    memcpy_dtod(session, scratch_ptr(state, .HcLoAct), scratch_ptr(state, .HcLoInject), 1024) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    memcpy_dtod(session, scratch_ptr(state, .HcInjectW), scratch_ptr(state, .HcLoInject) + 1024, 16) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_silu_f32(session, k.silu, scratch_ptr(state, .HcLoAct), scratch_ptr(state, .HcLoAct), 256) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_bf16_f32_matvec(session, k.bf16_matvec, up_w, scratch_ptr(state, .HcLoAct), scratch_ptr(state, .HcGate), 8192, 256) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_sigmoid_f32(session, k.sigmoid, scratch_ptr(state, .HcGate), scratch_ptr(state, .HcGate), 8192) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_hc_mix_f32(session, k.hc_mix, scratch_ptr(state, .HcNorm), scratch_ptr(state, .HcGate), scratch_ptr(state, .HcMixed), tokens * 2048, 2048) catch {
+        e => fail map_cuda_fwd(e)
+    }
+}
+
+priv fn run_hc_combine(session: Session, k: LayerKernels, residual: u64, block_out: u64, inject: u64, out: u64, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    if tokens != 1 {
+        fail .UnsupportedTokens { tokens: tokens }
+    }
+    launch_sigmoid_f32(session, k.sigmoid, inject, inject, tokens * 4) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_hc_combine_f32(session, k.hc_combine, residual, block_out, inject, out, tokens * 8192, 2048) catch {
+        e => fail map_cuda_fwd(e)
+    }
+}
+
+priv fn run_gdn_block(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, weights: Qwen4Weights, mut state: Qwen4State, layer: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    require_layer_gdn(cfg, layer, tokens)?
+    let qkv = layer_weight(weights, layer, "attn_qkv_gate.weight")?
+    let kind = weight_kind(qkv, "attn_qkv_gate.weight")?
+    launch_matvec_kind(session, k, kind, qkv.dptr, scratch_ptr(state, .HcMixed), scratch_ptr(state, .GdnQkvz), 12288, 2048)?
+    let ba = layer_weight(weights, layer, "ssm_beta_alpha.weight")?
+    launch_bf16_f32_matvec(session, k.bf16_matvec, ba.dptr, scratch_ptr(state, .HcMixed), scratch_ptr(state, .GdnBa), 64, 2048) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_sigmoid_f32(session, k.sigmoid, scratch_ptr(state, .GdnBa), scratch_ptr(state, .GdnBa), 32) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    let dt = layer_weight(weights, layer, "ssm_dt.bias")?
+    let a = layer_weight(weights, layer, "ssm_a")?
+    launch_ssm_alpha_gate_f32(session, k.alpha_gate, scratch_ptr(state, .GdnBa) + 128, dt.dptr, a.dptr, scratch_ptr(state, .GdnNormed), 1, 32) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    host_conv_assemble_device(session, state, layer, 8192, tokens)?
+    let conv_w = layer_weight(weights, layer, "ssm_conv1d.weight")?
+    launch_ssm_conv1d_f32(session, k.conv1d, scratch_ptr(state, .GdnConvIn), conv_w.dptr, scratch_ptr(state, .GdnConvOut), 8192, 4, tokens) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    host_conv_store_device(session, state, layer, 8192, tokens)?
+    launch_silu_f32(session, k.silu, scratch_ptr(state, .GdnConvOut), scratch_ptr(state, .GdnConvOut), tokens * 8192) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_l2_norm_f32(session, k.l2_norm, scratch_ptr(state, .GdnConvOut), scratch_ptr(state, .GdnQ), 128, 16, tokens, 128, 8192, cfg.rms_epsilon) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_l2_norm_f32(session, k.l2_norm, scratch_ptr(state, .GdnConvOut) + 8192, scratch_ptr(state, .GdnK), 128, 16, tokens, 128, 8192, cfg.rms_epsilon) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    let st = state_region_ptr(state, 0, layer, 1) catch {
+        e => fail map_state_fwd(e)
+    }
+    launch_gated_delta_net_f32(session, k.delta_net, scratch_ptr(state, .GdnQ), scratch_ptr(state, .GdnK), scratch_ptr(state, .GdnConvOut) + 16384, scratch_ptr(state, .GdnNormed), scratch_ptr(state, .GdnBa), st, scratch_ptr(state, .GdnCore), st, 128, 16, 32, tokens, 1, 128, 8192, 8192 * tokens, 1, 64, 64 * tokens) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    let nw = layer_weight(weights, layer, "ssm_norm.weight")?
+    launch_rms_norm_f32(session, k.rms_norm, scratch_ptr(state, .GdnCore), nw.dptr, scratch_ptr(state, .GdnNormed), tokens * 32, 128, cfg.rms_epsilon) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_copy_strided_f32(session, k.copy_strided, scratch_ptr(state, .GdnQkvz), scratch_ptr(state, .GdnZ), 4096, tokens, 1, 12288, 0, 8192) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_sigmoid_f32(session, k.sigmoid, scratch_ptr(state, .GdnZ), scratch_ptr(state, .GdnZ), tokens * 4096) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_mul_row_f32(session, k.mul_row, scratch_ptr(state, .GdnNormed), scratch_ptr(state, .GdnZ), scratch_ptr(state, .GdnNormed), 1, tokens * 4096) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    let outw = layer_weight(weights, layer, "ssm_out.weight")?
+    launch_q4k_f32_matvec(session, k.q4k_matvec, outw.dptr, scratch_ptr(state, .GdnNormed), scratch_ptr(state, .BlockOut), 2048, 4096) catch {
+        e => fail map_cuda_fwd(e)
+    }
+}
+
+priv fn run_moe_ffn(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    require_layer_gdn(cfg, layer, tokens)?
+    let gate_inp = layer_weight(weights, layer, "ffn_gate_inp.weight")?
+    launch_f32_f32_matvec(session, k.f32_matvec, gate_inp.dptr, scratch_ptr(state, .HcMixed), scratch_ptr(state, .MoeLogits), 256, 2048) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_softmax_f32(session, k.softmax, scratch_ptr(state, .MoeLogits), scratch_ptr(state, .MoeProbs), tokens, 256) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_topk_norm_f32(session, k.topk_norm, scratch_ptr(state, .MoeProbs), scratch_ptr(state, .MoeIds), scratch_ptr(state, .MoeW), tokens, 256, 8, TOPK_NORM_FLOOR, 1.0) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    let raw = memcpy_dtoh(session, 32, scratch_ptr(state, .MoeIds)) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    let ids = decode_expert_ids(raw, cfg.expert_count)?
+    stage_layer_experts(session, mut weights, fd, layer, ids) catch {
+        e => fail map_weights_fwd(e)
+    }
+    let down_kind = expert_kind(weights.layers[layer.to_u64()].down_exps, "ffn_down_exps.weight")?
+    for slot in 0..8 {
+        let gp = weights.stage.dptr + expert_slot_offset(weights.stage, 0, slot.to_u32())
+        let up = weights.stage.dptr + expert_slot_offset(weights.stage, 1, slot.to_u32())
+        let dn = weights.stage.dptr + expert_slot_offset(weights.stage, 2, slot.to_u32())
+        launch_q4k_f32_matvec(session, k.q4k_matvec, gp, scratch_ptr(state, .HcMixed), scratch_ptr(state, .MoeExpGate), 512, 2048) catch {
+            e => fail map_cuda_fwd(e)
+        }
+        launch_q4k_f32_matvec(session, k.q4k_matvec, up, scratch_ptr(state, .HcMixed), scratch_ptr(state, .MoeExpUp), 512, 2048) catch {
+            e => fail map_cuda_fwd(e)
+        }
+        launch_swiglu_f32(session, k.swiglu, scratch_ptr(state, .MoeExpGate), scratch_ptr(state, .MoeExpUp), scratch_ptr(state, .MoeExpAct), 512) catch {
+            e => fail map_cuda_fwd(e)
+        }
+        launch_matvec_kind(session, k, down_kind, dn, scratch_ptr(state, .MoeExpAct), scratch_ptr(state, .MoeSlots) + slot * 8192, 2048, 512)?
+    }
+    launch_moe_weighted_sum_f32(session, k.moe_weighted_sum, scratch_ptr(state, .MoeSlots), scratch_ptr(state, .MoeW), scratch_ptr(state, .MoeOut), tokens, 8, 2048) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    let shexp_inp = layer_weight(weights, layer, "ffn_gate_inp_shexp.weight")?
+    launch_f32_f32_matvec(session, k.f32_matvec, shexp_inp.dptr, scratch_ptr(state, .HcMixed), scratch_ptr(state, .MoeShexpGate), 1, 2048) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    let sg = layer_weight(weights, layer, "ffn_gate_shexp.weight")?
+    let su = layer_weight(weights, layer, "ffn_up_shexp.weight")?
+    let sd = layer_weight(weights, layer, "ffn_down_shexp.weight")?
+    launch_q4k_f32_matvec(session, k.q4k_matvec, sg.dptr, scratch_ptr(state, .HcMixed), scratch_ptr(state, .MoeExpGate), 512, 2048) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_q4k_f32_matvec(session, k.q4k_matvec, su.dptr, scratch_ptr(state, .HcMixed), scratch_ptr(state, .MoeExpUp), 512, 2048) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    launch_swiglu_f32(session, k.swiglu, scratch_ptr(state, .MoeExpGate), scratch_ptr(state, .MoeExpUp), scratch_ptr(state, .MoeExpAct), 512) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    let sd_kind = weight_kind(sd, "ffn_down_shexp.weight")?
+    launch_matvec_kind(session, k, sd_kind, sd.dptr, scratch_ptr(state, .MoeExpAct), scratch_ptr(state, .MoeShared), 2048, 512)?
+    launch_shared_gate_add_f32(session, k.shared_gate_add, scratch_ptr(state, .MoeOut), scratch_ptr(state, .MoeShared), scratch_ptr(state, .MoeShexpGate), scratch_ptr(state, .BlockOut), tokens, 2048) catch {
+        e => fail map_cuda_fwd(e)
+    }
+}
+
+priv fn run_gdn_layer(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    require_layer_gdn(cfg, layer, tokens)?
+    let plan = plan_gdn_layer(cfg, weights, layer, tokens)?
+    if !validate_forward_plan(plan) {
+        fail .BadLaunchArg { step: 0 }
+    }
+    let ids: Vec<u32> = []
+    for i in 0..plan.steps.len() {
+        ids = execute_step(session, k, cfg, mut weights, mut state, fd, layer, plan.steps[i].clone(), i.to_u32(), move ids)?
+    }
+    if state.n_past.len() == 0 {
+        fail .State { source: StateError.SeqOutOfRange }
+    }
+    state.n_past[0] = state.n_past[0] + tokens
+}
+
+priv fn read_layer_output(session: Session, state: Qwen4State, tokens: u32) -> Vec<f32> needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    if tokens != 1 {
+        fail .UnsupportedTokens { tokens: tokens }
+    }
+    let raw = memcpy_dtoh(session, tokens.to_u64() * 8192 * FWD_F32_BYTES, scratch_ptr(state, .HcRes)) catch {
+        e => fail map_cuda_fwd(e)
+    }
+    decode_f32_le(raw) catch {
+        CpuError.BadLength => fail .Io
+    }
+}
