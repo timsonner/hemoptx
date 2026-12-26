@@ -81,6 +81,45 @@ priv fn serve_chat_host() -> ChatHost {
     }
 }
 
+priv fn serve_think_index() -> TokenizerIndex {
+    let extra: Vec<str> = ["<|im_start|>", "<|im_end|>", "<eos>"]
+    let types: Vec<i32> = [3, 3, 3]
+    let meta = bpe_meta(.Some("qwen2"), extra, types, [])
+    meta.eos_token_id = .Some(258)
+    meta.special_tokens = [
+        SpecialToken { id: 256, text: "<|im_start|>", token_type: 3 },
+        SpecialToken { id: 257, text: "<|im_end|>", token_type: 3 },
+        SpecialToken { id: 258, text: "<eos>", token_type: 3 },
+    ]
+    meta.chat_template = .Some("{%- for message in messages -%}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- if reasoning_effort is defined and reasoning_effort != 'off' -%}<think>\n{%- endif -%}{%- endif -%}")
+    build_tokenizer_index(meta)
+}
+
+priv fn serve_think_host() -> ChatHost {
+    ChatHost {
+        model_id: "demo",
+        max_ctx: 4096,
+        default_thinking: .Medium,
+        sampling_defaults: SamplingDefaults { top_k: .None, top_p: .None, temp: .None },
+        index: serve_think_index(),
+    }
+}
+
+priv fn serve_split_join(thinking: ThinkingLevel, prompt_open: bool, pieces: [str]) -> ReasoningSplit {
+    let splitter = new_reasoning_splitter(thinking, prompt_open)
+    let reasoning = ""
+    let content = ""
+    for piece in pieces {
+        let split = reasoning_splitter_push(mut splitter, piece)
+        reasoning.push(split.reasoning)
+        content.push(split.content)
+    }
+    let tail = reasoning_splitter_finish(mut splitter)
+    reasoning.push(tail.reasoning)
+    content.push(tail.content)
+    ReasoningSplit { reasoning: reasoning, content: content }
+}
+
 priv fn serve_stub_result(text: str, prompt_tokens: u32, completion_tokens: u32, reason: FinishReason) -> DecodeResult {
     DecodeResult {
         generated_ids: [],
@@ -379,12 +418,15 @@ test "chat SSE chunks serialize role content finish usage and DONE" {
     assert chat_chunk_role_json(1, 0, "demo") == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}"
     assert chat_chunk_content_json(1, 0, "demo", "hello") == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}"
     assert chat_chunk_content_json(2, 0, "a\"b", "a\"b\nc") == "{\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"a\\\"b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\\\"b\\nc\"},\"finish_reason\":null}]}"
+    assert chat_chunk_reasoning_json(1, 0, "demo", "plan") == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"plan\"},\"finish_reason\":null}]}"
+    assert chat_chunk_reasoning_json(2, 0, "a\"b", "a\"b\nc") == "{\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"a\\\"b\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"a\\\"b\\nc\"},\"finish_reason\":null}]}"
     assert chat_chunk_finish_json(1, 0, "demo", "stop") == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}"
     assert chat_chunk_finish_json(1, 0, "demo", "length") == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}"
     assert chat_chunk_usage_json(1, 0, "demo", 4, 1) == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"
     assert bytes_text(format_sse_data(chat_chunk_role_json(1, 0, "demo"))) == "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n"
     assert bytes_text(format_sse_done()) == "data: [DONE]\n\n"
     assert !chat_chunk_content_json(1, 0, "demo", "a\nb").contains("\n")
+    assert !chat_chunk_reasoning_json(1, 0, "demo", "a\nb").contains("\n")
 }
 
 test "GET chat completions returns 405" {
@@ -677,5 +719,211 @@ test "client disconnect cancels decode on the first failed SSE write" {
         let after = writes
         assert !chat_sse_write_content(conn, limits, 1, 0, "demo", pad)
         assert writes == after
+    }
+}
+
+test "reasoning splitter separates think tags in one piece" {
+    let split = split_chat_reasoning(.Medium, false, "<think>\nplan\n</think>\nhello")
+    assert split.reasoning == "plan"
+    assert split.content == "hello"
+    assert !split.reasoning.contains("<think>")
+    assert !split.reasoning.contains("</think>")
+    assert !split.content.contains("<think>")
+    assert !split.content.contains("</think>")
+    let tight = split_chat_reasoning(.Medium, false, "<think>plan</think>hello")
+    assert tight.reasoning == "plan"
+    assert tight.content == "hello"
+}
+
+test "reasoning splitter handles prompt opened thinking" {
+    let split = split_chat_reasoning(.Medium, true, "plan\n</think>\n\nhello")
+    assert split.reasoning == "plan"
+    assert split.content == "\nhello"
+    assert !split.reasoning.contains("</think>")
+    assert !split.content.contains("</think>")
+    let host = serve_think_host()
+    let messages: Vec<ChatMessage> = [ChatMessage {
+        role: "user",
+        content: "hi",
+        reasoning_content: .None,
+        tool_calls: [],
+        tool_call_id: .None,
+        name: .None,
+    }]
+    let ids = encode_serve_chat_prompt(host.index, messages, .Medium)?
+    let decoded = decode(host.index, ids, false)?
+    assert decoded.ends_with("<think>") || decoded.ends_with("<think>\n")
+    assert chat_prompt_opens_think(host.index, ids, .Medium)
+    assert !chat_prompt_opens_think(host.index, ids, .Off)
+    let off_ids = encode_serve_chat_prompt(host.index, messages, .Off)?
+    let off_decoded = decode(host.index, off_ids, false)?
+    assert !off_decoded.contains("<think>")
+    assert !chat_prompt_opens_think(host.index, off_ids, .Off)
+}
+
+test "reasoning splitter streams across partial think tags" {
+    let pieces: [str] = ["<", "think", ">", "\n", "pl", "an", "\n", "<", "/", "thi", "nk>", "\n", "he", "llo"]
+    let split = serve_split_join(.Medium, false, pieces)
+    assert split.reasoning == "plan"
+    assert split.content == "hello"
+    let held: [str] = ["hello", "<"]
+    let flushed = serve_split_join(.Medium, false, held)
+    assert flushed.reasoning == ""
+    assert flushed.content == "hello<"
+    let close_held: [str] = ["plan", "</thi"]
+    let close_flush = serve_split_join(.Medium, true, close_held)
+    assert close_flush.reasoning == "plan</thi"
+    assert close_flush.content == ""
+}
+
+test "reasoning splitter passes text through when thinking is off" {
+    let split = split_chat_reasoning(.Off, false, "<think>plan</think>hello")
+    assert split.reasoning == ""
+    assert split.content == "<think>plan</think>hello"
+    let opened = split_chat_reasoning(.Off, true, "plan</think>hello")
+    assert opened.reasoning == ""
+    assert opened.content == "plan</think>hello"
+}
+
+test "reasoning splitter keeps untagged output in content" {
+    let split = split_chat_reasoning(.Medium, false, "hello")
+    assert split.reasoning == ""
+    assert split.content == "hello"
+    let unfinished = split_chat_reasoning(.Medium, true, "still thinking")
+    assert unfinished.reasoning == "still thinking"
+    assert unfinished.content == ""
+}
+
+test "reasoning splitter accepts custom think markers" {
+    let splitter = new_reasoning_splitter_with(.High, false, "<reason>", "</reason>")
+    let first = reasoning_splitter_push(mut splitter, "<reason>why</reason>ok")
+    let last = reasoning_splitter_finish(mut splitter)
+    let reasoning = first.reasoning.clone()
+    reasoning.push(last.reasoning)
+    let content = first.content.clone()
+    content.push(last.content)
+    assert reasoning == "why"
+    assert content == "ok"
+    assert reasoning_prompt_has_open_think("prefix<reason>\n", "<reason>", "</reason>")
+    assert !reasoning_prompt_has_open_think("prefix<reason>why</reason>", "<reason>", "</reason>")
+}
+
+test "non streaming chat JSON omits empty reasoning_content" {
+    assert chat_completion_json(1, 0, "demo", ReasoningSplit { reasoning: "", content: "hello" }, "stop", 4, 1) == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"
+    assert chat_completion_json(1, 0, "demo", ReasoningSplit { reasoning: "plan", content: "hello" }, "stop", 4, 1) == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hello\",\"reasoning_content\":\"plan\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"
+    assert chat_completion_json(1, 0, "demo", ReasoningSplit { reasoning: "plan", content: "" }, "length", 4, 1) == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"plan\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"
+}
+
+test "stubbed chat completions separate think tags into reasoning_content" {
+    let tagged = dispatch_serve_chat_stub(serve_req_body("POST", "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"), serve_chat_host(), 1, 0, serve_stub_result("<think>\nplan\n</think>\nhello", 4, 3, .StopToken))
+    assert tagged.status == 200
+    let tagged_body = serve_body(tagged)
+    assert tagged_body.contains("\"content\":\"hello\"")
+    assert tagged_body.contains("\"reasoning_content\":\"plan\"")
+    assert !tagged_body.contains("<think>")
+    assert !tagged_body.contains("</think>")
+    let plain = dispatch_serve_chat_stub(serve_req_body("POST", "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"), serve_chat_host(), 2, 0, serve_stub_result("hello", 4, 1, .StopToken))
+    assert !serve_body(plain).contains("reasoning_content")
+    let off = dispatch_serve_chat_stub(serve_req_body("POST", "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"none\"}"), serve_chat_host(), 3, 0, serve_stub_result("<think>plan</think>hello", 4, 3, .StopToken))
+    let off_body = serve_body(off)
+    assert off_body.contains("\"content\":\"<think>plan</think>hello\"")
+    assert !off_body.contains("reasoning_content")
+}
+
+test "stubbed chat completions honor prompt opened thinking" {
+    let opened = dispatch_serve_chat_stub(serve_req_body("POST", "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"), serve_think_host(), 1, 0, serve_stub_result("plan\n</think>\n\nhello", 8, 4, .StopToken))
+    let body = serve_body(opened)
+    assert body.contains("\"reasoning_content\":\"plan\"")
+    assert body.contains("\"content\":\"\\nhello\"")
+    assert !body.contains("</think>")
+    let unfinished = dispatch_serve_chat_stub(serve_req_body("POST", "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"), serve_think_host(), 2, 0, serve_stub_result("still thinking", 8, 2, .Length))
+    let unfinished_body = serve_body(unfinished)
+    assert unfinished_body.contains("\"reasoning_content\":\"still thinking\"")
+    assert unfinished_body.contains("\"content\":\"\"")
+    let off = dispatch_serve_chat_stub(serve_req_body("POST", "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"none\"}"), serve_think_host(), 3, 0, serve_stub_result("hello", 8, 1, .StopToken))
+    let off_body = serve_body(off)
+    assert off_body.contains("\"content\":\"hello\"")
+    assert !off_body.contains("reasoning_content")
+}
+
+test "loopback streams reasoning_content separately from content" {
+    provide { std.os.Libc } {
+        let limits = default_http_limits()
+        limits.read_timeout_ms = 2000
+        limits.write_timeout_ms = 2000
+        let listener = bind_http_listener_with("127.0.0.1", 0, limits)?
+        defer close_http_listener(move listener)
+        let payload = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        let client = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        defer close_http_conn(move client)
+        let req = std.bytes.Bytes.new()
+        req.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ")
+        req.push_u64(payload.len())
+        req.push_str("\r\n\r\n")
+        req.push_str(payload)
+        std.os.send_all(client, req.view_of())?
+        serve_one_chat_stub(listener, serve_chat_host(), 5, serve_stub_result("<think>\nplan\n</think>\nhello", 4, 3, .StopToken))?
+        let reply = read_until_close(client)?
+        let text = bytes_text(reply)
+        assert text.starts_with("HTTP/1.1 200 OK\r\n")
+        assert text.contains("Content-Type: application/json\r\n")
+        assert text.contains("\"content\":\"hello\"")
+        assert text.contains("\"reasoning_content\":\"plan\"")
+        assert !text.contains("<think>")
+        assert !text.contains("</think>")
+        let client2 = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        defer close_http_conn(move client2)
+        let stream_payload = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+        let req2 = std.bytes.Bytes.new()
+        req2.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ")
+        req2.push_u64(stream_payload.len())
+        req2.push_str("\r\n\r\n")
+        req2.push_str(stream_payload)
+        std.os.send_all(client2, req2.view_of())?
+        serve_one_chat_stub(listener, serve_chat_host(), 6, serve_stub_result("<think>\nplan\n</think>\nhello", 4, 3, .StopToken))?
+        let reply2 = read_until_close(client2)?
+        let text2 = bytes_text(reply2)
+        assert text2.starts_with("HTTP/1.1 200 OK\r\n")
+        assert text2.contains("Content-Type: text/event-stream\r\n")
+        assert text2.contains("\"delta\":{\"role\":\"assistant\"}")
+        assert text2.contains("\"delta\":{\"reasoning_content\":\"plan\"}")
+        assert text2.contains("\"delta\":{\"content\":\"hello\"}")
+        assert text2.contains("\"finish_reason\":\"stop\"")
+        assert text2.ends_with("data: [DONE]\n\n")
+        assert !text2.contains("<think>")
+        assert !text2.contains("</think>")
+        let role_at = text2.find("\"delta\":{\"role\":\"assistant\"}") catch {
+            NotFound => text2.len()
+        }
+        let reason_at = text2.find("\"delta\":{\"reasoning_content\":\"plan\"}") catch {
+            NotFound => text2.len()
+        }
+        let content_at = text2.find("\"delta\":{\"content\":\"hello\"}") catch {
+            NotFound => text2.len()
+        }
+        let finish_at = text2.find("\"finish_reason\":\"stop\"") catch {
+            NotFound => text2.len()
+        }
+        let done_at = text2.find("data: [DONE]") catch {
+            NotFound => text2.len()
+        }
+        assert role_at < reason_at
+        assert reason_at < content_at
+        assert content_at < finish_at
+        assert finish_at < done_at
+        let client3 = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        defer close_http_conn(move client3)
+        let off_payload = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"reasoning_effort\":\"none\"}"
+        let req3 = std.bytes.Bytes.new()
+        req3.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ")
+        req3.push_u64(off_payload.len())
+        req3.push_str("\r\n\r\n")
+        req3.push_str(off_payload)
+        std.os.send_all(client3, req3.view_of())?
+        serve_one_chat_stub(listener, serve_chat_host(), 7, serve_stub_result("<think>plan</think>hello", 4, 3, .StopToken))?
+        let reply3 = read_until_close(client3)?
+        let text3 = bytes_text(reply3)
+        assert text3.contains("\"delta\":{\"content\":\"<think>plan</think>hello\"}")
+        assert !text3.contains("reasoning_content")
     }
 }
