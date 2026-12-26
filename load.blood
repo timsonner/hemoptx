@@ -46,6 +46,12 @@ pub struct ModelHeader {
     pub file_size: u64
 }
 
+@derive(Eq, Show)
+pub struct HeaderBytes {
+    pub header: ModelHeader
+    pub bytes: Vec<u8>
+}
+
 priv const HEADER_READ_START: u64 = 65536
 priv const HEADER_READ_CAP: u64 = 268435456
 
@@ -170,7 +176,7 @@ priv fn next_header_want(have: u64, file_size: u64) -> u64 {
     }
 }
 
-pub fn read_gguf_header(path: str) -> ModelHeader needs { std.sys.Fs } fails { LoadError } {
+priv fn read_gguf_header_prefix(path: str) -> HeaderBytes needs { std.sys.Fs } fails { LoadError } {
     let fd = std.sys.Fs.open(path, .Read) catch {
         std.sys.IoError { .. } => fail .Io
     }
@@ -187,7 +193,11 @@ pub fn read_gguf_header(path: str) -> ModelHeader needs { std.sys.Fs } fails { L
     loop {
         let info = gguf.inspect(buf.view_of(), file_size)
         if info.status == .Ok {
-            return inspect_gguf_header(buf.view_of(), file_size)?
+            let header = inspect_gguf_header(buf.view_of(), file_size)?
+            return HeaderBytes {
+                header: header,
+                bytes: std.bytes.Bytes.into_vec(move buf),
+            }
         }
         if info.status != .NeedMoreBytes {
             fail .BadGguf { status: info.status }
@@ -204,6 +214,15 @@ pub fn read_gguf_header(path: str) -> ModelHeader needs { std.sys.Fs } fails { L
             fail .Io
         }
     }
+}
+
+pub fn read_gguf_header(path: str) -> ModelHeader needs { std.sys.Fs } fails { LoadError } {
+    let hb = read_gguf_header_bytes(path)?
+    hb.header
+}
+
+pub fn read_gguf_header_bytes(path: str) -> HeaderBytes needs { std.sys.Fs } fails { LoadError } {
+    read_gguf_header_prefix(path)?
 }
 
 pub fn find_loaded(model: LoadedModel, name: str) -> Option<LoadedTensor> {

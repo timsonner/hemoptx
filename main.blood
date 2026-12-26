@@ -103,6 +103,21 @@ priv fn cmd_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             return 1
         },
     }
+    let _ = try {
+        read_model_config(path)?
+        true
+    } catch {
+        ConfigError.Io => true,
+        ConfigError.BadGguf { status: _ } => true,
+        ConfigError.MissingArchitecture => true,
+        ConfigError.UnsupportedArchitecture { architecture: _ } => true,
+        ConfigError.MissingKey { key: _ } => true,
+        ConfigError.WrongType { key: _, found: _ } => true,
+        ConfigError.WrongArrayLength { key: _, expected: _, found: _ } => true,
+        ConfigError.OutOfRange { key: _ } => true,
+        ConfigError.Invariant { key: _ } => true,
+        ConfigError.HeaderTooLarge { header_bytes: _ } => true,
+    }
     if say("GGUF v${header.version} tensors=${header.tensor_count} alignment=${header.alignment}\n") != 0 {
         return 1
     }
