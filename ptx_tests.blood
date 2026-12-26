@@ -129,7 +129,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 30
+    assert opens == 31
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -4144,6 +4144,158 @@ test "emitted lightning_indexer_f32 PTX is QSA pooled block scoring" {
     assert saw_cvtf16
     assert saw_ld
     assert saw_st
+    assert saw_done
+}
+
+test "emitted top_k_f32 PTX is 4-pass radix block top-k" {
+    let ptx = emit_module()
+    assert KERNEL_TOP_K_F32 == "top_k_f32"
+    assert ptx.contains(".visible .entry top_k_f32")
+    assert ptx.contains(".visible .entry lightning_indexer_f32")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_topk = false
+    let saw_pscores = false
+    let saw_pout = false
+    let saw_prows = false
+    let saw_pcols = false
+    let saw_pk = false
+    let saw_hist = false
+    let saw_state = false
+    let saw_warp_ties = false
+    let saw_atom = false
+    let saw_bar = false
+    let saw_ballot = false
+    let saw_popc = false
+    let saw_fullmask = false
+    let saw_abs = false
+    let saw_nan = false
+    let saw_nzero = false
+    let saw_ld = false
+    let saw_st = false
+    let saw_wide = false
+    let saw_grid = false
+    let saw_span = false
+    let saw_done = false
+    let n_param: u64 = 0
+    for line in ptx.lines() {
+        if line.contains(".visible .entry top_k_f32") {
+            in_topk = true
+        }
+        if in_topk {
+            if line.contains(".param ") {
+                n_param += 1
+            }
+            if line.contains(".param .u64 p_scores,") {
+                assert !saw_pout
+                saw_pscores = true
+            }
+            if line.contains(".param .u64 p_out,") {
+                assert saw_pscores
+                assert !saw_prows
+                saw_pout = true
+            }
+            if line.contains(".param .u32 p_rows,") {
+                assert saw_pout
+                assert !saw_pcols
+                saw_prows = true
+            }
+            if line.contains(".param .u32 p_cols,") {
+                assert saw_prows
+                assert !saw_pk
+                saw_pcols = true
+            }
+            if line.contains(".param .u32 p_k") {
+                assert saw_pcols
+                saw_pk = true
+            }
+            if line.contains(".shared .align 4 .u32 s_hist[256]") {
+                saw_hist = true
+            }
+            if line.contains(".shared .align 4 .u32 s_state[4]") {
+                saw_state = true
+            }
+            if line.contains(".shared .align 4 .u32 s_warp_ties[8]") {
+                saw_warp_ties = true
+            }
+            if line.contains("atom.shared.add.u32") {
+                saw_atom = true
+            }
+            if line.contains("bar.sync 0") {
+                saw_bar = true
+            }
+            if line.contains("vote.sync.ballot.b32") {
+                saw_ballot = true
+            }
+            if line.contains("popc.b32") {
+                saw_popc = true
+            }
+            if line.contains("0xffffffff") {
+                saw_fullmask = true
+            }
+            if line.contains("0x7fffffff") {
+                saw_abs = true
+            }
+            if line.contains("0x7f800000") {
+                saw_nan = true
+            }
+            if line.contains("0x80000000") {
+                saw_nzero = true
+            }
+            if line.contains("ld.global.u32") {
+                saw_ld = true
+            }
+            if line.contains("st.global.u32") {
+                saw_st = true
+            }
+            if line.contains("mul.wide.u32") {
+                saw_wide = true
+            }
+            if line.contains("2147483647") {
+                saw_grid = true
+            }
+            if line.contains("4611686018427387903") {
+                saw_span = true
+            }
+            if line.contains("TOPK_DONE:") {
+                saw_done = true
+            }
+            assert !line.contains(".local")
+            assert !line.contains("fma")
+            assert !line.contains(".ftz")
+            assert !line.contains("ctaid.y")
+            assert !line.contains("add.rn.f32")
+            assert !line.contains("mul.rn.f32")
+            assert !line.contains("max.f32")
+            if line.trim() == "}" {
+                in_topk = false
+            }
+        }
+    }
+    assert !in_topk
+    assert saw_pscores
+    assert saw_pout
+    assert saw_prows
+    assert saw_pcols
+    assert saw_pk
+    assert n_param == 5
+    assert saw_hist
+    assert saw_state
+    assert saw_warp_ties
+    assert saw_atom
+    assert saw_bar
+    assert saw_ballot
+    assert saw_popc
+    assert saw_fullmask
+    assert saw_abs
+    assert saw_nan
+    assert saw_nzero
+    assert saw_ld
+    assert saw_st
+    assert saw_wide
+    assert saw_grid
+    assert saw_span
     assert saw_done
 }
 
