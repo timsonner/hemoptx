@@ -182,6 +182,11 @@ priv fn catch_plan_gdn(cfg: Qwen4ExpConfig, weights: Qwen4Weights, layer: u32, t
         ForwardError.BadExpertId { id } => ForwardError.BadExpertId { id },
         ForwardError.StageMismatch => ForwardError.StageMismatch,
         ForwardError.Io => ForwardError.Io,
+        ForwardError.Ple { source } => ForwardError.Ple { source },
+        ForwardError.NotPleLayer { layer: got_layer } => ForwardError.NotPleLayer { layer: got_layer },
+        ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens } => ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens },
+        ForwardError.SeqUnsupported { n_seqs } => ForwardError.SeqUnsupported { n_seqs },
+        ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
     }
 }
 
@@ -204,6 +209,11 @@ priv fn catch_decode_ids(bytes: [u8], expert_count: u32) -> ForwardError {
         ForwardError.BadExpertId { id } => ForwardError.BadExpertId { id },
         ForwardError.StageMismatch => ForwardError.StageMismatch,
         ForwardError.Io => ForwardError.Io,
+        ForwardError.Ple { source } => ForwardError.Ple { source },
+        ForwardError.NotPleLayer { layer: got_layer } => ForwardError.NotPleLayer { layer: got_layer },
+        ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens } => ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens },
+        ForwardError.SeqUnsupported { n_seqs } => ForwardError.SeqUnsupported { n_seqs },
+        ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
     }
 }
 
@@ -774,6 +784,20 @@ test "conv assemble and store match hand computed history layouts" {
     assert rolled_store[0] == 3.0
     assert rolled_store[1] == 13.0
     assert rolled_store[2] == 21.0
+    let qkvz: Vec<f32> = []
+    for t in 0..2 {
+        for c in 0..4 {
+            qkvz.push((t * 10 + c).to_f32())
+        }
+        qkvz.push(90.0)
+        qkvz.push(91.0)
+    }
+    let packed = gdn_qkv_pack_host(qkvz, 2, 4, 6)
+    let expect_pack: Vec<f32> = [0.0, 1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 13.0]
+    assert packed.len() == expect_pack.len()
+    for i in 0..packed.len() {
+        assert packed[i] == expect_pack[i]
+    }
 }
 
 test "Layer 0 subset byte math matches resident and stage totals" {
@@ -832,4 +856,820 @@ test "synthetic small layer host reference matches independent stage values" {
         }
     }
     assert nonzero
+}
+
+priv fn catch_plan_ple(cfg: Qwen4ExpConfig, weights: Qwen4Weights, layer: u32, tokens: u32) -> ForwardError {
+    try {
+        let _ = plan_ple_block(cfg, weights, layer, tokens)?
+        ForwardError.Io
+    } catch {
+        ForwardError.Cuda { source } => ForwardError.Cuda { source },
+        ForwardError.Weights { source } => ForwardError.Weights { source },
+        ForwardError.State { source } => ForwardError.State { source },
+        ForwardError.Load { source } => ForwardError.Load { source },
+        ForwardError.LayerOutOfRange => ForwardError.LayerOutOfRange,
+        ForwardError.NotRecurrentLayer { layer: got_layer } => ForwardError.NotRecurrentLayer { layer: got_layer },
+        ForwardError.PleLayerUnsupported { layer: got_layer } => ForwardError.PleLayerUnsupported { layer: got_layer },
+        ForwardError.UnsupportedTokens { tokens: got_tokens } => ForwardError.UnsupportedTokens { tokens: got_tokens },
+        ForwardError.MissingWeight { suffix } => ForwardError.MissingWeight { suffix },
+        ForwardError.BadWeightType { suffix, ggml_type } => ForwardError.BadWeightType { suffix, ggml_type },
+        ForwardError.BadLaunchArg { step } => ForwardError.BadLaunchArg { step },
+        ForwardError.BadExpertId { id } => ForwardError.BadExpertId { id },
+        ForwardError.StageMismatch => ForwardError.StageMismatch,
+        ForwardError.Io => ForwardError.Io,
+        ForwardError.Ple { source } => ForwardError.Ple { source },
+        ForwardError.NotPleLayer { layer: got_layer } => ForwardError.NotPleLayer { layer: got_layer },
+        ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens } => ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens },
+        ForwardError.SeqUnsupported { n_seqs } => ForwardError.SeqUnsupported { n_seqs },
+        ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
+    }
+}
+
+priv fn catch_scope(state: Qwen4State, seq: u32, tokens: u32) -> ForwardError {
+    try {
+        require_layer1_scope(state, seq, tokens)?
+        ForwardError.Io
+    } catch {
+        ForwardError.Cuda { source } => ForwardError.Cuda { source },
+        ForwardError.Weights { source } => ForwardError.Weights { source },
+        ForwardError.State { source } => ForwardError.State { source },
+        ForwardError.Load { source } => ForwardError.Load { source },
+        ForwardError.LayerOutOfRange => ForwardError.LayerOutOfRange,
+        ForwardError.NotRecurrentLayer { layer: got_layer } => ForwardError.NotRecurrentLayer { layer: got_layer },
+        ForwardError.PleLayerUnsupported { layer: got_layer } => ForwardError.PleLayerUnsupported { layer: got_layer },
+        ForwardError.UnsupportedTokens { tokens: got_tokens } => ForwardError.UnsupportedTokens { tokens: got_tokens },
+        ForwardError.MissingWeight { suffix } => ForwardError.MissingWeight { suffix },
+        ForwardError.BadWeightType { suffix, ggml_type } => ForwardError.BadWeightType { suffix, ggml_type },
+        ForwardError.BadLaunchArg { step } => ForwardError.BadLaunchArg { step },
+        ForwardError.BadExpertId { id } => ForwardError.BadExpertId { id },
+        ForwardError.StageMismatch => ForwardError.StageMismatch,
+        ForwardError.Io => ForwardError.Io,
+        ForwardError.Ple { source } => ForwardError.Ple { source },
+        ForwardError.NotPleLayer { layer: got_layer } => ForwardError.NotPleLayer { layer: got_layer },
+        ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens } => ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens },
+        ForwardError.SeqUnsupported { n_seqs } => ForwardError.SeqUnsupported { n_seqs },
+        ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
+    }
+}
+
+priv fn catch_lookup(fd: std.os.Fd, header: ModelHeader, cfg: Qwen4ExpConfig, state: Qwen4State, seq: u32, tokens: [i32]) -> ForwardError needs { std.sys.Fs } {
+    try {
+        let _ = ple_lookup_host(fd, header, cfg, state, seq, tokens)?
+        ForwardError.Io
+    } catch {
+        ForwardError.Cuda { source } => ForwardError.Cuda { source },
+        ForwardError.Weights { source } => ForwardError.Weights { source },
+        ForwardError.State { source } => ForwardError.State { source },
+        ForwardError.Load { source } => ForwardError.Load { source },
+        ForwardError.LayerOutOfRange => ForwardError.LayerOutOfRange,
+        ForwardError.NotRecurrentLayer { layer: got_layer } => ForwardError.NotRecurrentLayer { layer: got_layer },
+        ForwardError.PleLayerUnsupported { layer: got_layer } => ForwardError.PleLayerUnsupported { layer: got_layer },
+        ForwardError.UnsupportedTokens { tokens: got_tokens } => ForwardError.UnsupportedTokens { tokens: got_tokens },
+        ForwardError.MissingWeight { suffix } => ForwardError.MissingWeight { suffix },
+        ForwardError.BadWeightType { suffix, ggml_type } => ForwardError.BadWeightType { suffix, ggml_type },
+        ForwardError.BadLaunchArg { step } => ForwardError.BadLaunchArg { step },
+        ForwardError.BadExpertId { id } => ForwardError.BadExpertId { id },
+        ForwardError.StageMismatch => ForwardError.StageMismatch,
+        ForwardError.Io => ForwardError.Io,
+        ForwardError.Ple { source } => ForwardError.Ple { source },
+        ForwardError.NotPleLayer { layer: got_layer } => ForwardError.NotPleLayer { layer: got_layer },
+        ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens } => ForwardError.TokensExceedMax { tokens: got_tokens, max_tokens },
+        ForwardError.SeqUnsupported { n_seqs } => ForwardError.SeqUnsupported { n_seqs },
+        ForwardError.StateBudget { needed, free_bytes } => ForwardError.StateBudget { needed, free_bytes },
+    }
+}
+
+priv fn fwd_host_state(n_seqs: u32, max_tokens: u32) -> Qwen4State fails { StateError } {
+    let params = StateParams {
+        n_seqs: n_seqs,
+        max_ctx: 16,
+        max_tokens: max_tokens,
+        n_logit_rows: 1,
+        vocab_size: 248320,
+    }
+    let plan = plan_qwen4_state(fwd_measured_cfg(), params)?
+    host_qwen4_state(move plan, fwd_measured_cfg())
+}
+
+priv fn fwd_push_str(mut w: std.bytes.Writer, s: str) {
+    w.push_u64_le(s.len())
+    w.push_bytes(s)
+}
+
+priv fn fwd_pad32(mut w: std.bytes.Writer) {
+    while w.len() % 32 != 0 {
+        w.push_u8(0)
+    }
+}
+
+priv fn fwd_scale_gguf(with_scale: bool, scale_bits: u32) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3)
+    if with_scale {
+        w.push_u64_le(2)
+    } else {
+        w.push_u64_le(1)
+    }
+    w.push_u64_le(1)
+    fwd_push_str(mut w, "general.architecture")
+    w.push_u32_le(gguf.ValueType.String.to_u32())
+    fwd_push_str(mut w, "hemoptx")
+    fwd_push_str(mut w, "per_layer_token_embd.weight")
+    w.push_u32_le(2)
+    w.push_u64_le(32)
+    w.push_u64_le(4)
+    w.push_u32_le(7)
+    w.push_u64_le(0)
+    if with_scale {
+        fwd_push_str(mut w, "per_layer_token_embd.scale")
+        w.push_u32_le(1)
+        w.push_u64_le(1)
+        w.push_u32_le(0)
+        w.push_u64_le(96)
+    }
+    fwd_pad32(mut w)
+    for _ in 0..96 {
+        w.push_u8(0)
+    }
+    if with_scale {
+        w.push_u32_le(scale_bits)
+    }
+    fwd_pad32(mut w)
+    w.into_vec()
+}
+
+priv fn fwd_tiny_ple() -> PleConfig {
+    PleConfig {
+        enabled: true,
+        layer: 1,
+        ngram_size: 3,
+        heads_per_ngram: 2,
+        n_heads: 4,
+        conv_kernel: 4,
+        eos_token_id: 7,
+        image_token_id: .None,
+        embd_token: 7,
+        head_dim: 32,
+        layer_multipliers: [3, 5, 7],
+        head_offsets: [0, 10, 20, 30],
+        head_vocab_sizes: [10, 10, 10, 10],
+        table_rows: 40,
+    }
+}
+
+priv fn fwd_tiny_ple_gguf() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3)
+    w.push_u64_le(1)
+    w.push_u64_le(1)
+    fwd_push_str(mut w, "general.architecture")
+    w.push_u32_le(gguf.ValueType.String.to_u32())
+    fwd_push_str(mut w, "hemoptx")
+    fwd_push_str(mut w, "per_layer_token_embd.weight")
+    w.push_u32_le(2)
+    w.push_u64_le(32)
+    w.push_u64_le(40)
+    w.push_u32_le(7)
+    w.push_u64_le(0)
+    fwd_pad32(mut w)
+    for r in 0..40 {
+        w.push_u16_le(0x3c00)
+        w.push_u16_le(0)
+        w.push_u32_le(r.to_u32())
+        for i in 0..16 {
+            w.push_u8(((r + i) & 0x1F).to_u8())
+        }
+    }
+    fwd_pad32(mut w)
+    w.into_vec()
+}
+
+priv fn fwd_hand_hash_rows(ple: PleConfig, tokens: [i32], prev: [i32]) -> Vec<u32> {
+    let rows: Vec<u32> = []
+    let n_prev = 2
+    for i in 0..tokens.len() {
+        let ctx: Vec<i32> = []
+        ctx.push(tokens[i])
+        let cut = false
+        for s in 1..3 {
+            let t = if cut {
+                -1
+            } else {
+                prev[i * n_prev + (n_prev - s)]
+            }
+            cut = cut || t < 0 || (t >= 0 && t.to_u32() == ple.eos_token_id)
+            if cut {
+                ctx.push(ple.eos_token_id.to_i32())
+            } else {
+                ctx.push(t)
+            }
+        }
+        for n in 2..=3 {
+            let mixed = ctx[0].to_u64().wrapping_mul(ple.layer_multipliers[0])
+            for j in 1..n {
+                mixed = mixed ^ ctx[j].to_u64().wrapping_mul(ple.layer_multipliers[j])
+            }
+            let base = (n - 2) * 8
+            for g in 0..8 {
+                let h = base + g
+                if h < ple.n_heads.to_u64() {
+                    let row = mixed % ple.head_vocab_sizes[h] + ple.head_offsets[h]
+                    rows.push(row.to_u32())
+                }
+            }
+        }
+    }
+    rows
+}
+
+priv fn fwd_tiny_ple_weights() -> HostPleTinyWeights {
+    HostPleTinyWeights {
+        key: fwd_tiny_fill(8 * 128, 31),
+        value: fwd_tiny_fill(4 * 128, 32),
+        norm_key: fwd_tiny_fill(8, 33),
+        norm_query: fwd_tiny_fill(8, 34),
+        norm_conv: fwd_tiny_fill(8, 35),
+        conv: fwd_tiny_fill(4 * 8, 36),
+    }
+}
+
+priv fn fwd_ind_ple_gate(key: [f32], query: [f32], value: [f32], tokens: u32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let scale = 1.0 / std.f32.sqrt(4.0)
+    for t in 0..tokens.to_u64() {
+        for s in 0..2 {
+            let row = t * 2 + s
+            let dot = 0.0
+            for i in 0..4 {
+                dot += key[row * 4 + i] * query[row * 4 + i]
+            }
+            let s_dot = dot * scale
+            let mag = std.f32.abs(s_dot)
+            let clipped = if mag < 0.000001 { 0.000001 } else { mag }
+            let root = std.f32.sqrt(clipped)
+            let signed = if s_dot > 0.0 {
+                root
+            } else if s_dot < 0.0 {
+                0.0 - root
+            } else {
+                0.0
+            }
+            let g = 1.0 / (1.0 + std.f32.exp(0.0 - signed))
+            for i in 0..4 {
+                out.push(value[t * 4 + i] * g)
+            }
+        }
+    }
+    out
+}
+
+priv fn fwd_ind_ple_block(hidden: [f32], embd: [f32], w: HostPleTinyWeights, hist: [f32], tokens: u32, eps: f32) -> HostPleTrace {
+    let key_raw: Vec<f32> = []
+    for t in 0..tokens.to_u64() {
+        let xt: Vec<f32> = []
+        for c in 0..128 {
+            xt.push(embd[t * 128 + c])
+        }
+        let yt = fwd_ind_matvec(w.key, xt, 8, 128)
+        for v in yt {
+            key_raw.push(v)
+        }
+    }
+    let value: Vec<f32> = []
+    for t in 0..tokens.to_u64() {
+        let xt: Vec<f32> = []
+        for c in 0..128 {
+            xt.push(embd[t * 128 + c])
+        }
+        let yt = fwd_ind_matvec(w.value, xt, 4, 128)
+        for v in yt {
+            value.push(v)
+        }
+    }
+    let key = fwd_ind_rms(key_raw, w.norm_key, tokens * 2, 4, 2, eps)
+    let query = fwd_ind_rms(hidden, w.norm_query, tokens * 2, 4, 2, eps)
+    let gated = fwd_ind_ple_gate(key, query, value, tokens)
+    let conv_norm = fwd_ind_rms(gated, w.norm_conv, tokens * 2, 4, 2, eps)
+    let sx = ple_conv_assemble_host(hist, conv_norm, 8, 9, tokens)
+    let conv_out: Vec<f32> = []
+    let cols = 9 + tokens
+    for t in 0..tokens.to_u64() {
+        for c in 0..8 {
+            let acc = 0.0
+            for k in 0..4 {
+                acc += w.conv[c * 4 + k] * sx[c * cols.to_u64() + t + k * 3]
+            }
+            conv_out.push(acc)
+        }
+    }
+    let silu_conv: Vec<f32> = []
+    for v in conv_out {
+        silu_conv.push(fwd_ind_silu(v))
+    }
+    let ple_out: Vec<f32> = []
+    for i in 0..(tokens.to_u64() * 8) {
+        ple_out.push(hidden[i] + (gated[i] + silu_conv[i]))
+    }
+    let hist_out = ple_conv_store_host(sx, 8, 9, tokens)
+    let embd_out: Vec<f32> = []
+    for v in embd {
+        embd_out.push(v)
+    }
+    HostPleTrace {
+        ple_embd: move embd_out,
+        key: key,
+        query: query,
+        gated: gated,
+        conv_norm: conv_norm,
+        conv_out: conv_out,
+        silu_conv: silu_conv,
+        ple_out: ple_out,
+        hist_out: hist_out,
+    }
+}
+
+test "PLE dispatch order matches lookup project gate conv and residual" {
+    let weights = fwd_plan_weights()?
+    let plan = plan_ple_block(fwd_measured_cfg(), weights, 1, 1)?
+    assert plan.layer == 1
+    assert plan.tokens == 1
+    assert validate_ple_plan(plan)
+    let ops: Vec<PleOp> = []
+    for i in 0..plan.steps.len() {
+        ops.push(plan.steps[i].op)
+    }
+    let expect: Vec<PleOp> = []
+    expect.push(.HostLookup)
+    expect.push(.UploadEmbd)
+    expect.push(.KeyMatvec)
+    expect.push(.ValueMatvec)
+    expect.push(.KeyNorm)
+    expect.push(.QueryNorm)
+    expect.push(.Gate)
+    expect.push(.ConvNorm)
+    expect.push(.HostConvAssemble)
+    expect.push(.Conv)
+    expect.push(.HostConvStore)
+    expect.push(.Silu)
+    expect.push(.AddGatedConv)
+    expect.push(.AddHidden)
+    expect.push(.HostHistoryUpdate)
+    assert ops.len() == expect.len()
+    for i in 0..ops.len() {
+        assert ops[i] == expect[i]
+    }
+}
+
+test "PLE launch arguments cover matvec norms gate conv silu and add" {
+    let weights = fwd_plan_weights()?
+    let plan = plan_ple_block(fwd_measured_cfg(), weights, 1, 1)?
+    assert plan.steps[2].rows == 8192
+    assert plan.steps[2].cols == 2048
+    assert plan.steps[3].rows == 2048
+    assert plan.steps[3].cols == 2048
+    assert plan.steps[4].rows == 4
+    assert plan.steps[4].n == 2048
+    assert plan.steps[4].w_rows == 4
+    assert plan.steps[5].rows == 4
+    assert plan.steps[5].n == 2048
+    assert plan.steps[5].w_rows == 4
+    assert plan.steps[6].rows == 1
+    assert plan.steps[6].hc == 4
+    assert plan.steps[6].n_embd == 2048
+    assert plan.steps[7].rows == 4
+    assert plan.steps[9].channels == 8192
+    assert plan.steps[9].n == 1
+    assert plan.steps[9].seqs == 1
+    assert plan.steps[9].kern == 4
+    assert plan.steps[9].dil == 3
+    assert plan.steps[11].n == 8192
+    assert plan.steps[12].n == 8192
+    assert plan.steps[13].n == 8192
+    let plan3 = plan_ple_block(fwd_measured_cfg(), weights, 1, 3)?
+    assert validate_ple_plan(plan3)
+    let keys: u32 = 0
+    let vals: u32 = 0
+    for i in 0..plan3.steps.len() {
+        if plan3.steps[i].op is .KeyMatvec {
+            assert plan3.steps[i].token == keys
+            assert plan3.steps[i].off_b == keys * 2048 * 4
+            assert plan3.steps[i].off_dst == keys * 8192 * 4
+            keys = keys + 1
+        }
+        if plan3.steps[i].op is .ValueMatvec {
+            assert plan3.steps[i].token == vals
+            assert plan3.steps[i].off_b == vals * 2048 * 4
+            assert plan3.steps[i].off_dst == vals * 2048 * 4
+            vals = vals + 1
+        }
+    }
+    assert keys == 3
+    assert vals == 3
+    assert plan3.steps[8].rows == 12
+}
+
+test "Layer 1 plan starts with PLE then HC GDN and MoE" {
+    let weights = fwd_plan_weights()?
+    let plan = plan_layer1(fwd_measured_cfg(), weights, 1)?
+    assert plan.layer == 1
+    assert plan.tokens == 1
+    assert validate_forward_plan(plan)
+    assert plan.steps[0].op is .HostPleLookup
+    assert plan.steps[1].op is .HostPleUpload
+    let hist_at: u64 = 0
+    for i in 0..plan.steps.len() {
+        if plan.steps[i].op is .HostPleHistory {
+            hist_at = i
+        }
+    }
+    assert hist_at > 0
+    assert plan.steps[hist_at + 1].op is .RmsNormBcast
+    assert plan.steps[hist_at + 1].src_a == BUF_HC_RES
+    let saw_gdn = false
+    let saw_moe = false
+    let saw_combine: u32 = 0
+    for i in (hist_at + 1)..plan.steps.len() {
+        if plan.steps[i].op is .DeltaNet {
+            saw_gdn = true
+        }
+        if plan.steps[i].op is .MoeWeightedSum {
+            saw_moe = true
+        }
+        if plan.steps[i].op is .HcCombine {
+            saw_combine = saw_combine + 1
+        }
+    }
+    assert saw_gdn
+    assert saw_moe
+    assert saw_combine == 2
+    assert plan.steps[plan.steps.len() - 1].op is .HcCombine
+    assert plan.steps[plan.steps.len() - 1].dst == BUF_HC_RES
+    let plan3 = plan_layer1(fwd_measured_cfg(), weights, 3)?
+    assert validate_forward_plan(plan3)
+    let mixes: u32 = 0
+    for i in 0..plan3.steps.len() {
+        if plan3.steps[i].op is .HcMix {
+            assert plan3.steps[i].n == 2048
+            assert plan3.steps[i].off_a == mixes % 3 * 8192 * 4
+            mixes = mixes + 1
+        }
+    }
+    assert mixes == 6
+}
+
+test "Layer 1 dtype routing uses Q6K Q4K and Q6K downs" {
+    let weights = fwd_plan_weights()?
+    let plan = plan_layer1(fwd_measured_cfg(), weights, 1)?
+    let qkv = MatvecKind.F32
+    let ssm = MatvecKind.F32
+    let down = MatvecKind.F32
+    let shexp = MatvecKind.F32
+    let hist_at: u64 = 0
+    for i in 0..plan.steps.len() {
+        if plan.steps[i].op is .HostPleHistory {
+            hist_at = i
+        }
+    }
+    for i in (hist_at + 1)..plan.steps.len() {
+        if plan.steps[i].op is .Matvec && plan.steps[i].src_a == BUF_W_ATTN_QKV {
+            qkv = plan.steps[i].kind
+        }
+        if plan.steps[i].op is .Matvec && plan.steps[i].src_a == BUF_W_SSM_OUT {
+            ssm = plan.steps[i].kind
+        }
+        if plan.steps[i].op is .Matvec && plan.steps[i].src_a == BUF_STAGE_DOWN {
+            down = plan.steps[i].kind
+        }
+        if plan.steps[i].op is .Matvec && plan.steps[i].src_a == BUF_W_FFN_DOWN_SHEXP {
+            shexp = plan.steps[i].kind
+        }
+    }
+    assert qkv is .Q6K
+    assert ssm is .Q4K
+    assert down is .Q6K
+    assert shexp is .Q6K
+}
+
+test "PLE buffer wiring reads HcRes and writes distinct scratch" {
+    let weights = fwd_plan_weights()?
+    let plan = plan_ple_block(fwd_measured_cfg(), weights, 1, 1)?
+    assert plan.steps[5].src_a == BUF_HC_RES
+    assert plan.steps[5].dst == BUF_PLE_QUERY
+    assert plan.steps[6].dst == BUF_PLE_GATED
+    assert plan.steps[9].src_a == BUF_PLE_CONV_IN
+    assert plan.steps[9].dst == BUF_PLE_CONV_OUT
+    assert plan.steps[9].src_a != plan.steps[9].dst
+    assert plan.steps[12].dst == BUF_PLE_GATED
+    assert plan.steps[13].src_a == BUF_HC_RES
+    assert plan.steps[13].dst == BUF_HC_RES
+    assert plan.steps[10].dst == BUF_STATE_PLE_CONV
+    for i in 0..plan.steps.len() {
+        let dst = plan.steps[i].dst
+        assert dst < 100 || dst > 123
+    }
+    let layer = plan_layer1(fwd_measured_cfg(), weights, 1)?
+    let hist_at: u64 = 0
+    for i in 0..layer.steps.len() {
+        if layer.steps[i].op is .HostPleHistory {
+            hist_at = i
+        }
+    }
+    assert layer.steps[hist_at + 1].src_a == BUF_HC_RES
+}
+
+test "PLE token history builds predecessor windows and commits after success" {
+    let state = fwd_host_state(1, 4)?
+    let t1: Vec<i32> = [10]
+    let prev1 = ple_prev_batch(state, 0, t1)?
+    assert prev1.len() == 2
+    assert prev1[0] == 248044
+    assert prev1[1] == 248044
+    let next1 = ple_history_next(state, 0, t1)?
+    ple_history_commit(mut state, 0, next1)?
+    assert state.ple_prev[0] == 248044
+    assert state.ple_prev[1] == 10
+    let t2: Vec<i32> = [20]
+    let next2 = ple_history_next(state, 0, t2)?
+    ple_history_commit(mut state, 0, next2)?
+    assert state.ple_prev[0] == 10
+    assert state.ple_prev[1] == 20
+    reset_seq_host_meta(mut state, 0)?
+    state.ple_prev[0] = 3
+    state.ple_prev[1] = 4
+    let tabc: Vec<i32> = [11, 12, 13]
+    let prev3 = ple_prev_batch(state, 0, tabc)?
+    let expect3: Vec<i32> = [3, 4, 4, 11, 11, 12]
+    assert prev3.len() == expect3.len()
+    for i in 0..prev3.len() {
+        assert prev3[i] == expect3[i]
+    }
+    let next3 = ple_history_next(state, 0, tabc)?
+    assert next3[0] == 12
+    assert next3[1] == 13
+    let tab: Vec<i32> = [11, 12]
+    let next2b = ple_history_next(state, 0, tab)?
+    assert next2b[0] == 11
+    assert next2b[1] == 12
+}
+
+test "PLE EOS padding matches ngram rows and reset restores EOS history" {
+    let state = fwd_host_state(1, 4)?
+    let tokens: Vec<i32> = [5, 248044, 7]
+    let prev = ple_prev_batch(state, 0, tokens)?
+    let rows = ple_lookup_rows(fwd_measured_cfg(), state, 0, tokens)?
+    let expect = ple_ngram_rows(fwd_measured_cfg().ple, tokens, prev)?
+    assert rows.len() == expect.len()
+    for i in 0..rows.len() {
+        assert rows[i] == expect[i]
+    }
+    assert prev[4] == 5
+    assert prev[5] == 248044
+    let eos_tok_prev: Vec<i32> = [prev[2], prev[3]]
+    assert eos_tok_prev[0] == 248044
+    assert eos_tok_prev[1] == 5
+    reset_seq_host_meta(mut state, 0)?
+    assert state.ple_prev[0] == 248044
+    assert state.ple_prev[1] == 248044
+}
+
+test "PLE hash rows match hand computed mixed modulo vocab plus offset" {
+    let state = fwd_host_state(1, 4)?
+    let tokens: Vec<i32> = [10, 20]
+    let prev = ple_prev_batch(state, 0, tokens)?
+    let rows = ple_lookup_rows(fwd_measured_cfg(), state, 0, tokens)?
+    let hand = fwd_hand_hash_rows(fwd_measured_cfg().ple, tokens, prev)
+    assert rows.len() == 32
+    assert hand.len() == 32
+    for i in 0..rows.len() {
+        assert rows[i] == hand[i]
+        let h = i % 16
+        let lo = fwd_measured_cfg().ple.head_offsets[h]
+        let hi = lo + fwd_measured_cfg().ple.head_vocab_sizes[h]
+        assert rows[i].to_u64() >= lo
+        assert rows[i].to_u64() < hi
+    }
+}
+
+test "ple_scale_from_fd returns none or the stored F32 scale" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemoptx-ple-scale")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let none_path = dir.join("none.gguf")?
+        std.sys.Fs.write(none_path, fwd_scale_gguf(false, 0))?
+        let none_header = read_gguf_header(none_path)?
+        let none_fd = std.sys.Fs.open(none_path, .Read)?
+        defer std.sys.Fs.close_quiet(move none_fd)
+        let none = ple_scale_from_fd(none_fd, none_header)?
+        assert none is .None
+        let some_path = dir.join("some.gguf")?
+        std.sys.Fs.write(some_path, fwd_scale_gguf(true, 0x3f800000))?
+        let some_header = read_gguf_header(some_path)?
+        let some_fd = std.sys.Fs.open(some_path, .Read)?
+        defer std.sys.Fs.close_quiet(move some_fd)
+        let some = ple_scale_from_fd(some_fd, some_header)?
+        let .Some(scale_v) = some else {
+            assert false
+            return
+        }
+        assert scale_v == 1.0
+    }
+}
+
+test "PLE conv assemble and store shift history across tokens" {
+    let hist: Vec<f32> = []
+    for c in 0..4 {
+        for u in 0..9 {
+            hist.push((c * 9 + u).to_f32())
+        }
+    }
+    let norm: Vec<f32> = [100.0, 101.0, 102.0, 103.0]
+    let sx = ple_conv_assemble_host(hist, norm, 4, 9, 1)
+    for c in 0..4 {
+        for u in 0..9 {
+            assert sx[c * 10 + u] == hist[c * 9 + u]
+        }
+        assert sx[c * 10 + 9] == norm[c]
+    }
+    let stored = ple_conv_store_host(sx, 4, 9, 1)
+    for c in 0..4 {
+        for u in 0..9 {
+            assert stored[c * 9 + u] == sx[c * 10 + 1 + u]
+        }
+    }
+    let sx3: Vec<f32> = []
+    for c in 0..4 {
+        for u in 0..12 {
+            sx3.push((c * 20 + u).to_f32())
+        }
+    }
+    let stored3 = ple_conv_store_host(sx3, 4, 9, 3)
+    assert stored3.len() == 36
+    assert stored3[0] == 3.0
+    assert stored3[8] == 11.0
+    let sx12: Vec<f32> = []
+    for c in 0..4 {
+        for u in 0..21 {
+            sx12.push((c * 30 + u).to_f32())
+        }
+    }
+    let stored12 = ple_conv_store_host(sx12, 4, 9, 12)
+    assert stored12[0] == 12.0
+    assert stored12[8] == 20.0
+    let rolled = hist.clone()
+    for t in 0..10 {
+        let col: Vec<f32> = [t.to_f32(), t.to_f32() + 1.0, t.to_f32() + 2.0, t.to_f32() + 3.0]
+        let sx_t = ple_conv_assemble_host(rolled, col, 4, 9, 1)
+        rolled = ple_conv_store_host(sx_t, 4, 9, 1)
+    }
+    let wide_norm: Vec<f32> = []
+    for t in 0..10 {
+        wide_norm.push(t.to_f32())
+        wide_norm.push(t.to_f32() + 1.0)
+        wide_norm.push(t.to_f32() + 2.0)
+        wide_norm.push(t.to_f32() + 3.0)
+    }
+    let sx10 = ple_conv_assemble_host(hist, wide_norm, 4, 9, 10)
+    let stored10 = ple_conv_store_host(sx10, 4, 9, 10)
+    assert rolled.len() == stored10.len()
+    for i in 0..rolled.len() {
+        assert rolled[i] == stored10[i]
+    }
+}
+
+test "PLE guard rejections cover layer tokens seqs and bad plans" {
+    let weights = fwd_plan_weights()?
+    let cfg = fwd_measured_cfg()
+    assert catch_plan_ple(cfg, weights, 0, 1) is .NotPleLayer { layer: 0 }
+    assert catch_plan_ple(cfg, weights, 1, 0) is .UnsupportedTokens { tokens: 0 }
+    let state1 = fwd_host_state(1, 1)?
+    assert catch_scope(state1, 0, 2) is .TokensExceedMax { tokens: 2, max_tokens: 1 }
+    let state2 = fwd_host_state(2, 1)?
+    assert catch_scope(state2, 0, 1) is .SeqUnsupported { n_seqs: 2 }
+    let plan = plan_ple_block(cfg, weights, 1, 1)?
+    let bad_zero = plan.clone()
+    bad_zero.steps[11].n = 0
+    assert !validate_ple_plan(bad_zero)
+    let bad_kern = plan.clone()
+    bad_kern.steps[9].kern = 3
+    assert !validate_ple_plan(bad_kern)
+    let bad_dil = plan.clone()
+    bad_dil.steps[9].dil = 2
+    assert !validate_ple_plan(bad_dil)
+}
+
+test "Layer 1 subset byte math matches resident PLE and stage totals" {
+    let weights = fwd_plan_weights()?
+    assert weights.layers[1].resident_bytes == 88982272
+    assert layer1_resident_bytes_of(weights) == 88982272
+    assert layer1_ple_bytes_of(weights) == 42106880
+    assert weights.stage.bytes == 16318464
+    assert LAYER1_RESIDENT_BYTES == 88982272
+    assert LAYER1_PLE_BYTES == 42106880
+    assert LAYER1_STAGE_BYTES == 16318464
+    assert LAYER1_DEVICE_BYTES == 105300736
+    assert weights.layers[1].resident_bytes + weights.stage.bytes == 105300736
+}
+
+test "live state budget uses reserve and fits measured free VRAM" {
+    let weights = fwd_plan_weights()?
+    let params = StateParams {
+        n_seqs: 1,
+        max_ctx: 16,
+        max_tokens: 1,
+        n_logit_rows: 1,
+        vocab_size: 248320,
+    }
+    let st = plan_qwen4_state(fwd_measured_cfg(), params)?
+    let needed = live_layer1_needed(weights, st, LIVE_STATE_RESERVE)
+    assert LIVE_STATE_RESERVE == 67108864
+    assert LIVE_STATE_RESERVE != 268435456
+    assert needed < LIVE_FREE_BYTES
+    assert needed == weights.layers[1].resident_bytes + weights.stage.bytes + st.device_bytes + 67108864
+}
+
+test "failing PLE lookup leaves token history unchanged" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemoptx-ple-lookup-fail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("missing.gguf")?
+        std.sys.Fs.write(path, fwd_scale_gguf(false, 0))?
+        let header = read_gguf_header(path)?
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let state = fwd_host_state(1, 1)?
+        let before0 = state.ple_prev[0]
+        let before1 = state.ple_prev[1]
+        let tokens: Vec<i32> = [10]
+        let err = catch_lookup(fd, header, fwd_measured_cfg(), state, 0, tokens)
+        assert err is .Ple { source: .BadShape } || err is .Ple { source: .RowOutOfRange } || err is .Ple { source: .MissingTensor }
+        assert state.ple_prev[0] == before0
+        assert state.ple_prev[1] == before1
+    }
+}
+
+test "synthetic small PLE host reference matches independent stage values" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemoptx-ple-tiny")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tiny.gguf")?
+        std.sys.Fs.write(path, fwd_tiny_ple_gguf())?
+        let header = read_gguf_header(path)?
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let cfg = fwd_measured_cfg()
+        cfg.ple = fwd_tiny_ple()
+        let state = fwd_host_state(1, 4)?
+        let w = fwd_tiny_ple_weights()
+        let hist = zeros_f32(9 * 8)
+        let tokens1: Vec<i32> = [3]
+        let embd1 = ple_lookup_host(fd, header, cfg, state, 0, tokens1)?
+        assert embd1.len() == 128
+        let hidden1 = fwd_tiny_fill(8, 41)
+        let got1 = host_ple_block_ref(hidden1, embd1, w, hist, 1, 4, 2, 128, 4, 3, 0.000001)
+        let expect1 = fwd_ind_ple_block(hidden1, embd1, w, hist, 1, 0.000001)
+        assert fwd_close_vec(got1.ple_embd, expect1.ple_embd)
+        assert fwd_close_vec(got1.key, expect1.key)
+        assert fwd_close_vec(got1.query, expect1.query)
+        assert fwd_close_vec(got1.gated, expect1.gated)
+        assert fwd_close_vec(got1.conv_norm, expect1.conv_norm)
+        assert fwd_close_vec(got1.conv_out, expect1.conv_out)
+        assert fwd_close_vec(got1.silu_conv, expect1.silu_conv)
+        assert fwd_close_vec(got1.ple_out, expect1.ple_out)
+        let tokens4: Vec<i32> = [3, 7, 4, 5]
+        let prev4 = ple_prev_batch(state, 0, tokens4)?
+        let rows4 = ple_ngram_rows(cfg.ple, tokens4, prev4)?
+        let embd4 = ple_gather_rows_from_fd(fd, header, cfg.ple, rows4)?
+        assert embd4.len() == 512
+        let hidden4 = fwd_tiny_fill(32, 42)
+        let got4 = host_ple_block_ref(hidden4, embd4, w, hist, 4, 4, 2, 128, 4, 3, 0.000001)
+        let expect4 = fwd_ind_ple_block(hidden4, embd4, w, hist, 4, 0.000001)
+        assert fwd_close_vec(got4.ple_embd, expect4.ple_embd)
+        assert fwd_close_vec(got4.key, expect4.key)
+        assert fwd_close_vec(got4.query, expect4.query)
+        assert fwd_close_vec(got4.gated, expect4.gated)
+        assert fwd_close_vec(got4.conv_norm, expect4.conv_norm)
+        assert fwd_close_vec(got4.conv_out, expect4.conv_out)
+        assert fwd_close_vec(got4.silu_conv, expect4.silu_conv)
+        assert fwd_close_vec(got4.ple_out, expect4.ple_out)
+        assert got4.hist_out.len() == 72
+        let nonzero = false
+        for v in got4.ple_out {
+            if v != 0.0 {
+                nonzero = true
+            }
+        }
+        assert nonzero
+    }
+}
+
+test "n_past grows by T after a Layer 0 then Layer 1 chain" {
+    let state = fwd_host_state(1, 4)?
+    assert state.n_past[0] == 0
+    host_layer0_n_past(mut state, 3)?
+    host_layer1_n_past(mut state, 3, true)?
+    assert state.n_past[0] == 3
+    host_layer1_n_past(mut state, 1, false)?
+    assert state.n_past[0] == 4
 }
