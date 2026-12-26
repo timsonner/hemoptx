@@ -1,0 +1,404 @@
+namespace hemoptx
+
+priv fn http_limits() -> HttpLimits {
+    default_http_limits()
+}
+
+priv fn parse_req(raw: str) -> HttpRequest fails { HttpParseError } {
+    parse_http_request_bytes(std.bytes.of_str(raw), http_limits())?
+}
+
+priv fn parse_err(raw: str) -> HttpParseError {
+    try {
+        parse_http_request_bytes(std.bytes.of_str(raw), http_limits())?
+        HttpParseError.UnexpectedEof
+    } catch {
+        e => e
+    }
+}
+
+priv fn parse_err_limits(raw: str, limits: HttpLimits) -> HttpParseError {
+    try {
+        parse_http_request_bytes(std.bytes.of_str(raw), limits)?
+        HttpParseError.UnexpectedEof
+    } catch {
+        e => e
+    }
+}
+
+priv fn body_text(req: HttpRequest) -> str {
+    std.text.from_utf8_lossy(req.body)
+}
+
+priv fn bytes_text(buf: [u8]) -> str {
+    std.text.from_utf8_lossy(buf)
+}
+
+test "valid GET with query string and case-insensitive headers" {
+    let req = parse_req("GET /v1/models?limit=2&after=a HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nX-Request-Id: abc\r\n\r\n")?
+    assert req.method == "GET"
+    assert req.path == "/v1/models"
+    assert req.query == "limit=2&after=a"
+    assert req.version == "HTTP/1.1"
+    assert req.body.len() == 0
+    assert header_value(req, "host") is .Some(v) && v == "localhost"
+    assert header_value(req, "ACCEPT") is .Some(v) && v == "application/json"
+    assert header_value(req, "x-request-id") is .Some(v) && v == "abc"
+    assert header_value(req, "missing") is .None
+    assert wants_keep_alive(req)
+}
+
+test "valid POST with JSON body and content length" {
+    let raw = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: keep-alive\r\n\r\n{\"model\":\"demo\"}"
+    let req = parse_req(raw)?
+    assert req.method == "POST"
+    assert req.path == "/v1/chat/completions"
+    assert req.query == ""
+    assert body_text(req) == "{\"model\":\"demo\"}"
+    assert header_value(req, "content-type") is .Some(v) && v == "application/json"
+    assert wants_keep_alive(req)
+}
+
+test "connection close disables keep alive" {
+    let req = parse_req("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+    assert !wants_keep_alive(req)
+}
+
+test "chunked POST body with multiple hex chunks" {
+    let raw = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"
+    let req = parse_req(raw)?
+    assert req.method == "POST"
+    assert body_text(req) == "Wikipedia"
+}
+
+test "chunked body accepts uppercase hex and chunk extensions" {
+    let raw = "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: Chunked\r\n\r\nA;foo=bar\r\n0123456789\r\n0\r\n\r\n"
+    let req = parse_req(raw)?
+    assert body_text(req) == "0123456789"
+}
+
+test "malformed request lines fail BadRequest" {
+    assert parse_err("GET\r\nHost: localhost\r\n\r\n") is .BadRequest
+    assert parse_err("GET / HTTP/1.1 extra\r\nHost: localhost\r\n\r\n") is .BadRequest
+    assert parse_err("GET  HTTP/1.1\r\nHost: localhost\r\n\r\n") is .BadRequest
+    assert parse_err("GET / HTTP/1.1\r\nHost localhost\r\n\r\n") is .BadRequest
+    let ok = parse_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    assert ok.path == "/"
+}
+
+test "invalid HTTP version fails UnsupportedVersion" {
+    let err = parse_err("GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
+    assert err is .UnsupportedVersion
+    assert http_parse_error_status(err) == 505
+    let err2 = parse_err("GET / HTTP/2.0\r\nHost: localhost\r\n\r\n")
+    assert err2 is .UnsupportedVersion
+}
+
+test "missing Host fails BadRequest" {
+    let err = parse_err("GET / HTTP/1.1\r\nAccept: */*\r\n\r\n")
+    assert err is .BadRequest
+    assert http_parse_error_status(err) == 400
+}
+
+test "negative and overflowing Content-Length fail BadRequest" {
+    let neg = parse_err("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n")
+    assert neg is .BadRequest
+    let overflow = parse_err("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999999999999999999999\r\n\r\n")
+    assert overflow is .BadRequest
+    let junk = parse_err("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 12abc\r\n\r\nxx")
+    assert junk is .BadRequest
+}
+
+test "duplicate conflicting Content-Length fails BadRequest" {
+    let err = parse_err("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\na")
+    assert err is .BadRequest
+}
+
+test "identical duplicate Content-Length is accepted" {
+    let req = parse_req("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx")?
+    assert body_text(req) == "x"
+}
+
+test "Content-Length plus Transfer-Encoding is rejected as smuggling" {
+    let err = parse_err("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    assert err is .BadRequest
+}
+
+test "oversized headers fail HeadersTooLarge" {
+    let limits = http_limits()
+    limits.max_header_bytes = 32
+    limits.max_request_line_bytes = 4096
+    let raw = "GET / HTTP/1.1\r\nHost: localhost\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\n\r\n"
+    let err = parse_err_limits(raw, limits)
+    assert err is .HeadersTooLarge
+    assert http_parse_error_status(err) == 431
+}
+
+test "too many headers fail HeadersTooLarge" {
+    let limits = http_limits()
+    limits.max_headers = 2
+    let raw = "GET / HTTP/1.1\r\nHost: localhost\r\nA: 1\r\nB: 2\r\n\r\n"
+    let err = parse_err_limits(raw, limits)
+    assert err is .HeadersTooLarge
+}
+
+test "oversized request line fails HeadersTooLarge" {
+    let limits = http_limits()
+    limits.max_request_line_bytes = 16
+    let err = parse_err_limits("GET /too-long-path HTTP/1.1\r\nHost: localhost\r\n\r\n", limits)
+    assert err is .HeadersTooLarge
+}
+
+test "oversized Content-Length body fails PayloadTooLarge" {
+    let limits = http_limits()
+    limits.max_body_bytes = 4
+    let err = parse_err_limits("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello", limits)
+    assert err is .PayloadTooLarge
+    assert http_parse_error_status(err) == 413
+}
+
+test "oversized chunked body fails PayloadTooLarge" {
+    let limits = http_limits()
+    limits.max_body_bytes = 4
+    let err = parse_err_limits("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", limits)
+    assert err is .PayloadTooLarge
+}
+
+test "truncated headers and body fail UnexpectedEof" {
+    assert parse_err("GET / HTTP/1.1\r\nHost: localhost\r\n") is .UnexpectedEof
+    assert parse_err("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhel") is .UnexpectedEof
+    assert parse_err("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel") is .UnexpectedEof
+}
+
+test "malformed chunked encoding fails MalformedChunked" {
+    assert parse_err("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n") is .MalformedChunked
+    assert parse_err("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n") is .MalformedChunked
+}
+
+test "POST without length or chunked fails LengthRequired" {
+    let err = parse_err("POST / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert err is .LengthRequired
+    assert http_parse_error_status(err) == 411
+}
+
+test "response formatting emits status length and close" {
+    let resp = response_text(200, "hello")
+    let raw = bytes_text(format_http_response(resp))
+    assert raw.starts_with("HTTP/1.1 200 OK\r\n")
+    assert raw.contains("Content-Type: text/plain; charset=utf-8\r\n")
+    assert raw.contains("Content-Length: 5\r\n")
+    assert raw.contains("Connection: close\r\n")
+    assert raw.ends_with("\r\n\r\nhello")
+}
+
+test "response_json sets application/json" {
+    let resp = response_json(201, "{\"ok\":true}")
+    assert resp.status == 201
+    assert resp.reason == "Created"
+    let raw = bytes_text(format_http_response(resp))
+    assert raw.contains("Content-Type: application/json\r\n")
+    assert raw.contains("Content-Length: 11\r\n")
+    assert raw.ends_with("{\"ok\":true}")
+}
+
+test "OpenAI-style error JSON escapes quotes and controls" {
+    let resp = response_error(400, "invalid_request_error", "bad \"quote\" and \\ slash")
+    let body = bytes_text(resp.body)
+    assert body == "{\"error\":{\"message\":\"bad \\\"quote\\\" and \\\\ slash\",\"type\":\"invalid_request_error\",\"code\":400}}"
+    let raw = bytes_text(format_http_response(resp))
+    assert raw.starts_with("HTTP/1.1 400 Bad Request\r\n")
+}
+
+test "SSE header and event formatting" {
+    let headers = bytes_text(format_sse_headers())
+    assert headers == "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n"
+    assert bytes_text(format_sse_data("hello")) == "data: hello\n\n"
+    assert bytes_text(format_sse_data("a\nb")) == "data: a\ndata: b\n\n"
+    assert bytes_text(format_sse_done()) == "data: [DONE]\n\n"
+    let w = SseWriter { headers_written: false }
+    assert !w.headers_written
+}
+
+test "route_request matches method and path" {
+    let routes: Vec<Route> = []
+    routes.push(Route { method: "GET", path: "/v1/models" })
+    routes.push(Route { method: "POST", path: "/v1/chat/completions" })
+    let get = parse_req("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    assert route_request(routes, get) is .Found { index } && index == 0
+    let post = parse_req("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")?
+    assert route_request(routes, post) is .Found { index } && index == 1
+    let wrong = parse_req("GET /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    assert route_request(routes, wrong) is .MethodNotAllowed
+    let missing = parse_req("GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    assert route_request(routes, missing) is .NotFound
+}
+
+test "default limits match the documented bounds" {
+    let limits = default_http_limits()
+    assert limits.max_request_line_bytes == 4096
+    assert limits.max_header_bytes == 16384
+    assert limits.max_headers == 64
+    assert limits.max_body_bytes == 4194304
+}
+
+priv fn read_until_close(conn: std.os.Fd) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = buf.read_from_fd_upto(conn, 4096)?
+        if n == 0 {
+            break std.bytes.Bytes.into_vec(move buf)
+        }
+        continue
+    }
+}
+
+priv fn serve_json_once(listener: HttpListener, limits: HttpLimits, status: u16, json_body: str) -> HttpRequest needs { std.os.Libc } fails { HttpParseError, HttpIoError } {
+    let conn = accept_one(listener)?
+    defer close_http_conn(move conn)
+    let req = read_http_request(conn, limits)?
+    write_http_response(conn, response_json(status, json_body), limits)?
+    req
+}
+
+priv fn serve_sse_once(listener: HttpListener, limits: HttpLimits, payload: str) -> HttpRequest needs { std.os.Libc } fails { HttpParseError, HttpIoError } {
+    let conn = accept_one(listener)?
+    defer close_http_conn(move conn)
+    let req = read_http_request(conn, limits)?
+    if !write_sse_headers(conn, limits) {
+        fail HttpIoError.Write
+    }
+    if !write_sse_data(conn, payload, limits) {
+        fail HttpIoError.Write
+    }
+    if !write_sse_done(conn, limits) {
+        fail HttpIoError.Write
+    }
+    req
+}
+
+test "loopback GET and POST round trip on ephemeral port" {
+    provide { std.os.Libc } {
+        let limits = default_http_limits()
+        let listener = bind_http_listener("127.0.0.1", 0)?
+        defer close_http_listener(move listener)
+        assert listener.port != 0
+        assert listener.host == "127.0.0.1"
+        let client = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        defer close_http_conn(move client)
+        std.os.send_all(client, "GET /v1/models?limit=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        let req = serve_json_once(listener, limits, 200, "{\"object\":\"list\"}")?
+        assert req.method == "GET"
+        assert req.path == "/v1/models"
+        assert req.query == "limit=1"
+        let reply = read_until_close(client)?
+        let text = bytes_text(reply)
+        assert text.starts_with("HTTP/1.1 200 OK\r\n")
+        assert text.contains("Content-Type: application/json\r\n")
+        assert text.contains("Connection: close\r\n")
+        assert text.ends_with("{\"object\":\"list\"}")
+        let client2 = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        defer close_http_conn(move client2)
+        std.os.send_all(client2, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"hello\":\"x\"}\n")?
+        let req2 = serve_sse_once(listener, limits, "tick")?
+        assert req2.method == "POST"
+        assert req2.path == "/v1/chat/completions"
+        assert body_text(req2) == "{\"hello\":\"x\"}\n"
+        let reply2 = read_until_close(client2)?
+        let text2 = bytes_text(reply2)
+        assert text2.starts_with("HTTP/1.1 200 OK\r\n")
+        assert text2.contains("Content-Type: text/event-stream\r\n")
+        assert text2.contains("data: tick\n\n")
+        assert text2.contains("data: [DONE]\n\n")
+        let routes: Vec<Route> = []
+        routes.push(Route { method: "POST", path: "/v1/chat/completions" })
+        assert route_request(routes, req2) is .Found { index } && index == 0
+    }
+}
+
+test "bind empty host defaults to loopback" {
+    provide { std.os.Libc } {
+        let listener = bind_http_listener("", 0)?
+        defer close_http_listener(move listener)
+        assert listener.host == "127.0.0.1"
+        assert listener.port != 0
+        let custom = bind_http_listener_with("127.0.0.1", 0, default_http_limits())?
+        defer close_http_listener(move custom)
+        assert custom.port != 0
+    }
+}
+
+test "write_sse helpers report success on a live loopback socket" {
+    provide { std.os.Libc } {
+        let limits = default_http_limits()
+        let listener = bind_http_listener_with("127.0.0.1", 0, limits)?
+        defer close_http_listener(move listener)
+        let client = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        defer close_http_conn(move client)
+        {
+            let conn = accept_one(listener)?
+            defer close_http_conn(move conn)
+            assert write_sse_headers(conn, limits)
+            assert write_sse_data(conn, "ping", limits)
+            assert write_sse_done(conn, limits)
+        }
+        let reply = read_until_close(client)?
+        let text = bytes_text(reply)
+        assert text.contains("X-Accel-Buffering: no\r\n")
+        assert text.contains("data: ping\n\n")
+        assert text.contains("data: [DONE]\n\n")
+    }
+}
+
+priv fn sse_write_after_client_close(listener: HttpListener, limits: HttpLimits) -> bool needs { std.os.Libc } fails { HttpIoError, std.os.Errno } {
+    let client = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+    let conn = accept_one(listener) catch {
+        e => {
+            close_http_conn(move client)
+            fail e
+        },
+    }
+    defer close_http_conn(move conn)
+    close_http_conn(move client)
+    let chunk = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    loop (i: u64 = 0) {
+        if i >= 12 {
+            break
+        }
+        chunk.push(chunk.clone())
+        continue(i + 1)
+    }
+    if !write_sse_headers(conn, limits) {
+        return true
+    }
+    loop (n: u64 = 0) {
+        if n >= 64 {
+            break false
+        }
+        if !write_sse_data(conn, chunk, limits) {
+            break true
+        }
+        continue(n + 1)
+    }
+}
+
+test "write_sse_data reports disconnect after the client closes" {
+    provide { std.os.Libc } {
+        let limits = default_http_limits()
+        let listener = bind_http_listener_with("127.0.0.1", 0, limits)?
+        defer close_http_listener(move listener)
+        assert sse_write_after_client_close(listener, limits)?
+    }
+}
+
+test "parse error status mapping covers every variant" {
+    assert http_parse_error_status(.BadRequest) == 400
+    assert http_parse_error_status(.PayloadTooLarge) == 413
+    assert http_parse_error_status(.HeadersTooLarge) == 431
+    assert http_parse_error_status(.LengthRequired) == 411
+    assert http_parse_error_status(.UnsupportedVersion) == 505
+    assert http_parse_error_status(.MalformedChunked) == 400
+    assert http_parse_error_status(.UnexpectedEof) == 400
+    assert http_status_reason(404) == "Not Found"
+    assert http_status_reason(413) == "Payload Too Large"
+}
+
