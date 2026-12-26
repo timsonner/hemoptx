@@ -37,12 +37,71 @@ priv fn cmd_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             let _ = say("missing tensor\n")
             return 1
         },
+        LoadError.OutOfBounds => {
+            let _ = say("tensor slice out of bounds\n")
+            return 1
+        },
     }
     for t in header.tensors {
         if !allow_ggml_type(t.ggml_type) {
             let _ = say("${reject_message(t.ggml_type)}\n")
             return 1
         }
+    }
+    try {
+        let fd = std.sys.Fs.open(path, .Read) catch {
+            std.sys.IoError { .. } => fail LoadError.Io
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        for t in header.tensors {
+            let .Some(meta) = find_tensor(header, t.name) else {
+                fail LoadError.MissingTensor
+            }
+            let _ = tensor_file_offset(header, meta)?
+            let empty = read_tensor_slice_from_fd(fd, header, meta, 0, 0)?
+            if empty.len() != 0 {
+                fail LoadError.Io
+            }
+            let named_empty = read_named_tensor_slice(path, header, t.name, 0, 0)?
+            if named_empty.len() != 0 {
+                fail LoadError.Io
+            }
+            let slice_empty = read_tensor_slice(path, header, meta, 0, 0)?
+            if slice_empty.len() != 0 {
+                fail LoadError.Io
+            }
+            if meta.byte_len == 0 {
+                let full = read_tensor_bytes(path, header, meta)?
+                if full.len() != 0 {
+                    fail LoadError.Io
+                }
+                let named_full = read_named_tensor_bytes(path, header, t.name)?
+                if named_full.len() != 0 {
+                    fail LoadError.Io
+                }
+            }
+        }
+    } catch {
+        LoadError.Io => {
+            let _ = say("failed to read $path\n")
+            return 1
+        },
+        LoadError.BadGguf { status } => {
+            let _ = say("gguf inspect failed: $status\n")
+            return 1
+        },
+        LoadError.RejectedQuant { ggml_type: _, message } => {
+            let _ = say("$message\n")
+            return 1
+        },
+        LoadError.MissingTensor => {
+            let _ = say("missing tensor\n")
+            return 1
+        },
+        LoadError.OutOfBounds => {
+            let _ = say("tensor slice out of bounds\n")
+            return 1
+        },
     }
     if say("GGUF v${header.version} tensors=${header.tensor_count} alignment=${header.alignment}\n") != 0 {
         return 1

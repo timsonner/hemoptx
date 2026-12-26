@@ -6,6 +6,7 @@ pub enum LoadError {
     BadGguf { status: gguf.Status }
     RejectedQuant { ggml_type: u32, message: str }
     MissingTensor
+    OutOfBounds
 }
 
 @derive(Eq, Show)
@@ -41,6 +42,8 @@ pub struct ModelHeader {
     pub tensor_count: u64
     pub alignment: u64
     pub tensors: Vec<TensorMeta>
+    pub data_offset: u64
+    pub file_size: u64
 }
 
 priv const HEADER_READ_START: u64 = 65536
@@ -131,6 +134,8 @@ pub fn inspect_gguf_header(buf: [u8], file_size: u64) -> ModelHeader fails { Loa
         tensor_count: info.tensor_count,
         alignment: info.alignment,
         tensors: move tensors,
+        data_offset: info.data_offset,
+        file_size: file_size,
     }
 }
 
@@ -208,4 +213,76 @@ pub fn find_loaded(model: LoadedModel, name: str) -> Option<LoadedTensor> {
         }
     }
     .None
+}
+
+pub fn find_tensor(header: ModelHeader, name: str) -> Option<TensorMeta> {
+    for t in header.tensors {
+        if t.name == name {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+pub fn tensor_file_offset(header: ModelHeader, tensor: TensorMeta) -> u64 fails { LoadError } {
+    if tensor.offset > std.u64.MAX - header.data_offset {
+        fail .BadGguf { status: .TruncatedFile }
+    }
+    let abs_off = header.data_offset + tensor.offset
+    if abs_off > header.file_size || tensor.byte_len > header.file_size - abs_off {
+        fail .BadGguf { status: .TruncatedFile }
+    }
+    abs_off
+}
+
+pub fn read_tensor_slice_from_fd(fd: std.os.Fd, header: ModelHeader, tensor: TensorMeta, byte_offset: u64, byte_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
+    if !allow_ggml_type(tensor.ggml_type) {
+        fail .RejectedQuant { ggml_type: tensor.ggml_type, message: reject_message(tensor.ggml_type) }
+    }
+    if byte_offset > tensor.byte_len || byte_len > tensor.byte_len - byte_offset {
+        fail .OutOfBounds
+    }
+    let abs_off = tensor_file_offset(header, tensor)?
+    let slice_off = abs_off + byte_offset
+    if byte_len == 0 {
+        return []
+    }
+    let buf = std.bytes.Bytes.new()
+    let have: u64 = 0
+    while have < byte_len {
+        let n = std.sys.Fs.read_at(fd, slice_off + have, byte_len - have, mut buf) catch {
+            std.sys.IoError { .. } => fail .Io
+        }
+        if n == 0 {
+            fail .Io
+        }
+        have += n
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn read_tensor_slice(path: str, header: ModelHeader, tensor: TensorMeta, byte_offset: u64, byte_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { .. } => fail .Io
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    read_tensor_slice_from_fd(fd, header, tensor, byte_offset, byte_len)?
+}
+
+pub fn read_tensor_bytes(path: str, header: ModelHeader, tensor: TensorMeta) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
+    read_tensor_slice(path, header, tensor, 0, tensor.byte_len)?
+}
+
+pub fn read_named_tensor_slice(path: str, header: ModelHeader, name: str, byte_offset: u64, byte_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
+    let .Some(tensor) = find_tensor(header, name) else {
+        fail .MissingTensor
+    }
+    read_tensor_slice(path, header, tensor, byte_offset, byte_len)?
+}
+
+pub fn read_named_tensor_bytes(path: str, header: ModelHeader, name: str) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
+    let .Some(tensor) = find_tensor(header, name) else {
+        fail .MissingTensor
+    }
+    read_tensor_bytes(path, header, tensor)?
 }
