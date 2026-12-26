@@ -118,6 +118,92 @@ priv fn cmd_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         ConfigError.Invariant { key: _ } => true,
         ConfigError.HeaderTooLarge { header_bytes: _ } => true,
     }
+    let _ = try {
+        let w = std.bytes.Writer.new()
+        w.push_u16_le(0x3c00)
+        w.push_u16_le(0)
+        w.push_u32_le(0)
+        for _ in 0..16 {
+            w.push_u8(0)
+        }
+        let block = w.into_vec()
+        let decoded: Vec<f32> = []
+        dequant_q5_1_block(block, mut decoded)?
+        let row: Vec<f32> = []
+        dequant_q5_1_row(block, 32, mut row)?
+        let tokens: Vec<i32> = [1]
+        let tiny = PleConfig {
+            enabled: true,
+            layer: 1,
+            ngram_size: 2,
+            heads_per_ngram: 1,
+            n_heads: 1,
+            conv_kernel: 4,
+            eos_token_id: 2,
+            image_token_id: .None,
+            embd_token: 2,
+            head_dim: 32,
+            layer_multipliers: [3, 5],
+            head_offsets: [0],
+            head_vocab_sizes: [7],
+            table_rows: 7,
+        }
+        let prev = ple_prev_tokens(tiny, tokens)
+        let hashed = ple_ngram_rows(tiny, tokens, prev)?
+        let empty_rows: Vec<u32> = []
+        let gathered = ple_gather_rows(path, header, tiny, empty_rows)?
+        let fd = std.sys.Fs.open(path, .Read) catch {
+            std.sys.IoError { .. } => fail PleError.Io
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let gathered_fd = ple_gather_rows_from_fd(fd, header, tiny, empty_rows)?
+        let _ = decoded
+        let _ = row
+        let _ = hashed
+        let _ = gathered
+        let _ = gathered_fd
+        true
+    } catch {
+        PleError.BadLength => true,
+        PleError.PleDisabled => true,
+        PleError.MissingTensor => true,
+        PleError.UnsupportedType { ggml_type: _ } => true,
+        PleError.BadShape => true,
+        PleError.RowOutOfRange => true,
+        PleError.Io => true,
+        PleError.OutOfBounds => true,
+    }
+    let _ = try {
+        match read_model_config(path)? {
+            .Qwen4Exp { config } => {
+                if config.ple.enabled {
+                    let tokens: Vec<i32> = [1]
+                    let prev = ple_prev_tokens(config.ple, tokens)
+                    let _ = ple_ngram_rows(config.ple, tokens, prev)?
+                }
+                true
+            }
+        }
+    } catch {
+        ConfigError.Io => true,
+        ConfigError.BadGguf { status: _ } => true,
+        ConfigError.MissingArchitecture => true,
+        ConfigError.UnsupportedArchitecture { architecture: _ } => true,
+        ConfigError.MissingKey { key: _ } => true,
+        ConfigError.WrongType { key: _, found: _ } => true,
+        ConfigError.WrongArrayLength { key: _, expected: _, found: _ } => true,
+        ConfigError.OutOfRange { key: _ } => true,
+        ConfigError.Invariant { key: _ } => true,
+        ConfigError.HeaderTooLarge { header_bytes: _ } => true,
+        PleError.BadLength => true,
+        PleError.PleDisabled => true,
+        PleError.MissingTensor => true,
+        PleError.UnsupportedType { ggml_type: _ } => true,
+        PleError.BadShape => true,
+        PleError.RowOutOfRange => true,
+        PleError.Io => true,
+        PleError.OutOfBounds => true,
+    }
     if say("GGUF v${header.version} tensors=${header.tensor_count} alignment=${header.alignment}\n") != 0 {
         return 1
     }
