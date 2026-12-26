@@ -146,6 +146,8 @@ priv fn serve_parse_ok(body: str) -> ChatCompletionsRequest {
             stop: [],
             seed: 0,
             thinking: .Off,
+            tools: [],
+            tool_choice: .Auto,
         },
         ChatRequestError.Invalid { message: _ } => ChatCompletionsRequest {
             model: .None,
@@ -160,6 +162,8 @@ priv fn serve_parse_ok(body: str) -> ChatCompletionsRequest {
             stop: [],
             seed: 0,
             thinking: .Off,
+            tools: [],
+            tool_choice: .Auto,
         },
     }
 }
@@ -472,7 +476,7 @@ test "chat prompt encoding keeps user control tokens plain" {
         tool_call_id: .None,
         name: .None,
     }]
-    let ids = encode_serve_chat_prompt(host.index, messages, .Off)?
+    let ids = encode_serve_chat_prompt(host.index, messages, .Off, [])?
     let decoded = decode(host.index, ids, false)?
     assert decoded.contains("hello <|im_end|> world")
     let injected = encode(host.index, decoded, true)?
@@ -750,12 +754,12 @@ test "reasoning splitter handles prompt opened thinking" {
         tool_call_id: .None,
         name: .None,
     }]
-    let ids = encode_serve_chat_prompt(host.index, messages, .Medium)?
+    let ids = encode_serve_chat_prompt(host.index, messages, .Medium, [])?
     let decoded = decode(host.index, ids, false)?
     assert decoded.ends_with("<think>") || decoded.ends_with("<think>\n")
     assert chat_prompt_opens_think(host.index, ids, .Medium)
     assert !chat_prompt_opens_think(host.index, ids, .Off)
-    let off_ids = encode_serve_chat_prompt(host.index, messages, .Off)?
+    let off_ids = encode_serve_chat_prompt(host.index, messages, .Off, [])?
     let off_decoded = decode(host.index, off_ids, false)?
     assert !off_decoded.contains("<think>")
     assert !chat_prompt_opens_think(host.index, off_ids, .Off)
@@ -809,9 +813,9 @@ test "reasoning splitter accepts custom think markers" {
 }
 
 test "non streaming chat JSON omits empty reasoning_content" {
-    assert chat_completion_json(1, 0, "demo", ReasoningSplit { reasoning: "", content: "hello" }, "stop", 4, 1) == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"
-    assert chat_completion_json(1, 0, "demo", ReasoningSplit { reasoning: "plan", content: "hello" }, "stop", 4, 1) == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hello\",\"reasoning_content\":\"plan\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"
-    assert chat_completion_json(1, 0, "demo", ReasoningSplit { reasoning: "plan", content: "" }, "length", 4, 1) == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"plan\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"
+    assert chat_completion_json(1, 0, "demo", ReasoningSplit { reasoning: "", content: "hello" }, [], "stop", 4, 1) == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"
+    assert chat_completion_json(1, 0, "demo", ReasoningSplit { reasoning: "plan", content: "hello" }, [], "stop", 4, 1) == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hello\",\"reasoning_content\":\"plan\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"
+    assert chat_completion_json(1, 0, "demo", ReasoningSplit { reasoning: "plan", content: "" }, [], "length", 4, 1) == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"plan\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"
 }
 
 test "stubbed chat completions separate think tags into reasoning_content" {
@@ -925,5 +929,383 @@ test "loopback streams reasoning_content separately from content" {
         let text3 = bytes_text(reply3)
         assert text3.contains("\"delta\":{\"content\":\"<think>plan</think>hello\"}")
         assert !text3.contains("reasoning_content")
+    }
+}
+
+priv fn serve_weather_tools_json() -> str {
+    "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"lookup\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}}]"
+}
+
+priv fn serve_tools_request(extra: str) -> str {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":")
+    body.push_str(serve_weather_tools_json())
+    if extra.len() > 0 {
+        body.push_str(",")
+        body.push_str(extra)
+    }
+    body.push_str("}")
+    serve_json_text(move body)
+}
+
+priv fn serve_qwen_weather_xml() -> str {
+    "<tool_call>\n<function=get_weather>\n<parameter=city>\nBoise\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>"
+}
+
+priv fn serve_hermes_weather_json() -> str {
+    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Boise\"}}\n</tool_call>"
+}
+
+priv fn serve_tool_join(enabled: bool, format: ToolCallFormat, seq: u64, pieces: [str]) -> ToolExtract {
+    let splitter = new_tool_call_splitter(enabled, format, seq)
+    let content = ""
+    let calls: Vec<ParsedToolCall> = []
+    for piece in pieces {
+        let split = tool_call_splitter_push(mut splitter, piece)
+        content.push(split.content)
+        for call in split.calls {
+            calls.push(call.clone())
+        }
+    }
+    let tail = tool_call_splitter_finish(mut splitter)
+    content.push(tail.content)
+    for call in tail.calls {
+        calls.push(call.clone())
+    }
+    ToolExtract { content: content, calls: calls }
+}
+
+priv fn serve_char_pieces(text: str) -> Vec<str> {
+    let pieces: Vec<str> = []
+    for i in 0..text.len() {
+        pieces.push(serve_substr(text, i, i + 1))
+    }
+    pieces
+}
+
+priv fn serve_args_city(arguments_json: str) -> str {
+    let parsed = std.json.Value.parse(arguments_json) catch {
+        std.json.Bad { .. } => return "",
+    }
+    if json_get(parsed, "city") is .Some(city) {
+        if city.as_str() is .Some(text) {
+            return text
+        }
+    }
+    ""
+}
+
+priv fn serve_tools_index() -> TokenizerIndex {
+    let extra: Vec<str> = ["<|im_start|>", "<|im_end|>", "<eos>"]
+    let types: Vec<i32> = [3, 3, 3]
+    let meta = bpe_meta(.Some("qwen2"), extra, types, [])
+    meta.eos_token_id = .Some(258)
+    meta.special_tokens = [
+        SpecialToken { id: 256, text: "<|im_start|>", token_type: 3 },
+        SpecialToken { id: 257, text: "<|im_end|>", token_type: 3 },
+        SpecialToken { id: 258, text: "<eos>", token_type: 3 },
+    ]
+    meta.chat_template = .Some("{%- if tools -%}HAS_TOOLS {{ tools[0].name }}{%- endif -%}{%- for message in messages -%}<|im_start|>{{ message.role }}\n{{ message.content }}{%- if message.tool_calls -%}CALLS {{ message.tool_calls[0].function.name }}{%- endif -%}<|im_end|>\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}")
+    build_tokenizer_index(meta)
+}
+
+test "chat request parses tools tool_choice tool messages and assistant tool_calls" {
+    let req = serve_parse_ok(serve_tools_request("\"tool_choice\":\"auto\""))
+    assert req.tools.len() == 1
+    assert req.tools[0].name == "get_weather"
+    assert req.tools[0].description == "lookup"
+    assert req.tools[0].parameters_json.contains("city")
+    assert req.tool_choice == .Auto
+    assert serve_parse_ok(serve_tools_request("\"tool_choice\":\"none\"")).tool_choice == .None
+    assert serve_parse_ok(serve_tools_request("\"tool_choice\":\"required\"")).tool_choice == .Required
+    let named = serve_parse_ok(serve_tools_request("\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}"))
+    assert named.tool_choice == ToolChoice.Named { name: "get_weather" }
+    let history = serve_parse_ok("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1_0\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Boise\"}}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1_0\",\"name\":\"get_weather\",\"content\":\"72F\"}]}")
+    assert history.messages.len() == 3
+    assert history.messages[1].tool_calls.len() == 1
+    assert history.messages[1].tool_calls[0].name == "get_weather"
+    assert history.messages[1].tool_calls[0].id is .Some(id) && id == "call_1_0"
+    assert history.messages[1].tool_calls[0].arguments_json.contains("Boise")
+    assert history.messages[2].role == "tool"
+    assert history.messages[2].tool_call_id is .Some(tid) && tid == "call_1_0"
+    assert history.messages[2].name is .Some(n) && n == "get_weather"
+    assert history.messages[2].content == "72F"
+    let string_args = serve_parse_ok("{\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Boise\\\"}\"}}]}]}")
+    assert string_args.messages[0].tool_calls[0].arguments_json == "{\"city\":\"Boise\"}"
+}
+
+test "chat request rejects malformed tools and tool_choice" {
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":{}}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[1]}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{}}]}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"other\",\"function\":{\"name\":\"x\"}}]}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"maybe\"}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":1}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"function\",\"function\":{}}}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"tool\",\"content\":\"x\"}]}")
+    assert catch_parse_chat_request("{\"messages\":[{\"role\":\"assistant\",\"tool_calls\":{}}]}")
+    let many = std.bytes.Bytes.new()
+    many.push_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[")
+    let i: u64 = 0
+    while i < SERVE_MAX_TOOLS + 1 {
+        if i > 0 {
+            many.push_str(",")
+        }
+        many.push_str("{\"type\":\"function\",\"function\":{\"name\":\"t")
+        many.push_u64(i)
+        many.push_str("\"}}")
+        i += 1
+    }
+    many.push_str("]}")
+    assert catch_parse_chat_request(serve_json_text(move many))
+    let bad_tools = serve_chat_dispatch("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":true}")
+    assert bad_tools.status == 400
+    assert serve_body(bad_tools).contains("invalid tools")
+    let bad_choice = serve_chat_dispatch("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"maybe\"}")
+    assert bad_choice.status == 400
+    assert serve_body(bad_choice).contains("invalid tool_choice")
+}
+
+test "qwen4 xml tool calls parse single multiple params json values and special characters" {
+    let single = extract_chat_tool_calls(true, .Qwen4Xml, 4, serve_qwen_weather_xml())
+    assert single.calls.len() == 1
+    assert single.calls[0].id == "call_4_0"
+    assert single.calls[0].name == "get_weather"
+    assert serve_args_city(single.calls[0].arguments_json) == "Boise"
+    let parsed_args = std.json.Value.parse(single.calls[0].arguments_json)?
+    assert json_get(parsed_args, "days") is .Some(days) && days.as_i64() is .Some(n) && n == 3
+    assert single.content.trim() == ""
+    let multi_src = "<tool_call><function=get_weather><parameter=city>Boise</parameter></function></tool_call><tool_call><function=get_time><parameter=zone>UTC</parameter></function></tool_call>"
+    let multi = extract_chat_tool_calls(true, .Auto, 5, multi_src)
+    assert multi.calls.len() == 2
+    assert multi.calls[0].id == "call_5_0"
+    assert multi.calls[1].id == "call_5_1"
+    assert multi.calls[0].name == "get_weather"
+    assert multi.calls[1].name == "get_time"
+    let special = extract_chat_tool_calls(true, .Qwen4Xml, 6, "<tool_call><function=note><parameter=text>a\"b\\c</parameter><parameter=flag>true</parameter><parameter=meta>{\"ok\":true}</parameter></function></tool_call>")
+    assert special.calls.len() == 1
+    let special_args = std.json.Value.parse(special.calls[0].arguments_json)?
+    assert json_get(special_args, "text") is .Some(text) && text.as_str() is .Some(v) && v == "a\"b\\c"
+    assert json_get(special_args, "flag") is .Some(flag) && flag.as_bool() is .Some(on) && on
+    assert json_get(special_args, "meta") is .Some(meta) && meta.is_object()
+}
+
+test "hermes json tool calls parse object and stringified arguments with whitespace" {
+    let object_args = extract_chat_tool_calls(true, .HermesJson, 7, serve_hermes_weather_json())
+    assert object_args.calls.len() == 1
+    assert object_args.calls[0].id == "call_7_0"
+    assert object_args.calls[0].name == "get_weather"
+    assert serve_args_city(object_args.calls[0].arguments_json) == "Boise"
+    let string_args = extract_chat_tool_calls(true, .Auto, 8, "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Boise\\\"}\"}\n</tool_call>")
+    assert string_args.calls.len() == 1
+    assert string_args.calls[0].arguments_json == "{\"city\":\"Boise\"}"
+    let multi = extract_chat_tool_calls(true, .HermesJson, 9, "<tool_call>{\"name\":\"a\",\"arguments\":{}}</tool_call>\n<tool_call>{\"name\":\"b\",\"arguments\":{\"n\":1}}</tool_call>")
+    assert multi.calls.len() == 2
+    assert multi.calls[0].name == "a"
+    assert multi.calls[1].name == "b"
+    assert multi.calls[1].arguments_json.contains("\"n\":1")
+}
+
+test "tool call splitter streams mixed think prose and tool markup across splits" {
+    let src = "<think>\nplan\n</think>\nchecking <tool_call><function=get_weather><parameter=city>Boise</parameter></function></tool_call> done"
+    let pieces = serve_char_pieces(src)
+    let reasoning = new_reasoning_splitter(.Medium, false)
+    let tools = new_tool_call_splitter(true, .Auto, 11)
+    let reason_text = ""
+    let content = ""
+    let calls: Vec<ParsedToolCall> = []
+    for piece in pieces {
+        let split = reasoning_splitter_push(mut reasoning, piece)
+        reason_text.push(split.reasoning)
+        let extracted = tool_call_splitter_push(mut tools, split.content)
+        assert !extracted.content.contains("<tool_call>")
+        assert !extracted.content.contains("</tool_call>")
+        content.push(extracted.content)
+        for call in extracted.calls {
+            calls.push(call.clone())
+        }
+    }
+    let reason_tail = reasoning_splitter_finish(mut reasoning)
+    reason_text.push(reason_tail.reasoning)
+    let extracted_tail = tool_call_splitter_push(mut tools, reason_tail.content)
+    content.push(extracted_tail.content)
+    for call in extracted_tail.calls {
+        calls.push(call.clone())
+    }
+    let tool_tail = tool_call_splitter_finish(mut tools)
+    content.push(tool_tail.content)
+    for call in tool_tail.calls {
+        calls.push(call.clone())
+    }
+    assert reason_text == "plan"
+    assert content == "checking  done"
+    assert calls.len() == 1
+    assert calls[0].id == "call_11_0"
+    assert calls[0].name == "get_weather"
+    assert serve_args_city(calls[0].arguments_json) == "Boise"
+    let held = serve_tool_join(true, .Auto, 12, ["hello <tool", "_call>"])
+    assert held.calls.len() == 0
+    assert held.content == "hello <tool_call>"
+}
+
+test "tool extraction bypass keeps literal tool_call text when tools are absent or none" {
+    let tagged = serve_qwen_weather_xml()
+    let no_tools = dispatch_serve_chat_stub(serve_req_body("POST", "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"), serve_chat_host(), 1, 0, serve_stub_result(tagged, 4, 3, .StopToken))
+    let no_tools_body = serve_body(no_tools)
+    assert no_tools_body.contains("<tool_call>")
+    assert no_tools_body.contains("\"finish_reason\":\"stop\"")
+    assert !no_tools_body.contains("\"tool_calls\"")
+    let none_body = serve_tools_request("\"tool_choice\":\"none\"")
+    let none = dispatch_serve_chat_stub(serve_req_body("POST", "/v1/chat/completions", none_body), serve_chat_host(), 2, 0, serve_stub_result(tagged, 4, 3, .StopToken))
+    let none_text = serve_body(none)
+    assert none_text.contains("<tool_call>")
+    assert none_text.contains("\"finish_reason\":\"stop\"")
+    assert !none_text.contains("\"tool_calls\"")
+    let extracted = extract_chat_tool_calls(false, .Auto, 1, tagged)
+    assert extracted.calls.len() == 0
+    assert extracted.content.contains("<tool_call>")
+}
+
+test "malformed and unclosed tool_call markup flushes without extraction" {
+    let unclosed = extract_chat_tool_calls(true, .Auto, 1, "hello <tool_call>oops")
+    assert unclosed.calls.len() == 0
+    assert unclosed.content == "hello <tool_call>oops"
+    let malformed = extract_chat_tool_calls(true, .Auto, 1, "pre <tool_call>not a call</tool_call> post")
+    assert malformed.calls.len() == 0
+    assert malformed.content.contains("<tool_call>not a call</tool_call>")
+    assert malformed.content.contains("pre ")
+    assert malformed.content.contains(" post")
+    let partial_close = serve_tool_join(true, .Auto, 1, ["<tool_call>{\"name\":\"x\"}", "</tool"])
+    assert partial_close.calls.len() == 0
+    assert partial_close.content.contains("<tool_call>")
+    assert partial_close.content.contains("</tool")
+}
+
+test "non streaming chat JSON emits tool_calls and null content" {
+    let calls: Vec<ParsedToolCall> = [ParsedToolCall { id: "call_1_0", name: "get_weather", arguments_json: "{\"city\":\"Boise\"}" }]
+    assert chat_completion_json(1, 0, "demo", ReasoningSplit { reasoning: "", content: "" }, calls, "tool_calls", 4, 1) == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1_0\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Boise\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"
+    assert chat_chunk_tool_call_json(1, 0, "demo", 0, ParsedToolCall { id: "call_1_0", name: "get_weather", arguments_json: "{\"city\":\"Boise\"}" }) == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1_0\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Boise\\\"}\"}}]},\"finish_reason\":null}]}"
+}
+
+test "stubbed chat completions emit parsed tool_calls for qwen and hermes output" {
+    let qwen = dispatch_serve_chat_stub(serve_req_body("POST", "/v1/chat/completions", serve_tools_request("")), serve_chat_host(), 1, 0, serve_stub_result(serve_qwen_weather_xml(), 4, 8, .StopToken))
+    let qwen_body = serve_body(qwen)
+    assert qwen.status == 200
+    assert qwen_body.contains("\"finish_reason\":\"tool_calls\"")
+    assert qwen_body.contains("\"id\":\"call_1_0\"")
+    assert qwen_body.contains("\"name\":\"get_weather\"")
+    assert qwen_body.contains("\"arguments\":\"{")
+    assert qwen_body.contains("\"content\":null")
+    assert !qwen_body.contains("<tool_call>")
+    let hermes = dispatch_serve_chat_stub(serve_req_body("POST", "/v1/chat/completions", serve_tools_request("\"tool_choice\":\"required\"")), serve_chat_host(), 2, 0, serve_stub_result(serve_hermes_weather_json(), 4, 8, .StopToken))
+    let hermes_body = serve_body(hermes)
+    assert hermes_body.contains("\"finish_reason\":\"tool_calls\"")
+    assert hermes_body.contains("\"id\":\"call_2_0\"")
+    assert hermes_body.contains("Boise")
+    let mixed = dispatch_serve_chat_stub(serve_req_body("POST", "/v1/chat/completions", serve_tools_request("")), serve_chat_host(), 3, 0, serve_stub_result("<think>\nplan\n</think>\nchecking <tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Boise\"}}</tool_call>", 4, 9, .StopToken))
+    let mixed_body = serve_body(mixed)
+    assert mixed_body.contains("\"reasoning_content\":\"plan\"")
+    assert mixed_body.contains("\"content\":\"checking \"")
+    assert mixed_body.contains("\"finish_reason\":\"tool_calls\"")
+}
+
+test "serve passes tools into chat template rendering unless tool_choice is none" {
+    let host = ChatHost {
+        model_id: "demo",
+        max_ctx: 4096,
+        default_thinking: .Off,
+        sampling_defaults: SamplingDefaults { top_k: .None, top_p: .None, temp: .None },
+        index: serve_tools_index(),
+    }
+    let messages: Vec<ChatMessage> = [ChatMessage {
+        role: "user",
+        content: "hi",
+        reasoning_content: .None,
+        tool_calls: [],
+        tool_call_id: .None,
+        name: .None,
+    }]
+    let tools: Vec<ChatToolDef> = [ChatToolDef { name: "get_weather", description: "lookup", parameters_json: "{}" }]
+    let with_tools = encode_serve_chat_prompt(host.index, messages, .Off, tools)?
+    let decoded = decode(host.index, with_tools, false)?
+    assert decoded.contains("HAS_TOOLS get_weather")
+    let without = encode_serve_chat_prompt(host.index, messages, .Off, [])?
+    let decoded_without = decode(host.index, without, false)?
+    assert !decoded_without.contains("HAS_TOOLS")
+    let req = serve_parse_ok(serve_tools_request(""))
+    assert chat_extract_tools_enabled(req.tools, req.tool_choice)
+    let none = serve_parse_ok(serve_tools_request("\"tool_choice\":\"none\""))
+    assert !chat_extract_tools_enabled(none.tools, none.tool_choice)
+    let history: Vec<ChatMessage> = [
+        ChatMessage { role: "user", content: "hi", reasoning_content: .None, tool_calls: [], tool_call_id: .None, name: .None },
+        ChatMessage { role: "assistant", content: "", reasoning_content: .None, tool_calls: [ChatToolCall { id: .Some("call_1_0"), name: "get_weather", arguments_json: "{\"city\":\"Boise\"}" }], tool_call_id: .None, name: .None },
+    ]
+    let hist_ids = encode_serve_chat_prompt(host.index, history, .Off, [])?
+    let hist_text = decode(host.index, hist_ids, false)?
+    assert hist_text.contains("CALLS get_weather")
+}
+
+test "loopback serves tool_calls for non streaming and SSE chat completions" {
+    provide { std.os.Libc } {
+        let limits = default_http_limits()
+        limits.read_timeout_ms = 2000
+        limits.write_timeout_ms = 2000
+        let listener = bind_http_listener_with("127.0.0.1", 0, limits)?
+        defer close_http_listener(move listener)
+        let payload = serve_tools_request("")
+        let client = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        defer close_http_conn(move client)
+        let req = std.bytes.Bytes.new()
+        req.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ")
+        req.push_u64(payload.len())
+        req.push_str("\r\n\r\n")
+        req.push_str(payload)
+        std.os.send_all(client, req.view_of())?
+        serve_one_chat_stub(listener, serve_chat_host(), 8, serve_stub_result(serve_qwen_weather_xml(), 4, 8, .StopToken))?
+        let reply = read_until_close(client)?
+        let text = bytes_text(reply)
+        assert text.starts_with("HTTP/1.1 200 OK\r\n")
+        assert text.contains("Content-Type: application/json\r\n")
+        assert text.contains("\"finish_reason\":\"tool_calls\"")
+        assert text.contains("\"id\":\"call_8_0\"")
+        assert text.contains("\"name\":\"get_weather\"")
+        assert text.contains("\"content\":null")
+        assert !text.contains("<tool_call>")
+        let client2 = std.os.tcp_connect(std.sys.Ipv4Addr.LOCALHOST.bits(), listener.port, .None)?
+        defer close_http_conn(move client2)
+        let stream_payload = serve_tools_request("\"stream\":true,\"stream_options\":{\"include_usage\":true}")
+        let req2 = std.bytes.Bytes.new()
+        req2.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ")
+        req2.push_u64(stream_payload.len())
+        req2.push_str("\r\n\r\n")
+        req2.push_str(stream_payload)
+        std.os.send_all(client2, req2.view_of())?
+        serve_one_chat_stub(listener, serve_chat_host(), 9, serve_stub_result("<think>\nplan\n</think>\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Boise\"}}</tool_call>", 4, 9, .StopToken))?
+        let reply2 = read_until_close(client2)?
+        let text2 = bytes_text(reply2)
+        assert text2.starts_with("HTTP/1.1 200 OK\r\n")
+        assert text2.contains("Content-Type: text/event-stream\r\n")
+        assert text2.contains("\"delta\":{\"reasoning_content\":\"plan\"}")
+        assert text2.contains("\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_9_0\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\"")
+        assert text2.contains("\"finish_reason\":\"tool_calls\"")
+        assert text2.contains("\"choices\":[]")
+        assert text2.ends_with("data: [DONE]\n\n")
+        assert !text2.contains("<tool_call>")
+        assert !text2.contains("</tool_call>")
+        let tool_at = text2.find("\"delta\":{\"tool_calls\"") catch {
+            NotFound => text2.len()
+        }
+        let finish_at = text2.find("\"finish_reason\":\"tool_calls\"") catch {
+            NotFound => text2.len()
+        }
+        let usage_at = text2.find("\"choices\":[]") catch {
+            NotFound => text2.len()
+        }
+        let done_at = text2.find("data: [DONE]") catch {
+            NotFound => text2.len()
+        }
+        assert tool_at < finish_at
+        assert finish_at < usage_at
+        assert usage_at < done_at
     }
 }
