@@ -981,9 +981,19 @@ priv fn cmd_forward(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.me
     }
 }
 
+priv fn link_sample_engine() {
+    let logits: Vec<f32> = [1.0]
+    let recent: [u32] = []
+    let sampler = new_sampler(0)
+    let _ = argmax_token(logits) ?? 0
+    let _ = sample_token(mut sampler, logits, recent, default_sample_params()) ?? 0
+    let _ = sample_token(mut sampler, logits, recent, greedy_sample_params()) ?? 0
+}
+
 pub fn main() -> u8 needs { std.sys.Host, std.sys.Env } {
     provide { std.mem.Arena, Dyn, std.Unsafe } {
         provide { Driver } {
+            link_sample_engine()
             let args = std.os.args()
             if args.len() == 0 {
                 return say(usage())
