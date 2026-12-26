@@ -1,0 +1,427 @@
+namespace hemoptx
+
+@derive(Eq, Show)
+pub enum DecodeError {
+    EmptyPrompt
+    InvalidConfig
+    ContextTooSmall
+    Forward { err: ForwardError }
+    Sample { err: SampleError }
+    Tokenizer { err: TokenizerError }
+    StepperFailed { message: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FinishReason {
+    StopToken
+    StopString
+    Length
+    ContextFull
+    Cancelled
+}
+
+pub struct DecodeConfig {
+    pub max_new_tokens: u32
+    pub max_ctx: u32
+    pub prefill_chunk: u32
+    pub sample_params: SampleParams
+    pub seed: u64
+    pub stop_token_ids: Vec<u32>
+    pub stop_strings: Vec<str>
+    pub skip_special_tokens: bool = true
+}
+
+pub struct DecodeResult {
+    pub generated_ids: Vec<u32>
+    pub text: str
+    pub prompt_tokens: u32
+    pub generated_tokens: u32
+    pub finish_reason: FinishReason
+    pub matched_stop_string: Option<str>
+}
+
+priv struct StopStringBuffer {
+    pending: str
+    emitted: str
+    stops: Vec<str>
+    max_stop_len: u64
+    matched: Option<str>
+    hit: bool
+}
+
+priv struct StopHit {
+    at: u64
+    text: str
+}
+
+@derive(Copy)
+priv struct StreamEmit {
+    cancelled: bool
+    stop_hit: bool
+}
+
+priv fn decode_substr(text: str, from: u64, to: u64) -> str {
+    let bytes = std.bytes.of_str(text)
+    let piece = bytes.slice(from, to)
+    std.text.from_utf8_lossy(piece)
+}
+
+priv fn decode_active_stops(stops: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in stops {
+        if s.len() > 0 {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn decode_max_stop_len(stops: [str]) -> u64 {
+    let n: u64 = 0
+    for s in stops {
+        if s.len() > n {
+            n = s.len()
+        }
+    }
+    n
+}
+
+priv fn new_stop_string_buffer(stops: [str]) -> StopStringBuffer {
+    let active = decode_active_stops(stops)
+    StopStringBuffer {
+        pending: "",
+        emitted: "",
+        max_stop_len: decode_max_stop_len(active),
+        stops: move active,
+        matched: .None,
+        hit: false,
+    }
+}
+
+priv fn decode_find_stop(buf: str, stops: [str]) -> Option<StopHit> {
+    let found = false
+    let best_at: u64 = 0
+    let best_len: u64 = 0
+    let best: str = ""
+    for s in stops {
+        if buf.contains(s) {
+            let at = buf.find(s) catch {
+                NotFound => 0
+            }
+            if !found || at < best_at || (at == best_at && s.len() > best_len) {
+                found = true
+                best_at = at
+                best_len = s.len()
+                best = s.clone()
+            }
+        }
+    }
+    if found {
+        .Some(StopHit { at: best_at, text: best })
+    } else {
+        .None
+    }
+}
+
+priv fn decode_is_stop_prefix(tail: str, stops: [str]) -> bool {
+    if tail.len() == 0 {
+        return false
+    }
+    for s in stops {
+        if s.starts_with(tail) && tail.len() < s.len() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn decode_holdback_len(buf: str, stops: [str], max_stop_len: u64) -> u64 {
+    if buf.len() == 0 || max_stop_len <= 1 {
+        return 0
+    }
+    let cap = max_stop_len - 1
+    let hold: u64 = 0
+    let at: u64 = 0
+    while at < buf.len() {
+        if buf.is_char_boundary(at) {
+            let tail_len = buf.len() - at
+            if tail_len > 0 && tail_len <= cap {
+                let tail = decode_substr(buf, at, buf.len())
+                if decode_is_stop_prefix(tail, stops) && tail_len > hold {
+                    hold = tail_len
+                }
+            }
+        }
+        at += 1
+    }
+    hold
+}
+
+priv fn decode_emit_text(on_text: str -> bool, mut emitted: str, chunk: str) -> bool {
+    if chunk.len() == 0 {
+        return true
+    }
+    emitted.push(chunk)
+    on_text(chunk)
+}
+
+priv fn stop_buffer_take_match(mut buf: StopStringBuffer, hit: StopHit, on_text: str -> bool) -> StreamEmit {
+    let prefix = decode_substr(buf.pending, 0, hit.at)
+    buf.pending = ""
+    buf.matched = .Some(hit.text.clone())
+    buf.hit = true
+    let ok = decode_emit_text(on_text, mut buf.emitted, prefix)
+    StreamEmit { cancelled: !ok, stop_hit: true }
+}
+
+priv fn stop_buffer_push(mut buf: StopStringBuffer, piece: str, on_text: str -> bool) -> StreamEmit {
+    if buf.hit {
+        return StreamEmit { cancelled: false, stop_hit: true }
+    }
+    if piece.len() > 0 {
+        buf.pending.push(piece)
+    }
+    if buf.stops.len() == 0 {
+        let chunk = buf.pending.clone()
+        buf.pending = ""
+        let ok = decode_emit_text(on_text, mut buf.emitted, chunk)
+        return StreamEmit { cancelled: !ok, stop_hit: false }
+    }
+    if decode_find_stop(buf.pending, buf.stops) is .Some(hit) {
+        return stop_buffer_take_match(mut buf, hit, on_text)
+    }
+    let hold = decode_holdback_len(buf.pending, buf.stops, buf.max_stop_len)
+    if hold >= buf.pending.len() {
+        return StreamEmit { cancelled: false, stop_hit: false }
+    }
+    let emit_to = buf.pending.len() - hold
+    let chunk = decode_substr(buf.pending, 0, emit_to)
+    buf.pending = decode_substr(buf.pending, emit_to, buf.pending.len())
+    let ok = decode_emit_text(on_text, mut buf.emitted, chunk)
+    StreamEmit { cancelled: !ok, stop_hit: false }
+}
+
+priv fn stop_buffer_flush(mut buf: StopStringBuffer, on_text: str -> bool) -> StreamEmit {
+    if buf.hit {
+        buf.pending = ""
+        return StreamEmit { cancelled: false, stop_hit: true }
+    }
+    if buf.stops.len() > 0 {
+        if decode_find_stop(buf.pending, buf.stops) is .Some(hit) {
+            return stop_buffer_take_match(mut buf, hit, on_text)
+        }
+    }
+    let chunk = buf.pending.clone()
+    buf.pending = ""
+    let ok = decode_emit_text(on_text, mut buf.emitted, chunk)
+    StreamEmit { cancelled: !ok, stop_hit: false }
+}
+
+priv fn decode_is_stop_token(id: u32, stop_token_ids: [u32]) -> bool {
+    for s in stop_token_ids {
+        if s == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn decode_ids_to_i32(ids: [u32]) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for id in ids {
+        out.push(id.to_i32())
+    }
+    out
+}
+
+priv fn decode_copy_ids(ids: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for id in ids {
+        out.push(id)
+    }
+    out
+}
+
+priv fn decode_finish(move generated_ids: Vec<u32>, prompt_tokens: u32, finish_reason: FinishReason, buf: StopStringBuffer) -> DecodeResult {
+    DecodeResult {
+        generated_tokens: generated_ids.len().to_u32(),
+        generated_ids: move generated_ids,
+        text: buf.emitted.clone(),
+        prompt_tokens: prompt_tokens,
+        finish_reason: finish_reason,
+        matched_stop_string: buf.matched.clone(),
+    }
+}
+
+priv fn decode_flush_end(mut decoder: StreamDecoder, mut buf: StopStringBuffer, on_text: str -> bool, move generated_ids: Vec<u32>, prompt_tokens: u32, reason: FinishReason) -> DecodeResult {
+    let tail = flush(mut decoder)
+    let pushed = stop_buffer_push(mut buf, tail, on_text)
+    if pushed.stop_hit {
+        return decode_finish(move generated_ids, prompt_tokens, .StopString, buf)
+    }
+    let flushed = stop_buffer_flush(mut buf, on_text)
+    if flushed.stop_hit {
+        return decode_finish(move generated_ids, prompt_tokens, .StopString, buf)
+    }
+    if pushed.cancelled || flushed.cancelled {
+        return decode_finish(move generated_ids, prompt_tokens, .Cancelled, buf)
+    }
+    decode_finish(move generated_ids, prompt_tokens, reason, buf)
+}
+
+priv fn run_decode_loop(index: TokenizerIndex, prompt_ids: [u32], cfg: DecodeConfig, step_fn: ([i32]) -> Vec<f32> fails E, on_text: str -> bool) -> DecodeResult fails { DecodeError, E } {
+    if prompt_ids.len() == 0 {
+        fail .EmptyPrompt
+    }
+    if cfg.prefill_chunk < 1 {
+        fail .InvalidConfig
+    }
+    if cfg.max_ctx.to_u64() < prompt_ids.len() {
+        fail .ContextTooSmall
+    }
+    let sampler = new_sampler(cfg.seed)
+    let decoder = new_stream_decoder()
+    let recent_tokens = decode_copy_ids(prompt_ids)
+    let generated_ids: Vec<u32> = []
+    let buf = new_stop_string_buffer(cfg.stop_strings)
+    let prompt_tokens = prompt_ids.len().to_u32()
+    let last_logits: Vec<f32> = []
+    let at: u64 = 0
+    while at < prompt_ids.len() {
+        let remain = prompt_ids.len() - at
+        let take = if cfg.prefill_chunk.to_u64() < remain {
+            cfg.prefill_chunk.to_u64()
+        } else {
+            remain
+        }
+        let chunk_ids: Vec<u32> = []
+        for i in 0..take {
+            chunk_ids.push(prompt_ids[at + i])
+        }
+        let chunk = decode_ids_to_i32(chunk_ids)
+        last_logits = step_fn(chunk)?
+        at += take
+    }
+    if cfg.max_new_tokens == 0 {
+        return decode_finish(move generated_ids, prompt_tokens, .Length, buf)
+    }
+    if prompt_ids.len() >= cfg.max_ctx.to_u64() {
+        return decode_finish(move generated_ids, prompt_tokens, .ContextFull, buf)
+    }
+    let n_past = prompt_tokens
+    while generated_ids.len() < cfg.max_new_tokens.to_u64() && n_past < cfg.max_ctx {
+        let next_id = sample_token(mut sampler, last_logits, recent_tokens, cfg.sample_params) catch {
+            e => fail .Sample { err: e }
+        }
+        if decode_is_stop_token(next_id, cfg.stop_token_ids) {
+            return decode_flush_end(mut decoder, mut buf, on_text, move generated_ids, prompt_tokens, .StopToken)
+        }
+        generated_ids.push(next_id)
+        recent_tokens.push(next_id)
+        n_past += 1
+        let piece = push_token(mut decoder, index, next_id, cfg.skip_special_tokens) catch {
+            e => fail .Tokenizer { err: e }
+        }
+        let fed = stop_buffer_push(mut buf, piece, on_text)
+        if fed.stop_hit {
+            return decode_finish(move generated_ids, prompt_tokens, .StopString, buf)
+        }
+        if fed.cancelled {
+            return decode_flush_end(mut decoder, mut buf, on_text, move generated_ids, prompt_tokens, .Cancelled)
+        }
+        if generated_ids.len() >= cfg.max_new_tokens.to_u64() {
+            return decode_flush_end(mut decoder, mut buf, on_text, move generated_ids, prompt_tokens, .Length)
+        }
+        if n_past >= cfg.max_ctx {
+            return decode_flush_end(mut decoder, mut buf, on_text, move generated_ids, prompt_tokens, .ContextFull)
+        }
+        let one: Vec<i32> = [next_id.to_i32()]
+        last_logits = step_fn(one)?
+    }
+    if generated_ids.len() >= cfg.max_new_tokens.to_u64() {
+        return decode_flush_end(mut decoder, mut buf, on_text, move generated_ids, prompt_tokens, .Length)
+    }
+    decode_flush_end(mut decoder, mut buf, on_text, move generated_ids, prompt_tokens, .ContextFull)
+}
+
+priv fn decode_gpu_step(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg_model: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, tokens: [i32]) -> Vec<f32> needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { DecodeError } {
+    let res = run_forward(session, k, pk, ak, cfg_model, mut weights, mut state, fd, 0, tokens, 1, 1) catch {
+        e => fail .Forward { err: e }
+    }
+    res.logits
+}
+
+priv fn run_decode_gpu(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg_model: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, index: TokenizerIndex, prompt_ids: [u32], decode_cfg: DecodeConfig, on_text: str -> bool) -> DecodeResult needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { DecodeError } {
+    if prompt_ids.len() == 0 {
+        fail .EmptyPrompt
+    }
+    if decode_cfg.prefill_chunk < 1 {
+        fail .InvalidConfig
+    }
+    if decode_cfg.max_ctx.to_u64() < prompt_ids.len() {
+        fail .ContextTooSmall
+    }
+    let sampler = new_sampler(decode_cfg.seed)
+    let decoder = new_stream_decoder()
+    let recent_tokens = decode_copy_ids(prompt_ids)
+    let generated_ids: Vec<u32> = []
+    let buf = new_stop_string_buffer(decode_cfg.stop_strings)
+    let prompt_tokens = prompt_ids.len().to_u32()
+    let last_logits: Vec<f32> = []
+    let at: u64 = 0
+    while at < prompt_ids.len() {
+        let remain = prompt_ids.len() - at
+        let take = if decode_cfg.prefill_chunk.to_u64() < remain {
+            decode_cfg.prefill_chunk.to_u64()
+        } else {
+            remain
+        }
+        let chunk_ids: Vec<u32> = []
+        for i in 0..take {
+            chunk_ids.push(prompt_ids[at + i])
+        }
+        let chunk = decode_ids_to_i32(chunk_ids)
+        last_logits = decode_gpu_step(session, k, pk, ak, cfg_model, mut weights, mut state, fd, chunk)?
+        at += take
+    }
+    if decode_cfg.max_new_tokens == 0 {
+        return decode_finish(move generated_ids, prompt_tokens, .Length, buf)
+    }
+    if prompt_ids.len() >= decode_cfg.max_ctx.to_u64() {
+        return decode_finish(move generated_ids, prompt_tokens, .ContextFull, buf)
+    }
+    let n_past = prompt_tokens
+    while generated_ids.len() < decode_cfg.max_new_tokens.to_u64() && n_past < decode_cfg.max_ctx {
+        let next_id = sample_token(mut sampler, last_logits, recent_tokens, decode_cfg.sample_params) catch {
+            e => fail .Sample { err: e }
+        }
+        if decode_is_stop_token(next_id, decode_cfg.stop_token_ids) {
+            return decode_flush_end(mut decoder, mut buf, on_text, move generated_ids, prompt_tokens, .StopToken)
+        }
+        generated_ids.push(next_id)
+        recent_tokens.push(next_id)
+        n_past += 1
+        let piece = push_token(mut decoder, index, next_id, decode_cfg.skip_special_tokens) catch {
+            e => fail .Tokenizer { err: e }
+        }
+        let fed = stop_buffer_push(mut buf, piece, on_text)
+        if fed.stop_hit {
+            return decode_finish(move generated_ids, prompt_tokens, .StopString, buf)
+        }
+        if fed.cancelled {
+            return decode_flush_end(mut decoder, mut buf, on_text, move generated_ids, prompt_tokens, .Cancelled)
+        }
+        if generated_ids.len() >= decode_cfg.max_new_tokens.to_u64() {
+            return decode_flush_end(mut decoder, mut buf, on_text, move generated_ids, prompt_tokens, .Length)
+        }
+        if n_past >= decode_cfg.max_ctx {
+            return decode_flush_end(mut decoder, mut buf, on_text, move generated_ids, prompt_tokens, .ContextFull)
+        }
+        let one: Vec<i32> = [next_id.to_i32()]
+        last_logits = decode_gpu_step(session, k, pk, ak, cfg_model, mut weights, mut state, fd, one)?
+    }
+    if generated_ids.len() >= decode_cfg.max_new_tokens.to_u64() {
+        return decode_flush_end(mut decoder, mut buf, on_text, move generated_ids, prompt_tokens, .Length)
+    }
+    decode_flush_end(mut decoder, mut buf, on_text, move generated_ids, prompt_tokens, .ContextFull)
+}
