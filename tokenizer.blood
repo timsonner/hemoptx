@@ -10,6 +10,42 @@ pub enum TokenizerError {
     InvalidUtf8
     LengthMismatch { key: str, expected: u64, found: u64 }
     BadTokenId { key: str, id: u32 }
+    UnsupportedPreTokenizer { pre: str }
+    UnknownToken
+    InvalidTokenId { id: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreTokenizerKind {
+    Qwen2
+    DeepSeek
+    Llama3
+    Gpt2
+}
+
+@derive(Eq, Show)
+pub enum TextSegment {
+    Plain { text: str }
+    SpecialId { id: u32 }
+}
+
+pub struct StreamDecoder {
+    pending: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+priv enum DeepSeekFamily {
+    Llm
+    Coder
+    V3
+}
+
+@derive(Copy)
+priv struct PreSpec {
+    kind: PreTokenizerKind
+    ignore_merges: bool
+    qwen_marks: bool
+    deepseek: DeepSeekFamily
 }
 
 @derive(Copy, Eq, Show)
@@ -574,4 +610,1077 @@ priv fn is_control_token(meta: TokenizerMeta, id: u32) -> bool {
 priv fn control_token_count(meta: TokenizerMeta) -> u32 {
     let index = build_tokenizer_index(meta)
     index.control_token_count()
+}
+
+priv fn tok_in_range(cpt: u32, lo: u32, hi: u32) -> bool {
+    cpt >= lo && cpt <= hi
+}
+
+priv fn tok_is_ascii_letter(cpt: u32) -> bool {
+    tok_in_range(cpt, 65, 90) || tok_in_range(cpt, 97, 122)
+}
+
+priv fn tok_is_latin_letter(cpt: u32) -> bool {
+    if tok_is_ascii_letter(cpt) {
+        return true
+    }
+    if tok_in_range(cpt, 0x00C0, 0x00D6) || tok_in_range(cpt, 0x00D8, 0x00F6) || tok_in_range(cpt, 0x00F8, 0x00FF) {
+        return true
+    }
+    if tok_in_range(cpt, 0x0100, 0x024F) || tok_in_range(cpt, 0x0250, 0x02AF) {
+        return true
+    }
+    if tok_in_range(cpt, 0x1E00, 0x1EFF) || tok_in_range(cpt, 0x2C60, 0x2C7F) || tok_in_range(cpt, 0xA720, 0xA7FF) {
+        return true
+    }
+    tok_in_range(cpt, 0xFF21, 0xFF3A) || tok_in_range(cpt, 0xFF41, 0xFF5A)
+}
+
+priv fn tok_is_greek_letter(cpt: u32) -> bool {
+    tok_in_range(cpt, 0x0370, 0x03FF) || tok_in_range(cpt, 0x1F00, 0x1FFF)
+}
+
+priv fn tok_is_cyrillic_letter(cpt: u32) -> bool {
+    tok_in_range(cpt, 0x0400, 0x052F) || tok_in_range(cpt, 0x2DE0, 0x2DFF) || tok_in_range(cpt, 0xA640, 0xA69F)
+}
+
+priv fn tok_is_hebrew_letter(cpt: u32) -> bool {
+    tok_in_range(cpt, 0x05D0, 0x05EA) || tok_in_range(cpt, 0x05EF, 0x05F2) || tok_in_range(cpt, 0xFB1D, 0xFB4F)
+}
+
+priv fn tok_is_arabic_letter(cpt: u32) -> bool {
+    if tok_in_range(cpt, 0x0620, 0x064A) || tok_in_range(cpt, 0x066E, 0x066F) || tok_in_range(cpt, 0x0671, 0x06D3) {
+        return true
+    }
+    tok_in_range(cpt, 0x06D5, 0x06D5) || tok_in_range(cpt, 0x06E5, 0x06E6) || tok_in_range(cpt, 0x06EE, 0x06EF) || tok_in_range(cpt, 0x06FA, 0x06FC) || tok_in_range(cpt, 0x06FF, 0x06FF)
+}
+
+priv fn tok_is_cjk_ideograph(cpt: u32) -> bool {
+    tok_in_range(cpt, 0x3400, 0x4DBF) || tok_in_range(cpt, 0x4E00, 0x9FFF) || tok_in_range(cpt, 0xF900, 0xFAFF) || tok_in_range(cpt, 0x20000, 0x2A6DF)
+}
+
+priv fn tok_is_hiragana(cpt: u32) -> bool {
+    tok_in_range(cpt, 0x3040, 0x309F)
+}
+
+priv fn tok_is_katakana(cpt: u32) -> bool {
+    tok_in_range(cpt, 0x30A0, 0x30FF) || tok_in_range(cpt, 0x31F0, 0x31FF) || tok_in_range(cpt, 0xFF66, 0xFF9D)
+}
+
+priv fn tok_is_hangul(cpt: u32) -> bool {
+    tok_in_range(cpt, 0x1100, 0x11FF) || tok_in_range(cpt, 0x3130, 0x318F) || tok_in_range(cpt, 0xA960, 0xA97F) || tok_in_range(cpt, 0xAC00, 0xD7AF) || tok_in_range(cpt, 0xD7B0, 0xD7FF)
+}
+
+priv fn tok_is_letter(cpt: u32) -> bool {
+    if tok_is_latin_letter(cpt) || tok_is_greek_letter(cpt) || tok_is_cyrillic_letter(cpt) {
+        return true
+    }
+    if tok_is_hebrew_letter(cpt) || tok_is_arabic_letter(cpt) {
+        return true
+    }
+    if tok_is_cjk_ideograph(cpt) || tok_is_hiragana(cpt) || tok_is_katakana(cpt) || tok_is_hangul(cpt) {
+        return true
+    }
+    if tok_in_range(cpt, 0x0531, 0x0556) || tok_in_range(cpt, 0x0561, 0x0587) {
+        return true
+    }
+    if tok_in_range(cpt, 0x0904, 0x0939) || tok_in_range(cpt, 0x093D, 0x093D) || tok_in_range(cpt, 0x0950, 0x0950) {
+        return true
+    }
+    if tok_in_range(cpt, 0x0E01, 0x0E30) || tok_in_range(cpt, 0x0E32, 0x0E33) || tok_in_range(cpt, 0x0E40, 0x0E46) {
+        return true
+    }
+    if tok_in_range(cpt, 0x10A0, 0x10C5) || tok_in_range(cpt, 0x10D0, 0x10FA) || tok_in_range(cpt, 0x10FD, 0x10FF) {
+        return true
+    }
+    tok_in_range(cpt, 0x3105, 0x312F) || tok_in_range(cpt, 0x31A0, 0x31BF)
+}
+
+priv fn tok_is_mark(cpt: u32) -> bool {
+    if tok_in_range(cpt, 0x0300, 0x036F) || tok_in_range(cpt, 0x1AB0, 0x1AFF) || tok_in_range(cpt, 0x1DC0, 0x1DFF) {
+        return true
+    }
+    if tok_in_range(cpt, 0x20D0, 0x20FF) || tok_in_range(cpt, 0xFE20, 0xFE2F) {
+        return true
+    }
+    if tok_in_range(cpt, 0x0483, 0x0489) || tok_in_range(cpt, 0x0591, 0x05BD) || cpt == 0x05BF || tok_in_range(cpt, 0x05C1, 0x05C2) || tok_in_range(cpt, 0x05C4, 0x05C5) || cpt == 0x05C7 {
+        return true
+    }
+    if tok_in_range(cpt, 0x0610, 0x061A) || tok_in_range(cpt, 0x064B, 0x065F) || cpt == 0x0670 {
+        return true
+    }
+    if tok_in_range(cpt, 0x06D6, 0x06DC) || tok_in_range(cpt, 0x06DF, 0x06E4) || tok_in_range(cpt, 0x06E7, 0x06E8) || tok_in_range(cpt, 0x06EA, 0x06ED) {
+        return true
+    }
+    tok_in_range(cpt, 0x0900, 0x0903) || tok_in_range(cpt, 0x093A, 0x093C) || tok_in_range(cpt, 0x093E, 0x094F) || tok_in_range(cpt, 0x0951, 0x0957) || tok_in_range(cpt, 0x0962, 0x0963)
+}
+
+priv fn tok_is_number(cpt: u32) -> bool {
+    if tok_in_range(cpt, 48, 57) {
+        return true
+    }
+    if tok_in_range(cpt, 0x0660, 0x0669) || tok_in_range(cpt, 0x06F0, 0x06F9) || tok_in_range(cpt, 0x0966, 0x096F) {
+        return true
+    }
+    if tok_in_range(cpt, 0xFF10, 0xFF19) {
+        return true
+    }
+    if cpt == 0x00B2 || cpt == 0x00B3 || cpt == 0x00B9 || cpt == 0x2070 || tok_in_range(cpt, 0x2074, 0x2079) || tok_in_range(cpt, 0x2080, 0x2089) {
+        return true
+    }
+    tok_in_range(cpt, 0x2460, 0x249B) || tok_in_range(cpt, 0x24EA, 0x24FF)
+}
+
+priv fn tok_is_whitespace(cpt: u32) -> bool {
+    if cpt == 0x09 || cpt == 0x0A || cpt == 0x0B || cpt == 0x0C || cpt == 0x0D || cpt == 0x20 {
+        return true
+    }
+    if cpt == 0x85 || cpt == 0xA0 || cpt == 0x1680 {
+        return true
+    }
+    if tok_in_range(cpt, 0x2000, 0x200A) || cpt == 0x2028 || cpt == 0x2029 || cpt == 0x202F || cpt == 0x205F || cpt == 0x3000 {
+        return true
+    }
+    false
+}
+
+priv fn tok_is_crlf(cpt: u32) -> bool {
+    cpt == 0x0D || cpt == 0x0A
+}
+
+priv fn tok_is_letter_or_mark(cpt: u32) -> bool {
+    tok_is_letter(cpt) || tok_is_mark(cpt)
+}
+
+priv fn tok_is_punct_symbol_other(cpt: u32, marks: bool) -> bool {
+    if tok_is_whitespace(cpt) || tok_is_letter(cpt) || tok_is_number(cpt) {
+        return false
+    }
+    if marks && tok_is_mark(cpt) {
+        return false
+    }
+    true
+}
+
+priv fn tok_is_ascii_punct(cpt: u32) -> bool {
+    tok_in_range(cpt, 33, 47) || tok_in_range(cpt, 58, 64) || tok_in_range(cpt, 91, 96) || tok_in_range(cpt, 123, 126)
+}
+
+priv fn tok_is_deepseek_cjk(cpt: u32) -> bool {
+    tok_in_range(cpt, 0x4E00, 0x9FA5) || tok_is_hiragana(cpt) || tok_is_katakana(cpt)
+}
+
+priv fn tok_fold_contraction(cpt: u32) -> u32 {
+    if cpt == 0x017F {
+        return 115
+    }
+    if tok_in_range(cpt, 65, 90) {
+        return cpt + 32
+    }
+    cpt
+}
+
+priv fn tok_utf8_len_from_cpt(cpt: u32) -> u64 {
+    if cpt < 0x80 {
+        return 1
+    }
+    if cpt < 0x800 {
+        return 2
+    }
+    if cpt < 0x10000 {
+        return 3
+    }
+    4
+}
+
+priv fn tok_collect_cpts(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.scalar_at(text, at)
+        out.push(c)
+        at += tok_utf8_len_from_cpt(c)
+    }
+    out
+}
+
+priv fn tok_cpt_offsets(cpts: Vec<u32>) -> Vec<u64> {
+    let offs: Vec<u64> = []
+    let at: u64 = 0
+    offs.push(0)
+    for c in cpts {
+        at += tok_utf8_len_from_cpt(c)
+        offs.push(at)
+    }
+    offs
+}
+
+priv fn tok_substr(text: str, from: u64, to: u64) -> str {
+    let bytes = std.bytes.of_str(text)
+    let piece = bytes.slice(from, to)
+    std.text.from_utf8_lossy(piece)
+}
+
+priv fn tok_piece_from_cpts(text: str, offs: Vec<u64>, start: u64, end: u64) -> str {
+    tok_substr(text, offs[start], offs[end])
+}
+
+priv fn tok_push_piece(mut pieces: Vec<str>, text: str, offs: Vec<u64>, start: u64, end: u64) {
+    if end > start {
+        pieces.push(tok_piece_from_cpts(text, offs, start, end))
+    }
+}
+
+priv fn tok_cpt_at(cpts: Vec<u32>, pos: u64) -> u32 {
+    if pos < cpts.len() {
+        return cpts[pos]
+    }
+    0xFFFFFFFF
+}
+
+priv fn tok_match_contraction(cpts: Vec<u32>, pos: u64, icase: bool) -> u64 {
+    if tok_cpt_at(cpts, pos) != 39 {
+        return 0
+    }
+    let n1 = tok_cpt_at(cpts, pos + 1)
+    if n1 == 0xFFFFFFFF {
+        return 0
+    }
+    let a = if icase {
+        tok_fold_contraction(n1)
+    } else {
+        n1
+    }
+    if a == 115 || a == 116 || a == 109 || a == 100 {
+        return 2
+    }
+    let n2 = tok_cpt_at(cpts, pos + 2)
+    if n2 == 0xFFFFFFFF {
+        return 0
+    }
+    let b = if icase {
+        tok_fold_contraction(n2)
+    } else {
+        n2
+    }
+    if (a == 114 && b == 101) || (a == 118 && b == 101) || (a == 108 && b == 108) {
+        return 3
+    }
+    0
+}
+
+priv fn tok_split_gpt2(text: str) -> Vec<str> {
+    let cpts = tok_collect_cpts(text)
+    let offs = tok_cpt_offsets(cpts)
+    let pieces: Vec<str> = []
+    let pos: u64 = 0
+    let n = cpts.len()
+    while pos < n {
+        let cpt = cpts[pos]
+        let clen = tok_match_contraction(cpts, pos, false)
+        if clen > 0 {
+            tok_push_piece(mut pieces, text, offs, pos, pos + clen)
+            pos += clen
+            continue
+        }
+        let look = if cpt == 32 && pos + 1 < n {
+            pos + 1
+        } else {
+            pos
+        }
+        let flags_cpt = cpts[look]
+        if tok_is_letter(flags_cpt) {
+            let start = pos
+            pos = look + 1
+            while pos < n && tok_is_letter(cpts[pos]) {
+                pos += 1
+            }
+            tok_push_piece(mut pieces, text, offs, start, pos)
+            continue
+        }
+        if tok_is_number(flags_cpt) {
+            let start = pos
+            pos = look + 1
+            while pos < n && tok_is_number(cpts[pos]) {
+                pos += 1
+            }
+            tok_push_piece(mut pieces, text, offs, start, pos)
+            continue
+        }
+        if tok_is_punct_symbol_other(flags_cpt, false) {
+            let start = pos
+            pos = look + 1
+            while pos < n && tok_is_punct_symbol_other(cpts[pos], false) {
+                pos += 1
+            }
+            tok_push_piece(mut pieces, text, offs, start, pos)
+            continue
+        }
+        let ws0 = pos
+        let num_ws: u64 = 0
+        while pos + num_ws < n && tok_is_whitespace(cpts[pos + num_ws]) {
+            num_ws += 1
+        }
+        if num_ws > 1 && pos + num_ws < n {
+            tok_push_piece(mut pieces, text, offs, ws0, ws0 + num_ws - 1)
+            pos = ws0 + num_ws - 1
+            continue
+        }
+        if num_ws > 0 {
+            tok_push_piece(mut pieces, text, offs, ws0, ws0 + num_ws)
+            pos = ws0 + num_ws
+            continue
+        }
+        tok_push_piece(mut pieces, text, offs, pos, pos + 1)
+        pos += 1
+    }
+    pieces
+}
+
+priv fn tok_split_llama_like(text: str, digit_group: u64, marks: bool, icase: bool) -> Vec<str> {
+    let cpts = tok_collect_cpts(text)
+    let offs = tok_cpt_offsets(cpts)
+    let pieces: Vec<str> = []
+    let pos: u64 = 0
+    let n = cpts.len()
+    while pos < n {
+        let cpt = cpts[pos]
+        let clen = tok_match_contraction(cpts, pos, icase)
+        if clen > 0 {
+            tok_push_piece(mut pieces, text, offs, pos, pos + clen)
+            pos += clen
+            continue
+        }
+        if !tok_is_crlf(cpt) && !tok_is_number(cpt) {
+            let cur_letter = if marks {
+                tok_is_letter_or_mark(cpt)
+            } else {
+                tok_is_letter(cpt)
+            }
+            let next_letter = if pos + 1 < n {
+                if marks {
+                    tok_is_letter_or_mark(cpts[pos + 1])
+                } else {
+                    tok_is_letter(cpts[pos + 1])
+                }
+            } else {
+                false
+            }
+            if cur_letter || next_letter {
+                let start = pos
+                pos += 1
+                while pos < n {
+                    let ok = if marks {
+                        tok_is_letter_or_mark(cpts[pos])
+                    } else {
+                        tok_is_letter(cpts[pos])
+                    }
+                    if !ok {
+                        break
+                    }
+                    pos += 1
+                }
+                tok_push_piece(mut pieces, text, offs, start, pos)
+                continue
+            }
+        }
+        if tok_is_number(cpt) {
+            let start = pos
+            let taken: u64 = 0
+            while pos < n && tok_is_number(cpts[pos]) && taken < digit_group {
+                pos += 1
+                taken += 1
+            }
+            tok_push_piece(mut pieces, text, offs, start, pos)
+            continue
+        }
+        let look = if cpt == 32 && pos + 1 < n {
+            pos + 1
+        } else {
+            pos
+        }
+        if tok_is_punct_symbol_other(cpts[look], marks) {
+            let start = pos
+            pos = look
+            while pos < n && tok_is_punct_symbol_other(cpts[pos], marks) {
+                pos += 1
+            }
+            while pos < n && tok_is_crlf(cpts[pos]) {
+                pos += 1
+            }
+            tok_push_piece(mut pieces, text, offs, start, pos)
+            continue
+        }
+        let ws0 = pos
+        let num_ws: u64 = 0
+        let last_crlf: u64 = 0
+        while ws0 + num_ws < n && tok_is_whitespace(cpts[ws0 + num_ws]) {
+            if tok_is_crlf(cpts[ws0 + num_ws]) {
+                last_crlf = ws0 + num_ws + 1
+            }
+            num_ws += 1
+        }
+        if last_crlf > 0 {
+            tok_push_piece(mut pieces, text, offs, ws0, last_crlf)
+            pos = last_crlf
+            continue
+        }
+        if num_ws > 1 && ws0 + num_ws < n {
+            tok_push_piece(mut pieces, text, offs, ws0, ws0 + num_ws - 1)
+            pos = ws0 + num_ws - 1
+            continue
+        }
+        if num_ws > 0 {
+            tok_push_piece(mut pieces, text, offs, ws0, ws0 + num_ws)
+            pos = ws0 + num_ws
+            continue
+        }
+        tok_push_piece(mut pieces, text, offs, pos, pos + 1)
+        pos += 1
+    }
+    pieces
+}
+
+priv fn tok_split_qwen2(text: str, marks: bool) -> Vec<str> {
+    tok_split_llama_like(text, 1, marks, true)
+}
+
+priv fn tok_split_llama3(text: str) -> Vec<str> {
+    tok_split_llama_like(text, 3, false, true)
+}
+
+priv fn tok_apply_isolated(pieces: Vec<str>, pred_digit: bool, group: u64, cjk: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for piece in pieces {
+        let cpts = tok_collect_cpts(piece)
+        let offs = tok_cpt_offsets(cpts)
+        let pos: u64 = 0
+        let n = cpts.len()
+        let gap: u64 = 0
+        while pos < n {
+            let hit = if pred_digit {
+                tok_is_number(cpts[pos])
+            } else {
+                cjk && tok_is_deepseek_cjk(cpts[pos])
+            }
+            if hit {
+                if pos > gap {
+                    tok_push_piece(mut out, piece, offs, gap, pos)
+                }
+                let start = pos
+                let taken: u64 = 0
+                if pred_digit {
+                    while pos < n && tok_is_number(cpts[pos]) && taken < group {
+                        pos += 1
+                        taken += 1
+                    }
+                } else {
+                    while pos < n && tok_is_deepseek_cjk(cpts[pos]) {
+                        pos += 1
+                    }
+                }
+                tok_push_piece(mut out, piece, offs, start, pos)
+                gap = pos
+            } else {
+                pos += 1
+            }
+        }
+        if gap < n {
+            tok_push_piece(mut out, piece, offs, gap, n)
+        }
+    }
+    out
+}
+
+priv fn tok_all_numbers(text: str) -> bool {
+    if text.len() == 0 {
+        return false
+    }
+    let cpts = tok_collect_cpts(text)
+    for c in cpts {
+        if !tok_is_number(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tok_all_deepseek_cjk(text: str) -> bool {
+    if text.len() == 0 {
+        return false
+    }
+    let cpts = tok_collect_cpts(text)
+    for c in cpts {
+        if !tok_is_deepseek_cjk(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tok_split_deepseek_words(text: str, family: DeepSeekFamily) -> Vec<str> {
+    if tok_all_numbers(text) {
+        return [text.clone()]
+    }
+    if family is .V3 && tok_all_deepseek_cjk(text) {
+        return [text.clone()]
+    }
+    let cpts = tok_collect_cpts(text)
+    let offs = tok_cpt_offsets(cpts)
+    let pieces: Vec<str> = []
+    let pos: u64 = 0
+    let n = cpts.len()
+    while pos < n {
+        let cpt = cpts[pos]
+        if family is .V3 && tok_is_ascii_punct(cpt) && pos + 1 < n && tok_is_ascii_letter(cpts[pos + 1]) {
+            let start = pos
+            pos += 2
+            while pos < n && tok_is_ascii_letter(cpts[pos]) {
+                pos += 1
+            }
+            tok_push_piece(mut pieces, text, offs, start, pos)
+            continue
+        }
+        if family is .V3 {
+            if !tok_is_crlf(cpt) && !tok_is_letter(cpt) && !tok_is_ascii_punct(cpt) {
+                if tok_is_letter_or_mark(cpt) || (pos + 1 < n && tok_is_letter_or_mark(cpts[pos + 1])) {
+                    let start = pos
+                    pos += 1
+                    while pos < n && tok_is_letter_or_mark(cpts[pos]) {
+                        pos += 1
+                    }
+                    tok_push_piece(mut pieces, text, offs, start, pos)
+                    continue
+                }
+            }
+            let look = if cpt == 32 && pos + 1 < n {
+                pos + 1
+            } else {
+                pos
+            }
+            if !tok_is_whitespace(cpts[look]) && !tok_is_letter(cpts[look]) && !tok_is_mark(cpts[look]) && !tok_is_number(cpts[look]) {
+                let start = pos
+                pos = look
+                while pos < n && !tok_is_whitespace(cpts[pos]) && !tok_is_letter(cpts[pos]) && !tok_is_mark(cpts[pos]) && !tok_is_number(cpts[pos]) {
+                    pos += 1
+                }
+                while pos < n && tok_is_crlf(cpts[pos]) {
+                    pos += 1
+                }
+                tok_push_piece(mut pieces, text, offs, start, pos)
+                continue
+            }
+        } else {
+            if tok_is_crlf(cpt) {
+                tok_push_piece(mut pieces, text, offs, pos, pos + 1)
+                pos += 1
+                continue
+            }
+            let look = if tok_is_whitespace(cpt) && pos + 1 < n {
+                pos + 1
+            } else {
+                pos
+            }
+            if tok_is_letter(cpts[look]) {
+                let start = pos
+                pos = look + 1
+                while pos < n && tok_is_letter(cpts[pos]) {
+                    pos += 1
+                }
+                tok_push_piece(mut pieces, text, offs, start, pos)
+                continue
+            }
+            if family is .Coder {
+                if !tok_is_whitespace(cpts[look]) && !tok_is_letter(cpts[look]) && !tok_is_number(cpts[look]) {
+                    let start = pos
+                    pos = look + 1
+                    while pos < n && !tok_is_whitespace(cpts[pos]) && !tok_is_letter(cpts[pos]) && !tok_is_number(cpts[pos]) {
+                        pos += 1
+                    }
+                    tok_push_piece(mut pieces, text, offs, start, pos)
+                    continue
+                }
+            } else {
+                if tok_is_punct_symbol_other(cpts[look], false) {
+                    let start = pos
+                    pos = look + 1
+                    while pos < n && tok_is_punct_symbol_other(cpts[pos], false) {
+                        pos += 1
+                    }
+                    tok_push_piece(mut pieces, text, offs, start, pos)
+                    continue
+                }
+            }
+            if tok_is_cjk_ideograph(cpt) || tok_is_hangul(cpt) || tok_in_range(cpt, 0x0900, 0x4E00) {
+                let start = pos
+                pos += 1
+                while pos < n && (tok_is_cjk_ideograph(cpts[pos]) || tok_is_hangul(cpts[pos]) || tok_in_range(cpts[pos], 0x0900, 0x4E00)) {
+                    pos += 1
+                }
+                tok_push_piece(mut pieces, text, offs, start, pos)
+                continue
+            }
+        }
+        let ws0 = pos
+        let num_ws: u64 = 0
+        let last_crlf: u64 = 0
+        while ws0 + num_ws < n && tok_is_whitespace(cpts[ws0 + num_ws]) {
+            if tok_is_crlf(cpts[ws0 + num_ws]) {
+                last_crlf = ws0 + num_ws + 1
+            }
+            num_ws += 1
+        }
+        if family is .V3 {
+            if last_crlf > 0 {
+                tok_push_piece(mut pieces, text, offs, ws0, last_crlf)
+                pos = last_crlf
+                continue
+            }
+            if num_ws > 1 && ws0 + num_ws < n {
+                tok_push_piece(mut pieces, text, offs, ws0, ws0 + num_ws - 1)
+                pos = ws0 + num_ws - 1
+                continue
+            }
+        }
+        if num_ws > 0 {
+            tok_push_piece(mut pieces, text, offs, ws0, ws0 + num_ws)
+            pos = ws0 + num_ws
+            continue
+        }
+        tok_push_piece(mut pieces, text, offs, pos, pos + 1)
+        pos += 1
+    }
+    pieces
+}
+
+priv fn tok_split_deepseek(text: str, family: DeepSeekFamily) -> Vec<str> {
+    let pieces: Vec<str> = [text.clone()]
+    if family is .V3 {
+        pieces = tok_apply_isolated(pieces, true, 3, false)
+        pieces = tok_apply_isolated(pieces, false, 1, true)
+        let out: Vec<str> = []
+        for piece in pieces {
+            let sub = tok_split_deepseek_words(piece, family)
+            for s in sub {
+                out.push(s.clone())
+            }
+        }
+        return out
+    }
+    let group: u64 = 1
+    pieces = tok_apply_isolated(pieces, true, group, false)
+    let mid: Vec<str> = []
+    for piece in pieces {
+        let sub = tok_split_deepseek_words(piece, family)
+        for s in sub {
+            mid.push(s.clone())
+        }
+    }
+    mid
+}
+
+priv fn tok_resolve_pre(pre: Option<str>) -> PreSpec fails { TokenizerError } {
+    let .Some(name) = pre else {
+        return PreSpec { kind: .Gpt2, ignore_merges: false, qwen_marks: false, deepseek: .V3 }
+    }
+    if name.len() == 0 || name == "default" || name == "gpt2" {
+        return PreSpec { kind: .Gpt2, ignore_merges: false, qwen_marks: false, deepseek: .V3 }
+    }
+    if name == "llama3" || name == "llama-bpe" {
+        return PreSpec { kind: .Llama3, ignore_merges: false, qwen_marks: false, deepseek: .V3 }
+    }
+    if name == "qwen2" {
+        return PreSpec { kind: .Qwen2, ignore_merges: false, qwen_marks: false, deepseek: .V3 }
+    }
+    if name == "qwen35" || name == "qwen4" {
+        return PreSpec { kind: .Qwen2, ignore_merges: true, qwen_marks: true, deepseek: .V3 }
+    }
+    if name == "deepseek-llm" {
+        return PreSpec { kind: .DeepSeek, ignore_merges: false, qwen_marks: false, deepseek: .Llm }
+    }
+    if name == "deepseek-coder" {
+        return PreSpec { kind: .DeepSeek, ignore_merges: false, qwen_marks: false, deepseek: .Coder }
+    }
+    if name == "deepseek-v3" || name == "deepseek3" {
+        return PreSpec { kind: .DeepSeek, ignore_merges: false, qwen_marks: false, deepseek: .V3 }
+    }
+    fail .UnsupportedPreTokenizer { pre: name.clone() }
+}
+
+priv fn pre_tokenizer_kind(meta: TokenizerMeta) -> PreTokenizerKind fails { TokenizerError } {
+    let spec = tok_resolve_pre(meta.pre)?
+    spec.kind
+}
+
+priv fn tokenizer_ignore_merges(meta: TokenizerMeta) -> bool fails { TokenizerError } {
+    let spec = tok_resolve_pre(meta.pre)?
+    spec.ignore_merges
+}
+
+priv fn pretokenize(meta: TokenizerMeta, text: str) -> Vec<str> fails { TokenizerError } {
+    let spec = tok_resolve_pre(meta.pre)?
+    match spec.kind {
+        .Gpt2 => tok_split_gpt2(text),
+        .Llama3 => tok_split_llama3(text),
+        .Qwen2 => tok_split_qwen2(text, spec.qwen_marks),
+        .DeepSeek => tok_split_deepseek(text, spec.deepseek),
+    }
+}
+
+priv fn gpt2_byte_to_cpt(b: u8) -> u32 {
+    if (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255) {
+        return b.to_u32()
+    }
+    let n: u32 = 0
+    let i: u8 = 0
+    while i < b {
+        if !((i >= 33 && i <= 126) || (i >= 161 && i <= 172) || (i >= 174 && i <= 255)) {
+            n += 1
+        }
+        i += 1
+    }
+    256 + n
+}
+
+priv fn gpt2_cpt_to_byte(cpt: u32) -> Option<u8> {
+    if cpt <= 255 {
+        let b = cpt.to_u8()
+        if (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255) {
+            return .Some(b)
+        }
+    }
+    if cpt >= 256 && cpt <= 256 + 67 {
+        let want = cpt - 256
+        let n: u32 = 0
+        let i: u8 = 0
+        while i < 255 {
+            if !((i >= 33 && i <= 126) || (i >= 161 && i <= 172) || (i >= 174 && i <= 255)) {
+                if n == want {
+                    return .Some(i)
+                }
+                n += 1
+            }
+            i += 1
+        }
+        let last: u8 = 255
+        if !((last >= 33 && last <= 126) || (last >= 161 && last <= 172) || (last >= 174 && last <= 255)) {
+            if n == want {
+                return .Some(last)
+            }
+        }
+    }
+    .None
+}
+
+priv fn gpt2_map_bytes(bytes: [u8]) -> str {
+    let out = std.text.with_capacity(bytes.len())
+    for b in bytes {
+        out.push_scalar(gpt2_byte_to_cpt(b))
+    }
+    out
+}
+
+priv fn gpt2_unmap_text(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.scalar_at(text, at)
+        if gpt2_cpt_to_byte(c) is .Some(b) {
+            out.push(b)
+        } else {
+            let tmp = std.text.from_scalar(c)
+            let raw = std.bytes.of_str(tmp)
+            for rb in raw {
+                out.push(rb)
+            }
+        }
+        at += tok_utf8_len_from_cpt(c)
+    }
+    out
+}
+
+priv fn tok_merge_key(left: str, right: str) -> str {
+    let key = left.clone()
+    key.push(" ")
+    key.push(right)
+    key
+}
+
+priv fn tok_bpe_piece(index: TokenizerIndex, piece: str, ignore_merges: bool) -> Vec<u32> fails { TokenizerError } {
+    let mapped = gpt2_map_bytes(std.bytes.of_str(piece))
+    if ignore_merges {
+        if index.token_to_id(mapped) is .Some(id) {
+            return [id]
+        }
+    }
+    let symbols: Vec<str> = []
+    let mapped_at: u64 = 0
+    while mapped_at < mapped.len() {
+        let c = std.text.scalar_at(mapped, mapped_at)
+        symbols.push(std.text.from_scalar(c))
+        mapped_at += tok_utf8_len_from_cpt(c)
+    }
+    while symbols.len() > 1 {
+        let best_rank: Option<u32> = .None
+        let best_i: u64 = 0
+        let i: u64 = 0
+        while i + 1 < symbols.len() {
+            let key = tok_merge_key(symbols[i], symbols[i + 1])
+            if index.merge_rank(key) is .Some(rank) {
+                if best_rank is .None || rank < best_rank.unwrap_or(rank) {
+                    best_rank = .Some(rank)
+                    best_i = i
+                }
+            }
+            i += 1
+        }
+        if best_rank is .None {
+            break
+        }
+        let merged = symbols[best_i].clone()
+        merged.push(symbols[best_i + 1])
+        symbols[best_i] = merged
+        let next: Vec<str> = []
+        for j in 0..symbols.len() {
+            if j != best_i + 1 {
+                next.push(symbols[j].clone())
+            }
+        }
+        symbols = next
+    }
+    let ids: Vec<u32> = []
+    for sym in symbols {
+        if index.token_to_id(sym) is .Some(id) {
+            ids.push(id)
+        } else {
+            let sat: u64 = 0
+            while sat < sym.len() {
+                let c = std.text.scalar_at(sym, sat)
+                let one = std.text.from_scalar(c)
+                if index.token_to_id(one) is .Some(id) {
+                    ids.push(id)
+                } else {
+                    fail .UnknownToken
+                }
+                sat += tok_utf8_len_from_cpt(c)
+            }
+        }
+    }
+    ids
+}
+
+priv fn tok_specials_longest(specials: Vec<SpecialToken>) -> Vec<SpecialToken> {
+    let out = specials.clone()
+    let i: u64 = 1
+    while i < out.len() {
+        let j = i
+        while j > 0 && out[j - 1].text.len() < out[j].text.len() {
+            let tmp = out[j].clone()
+            out[j] = out[j - 1].clone()
+            out[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn tok_match_special_at(text: str, at: u64, specials: Vec<SpecialToken>) -> Option<SpecialToken> {
+    for s in specials {
+        if s.text.len() == 0 {
+            continue
+        }
+        if at + s.text.len() > text.len() {
+            continue
+        }
+        if text.matches_at(at, s.text) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+priv fn tok_encode_plain(index: TokenizerIndex, text: str, spec: PreSpec) -> Vec<u32> fails { TokenizerError } {
+    let pieces = match spec.kind {
+        .Gpt2 => tok_split_gpt2(text),
+        .Llama3 => tok_split_llama3(text),
+        .Qwen2 => tok_split_qwen2(text, spec.qwen_marks),
+        .DeepSeek => tok_split_deepseek(text, spec.deepseek),
+    }
+    let ids: Vec<u32> = []
+    for piece in pieces {
+        let part = tok_bpe_piece(index, piece, spec.ignore_merges)?
+        for id in part {
+            ids.push(id)
+        }
+    }
+    ids
+}
+
+priv fn encode(index: TokenizerIndex, text: str, parse_special: bool) -> Vec<u32> fails { TokenizerError } {
+    let spec = tok_resolve_pre(index.meta.pre)?
+    if !parse_special {
+        return tok_encode_plain(index, text, spec)?
+    }
+    let specials = tok_specials_longest(index.meta.special_tokens)
+    let ids: Vec<u32> = []
+    let at: u64 = 0
+    let plain_from: u64 = 0
+    while at < text.len() {
+        if tok_match_special_at(text, at, specials) is .Some(sp) {
+            if at > plain_from {
+                let plain = tok_substr(text, plain_from, at)
+                let part = tok_encode_plain(index, plain, spec)?
+                for id in part {
+                    ids.push(id)
+                }
+            }
+            ids.push(sp.id)
+            at += sp.text.len()
+            plain_from = at
+        } else {
+            let c = std.text.scalar_at(text, at)
+            at += tok_utf8_len_from_cpt(c)
+        }
+    }
+    if plain_from < text.len() {
+        let plain = tok_substr(text, plain_from, text.len())
+        let part = tok_encode_plain(index, plain, spec)?
+        for id in part {
+            ids.push(id)
+        }
+    }
+    ids
+}
+
+priv fn encode_segments(index: TokenizerIndex, segments: Vec<TextSegment>) -> Vec<u32> fails { TokenizerError } {
+    let ids: Vec<u32> = []
+    for seg in segments {
+        match seg {
+            .Plain { text } => {
+                let part = encode(index, text, false)?
+                for id in part {
+                    ids.push(id)
+                }
+            },
+            .SpecialId { id } => {
+                if id >= index.vocab_size() {
+                    fail .InvalidTokenId { id: id }
+                }
+                ids.push(id)
+            },
+        }
+    }
+    ids
+}
+
+priv fn tok_is_special_token(index: TokenizerIndex, id: u32) -> bool {
+    for s in index.meta.special_tokens {
+        if s.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn decode_token_bytes(index: TokenizerIndex, id: u32, skip_special: bool) -> Vec<u8> fails { TokenizerError } {
+    if id >= index.vocab_size() {
+        fail .InvalidTokenId { id: id }
+    }
+    if skip_special && index.is_control_token(id) {
+        return []
+    }
+    let text = index.meta.tokens[id.to_u64()].clone()
+    if tok_is_special_token(index, id) {
+        return std.bytes.of_str(text)
+    }
+    gpt2_unmap_text(text)
+}
+
+priv fn tok_utf8_need(b: u8) -> u64 {
+    if b < 128 {
+        return 1
+    }
+    if b >= 194 && b <= 223 {
+        return 2
+    }
+    if b >= 224 && b <= 239 {
+        return 3
+    }
+    if b >= 240 && b <= 244 {
+        return 4
+    }
+    0
+}
+
+priv fn tok_utf8_cont(b: u8) -> bool {
+    b >= 128 && b <= 191
+}
+
+priv fn tok_complete_utf8_prefix(bytes: Vec<u8>) -> u64 {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let need = tok_utf8_need(bytes[i])
+        if need == 0 {
+            i += 1
+            continue
+        }
+        if i + need > bytes.len() {
+            return i
+        }
+        let ok = true
+        let k: u64 = 1
+        while k < need {
+            if !tok_utf8_cont(bytes[i + k]) {
+                ok = false
+            }
+            k += 1
+        }
+        if !ok {
+            i += 1
+            continue
+        }
+        i += need
+    }
+    i
+}
+
+priv fn tok_bytes_to_text(bytes: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn decode(index: TokenizerIndex, ids: [u32], skip_special: bool) -> str fails { TokenizerError } {
+    let bytes: Vec<u8> = []
+    for id in ids {
+        let part = decode_token_bytes(index, id, skip_special)?
+        for b in part {
+            bytes.push(b)
+        }
+    }
+    tok_bytes_to_text(bytes)
+}
+
+priv fn new_stream_decoder() -> StreamDecoder {
+    StreamDecoder { pending: [] }
+}
+
+priv fn push_token(mut decoder: StreamDecoder, index: TokenizerIndex, id: u32, skip_special: bool) -> str fails { TokenizerError } {
+    let part = decode_token_bytes(index, id, skip_special)?
+    for b in part {
+        decoder.pending.push(b)
+    }
+    let n = tok_complete_utf8_prefix(decoder.pending)
+    if n == 0 {
+        return ""
+    }
+    let ready = decoder.pending.slice(0, n)
+    let rest = decoder.pending.slice(n, decoder.pending.len())
+    decoder.pending = rest
+    tok_bytes_to_text(ready)
+}
+
+priv fn flush(mut decoder: StreamDecoder) -> str {
+    let out = tok_bytes_to_text(decoder.pending)
+    decoder.pending = []
+    out
 }
