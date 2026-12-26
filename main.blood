@@ -1,7 +1,151 @@
 namespace hemoptx
 
 priv fn usage() -> str {
-    "usage: hemoptx inspect <file.gguf> | emit-ptx | probe | ref-op | gpu-check\n"
+    "usage: hemoptx inspect <file.gguf> | emit-ptx | probe | ref-op | gpu-check | forward <file.gguf> --tokens <id,...> [--max-ctx <N>] [--top-k <K>] [--logit-rows <R>]\n"
+}
+
+@derive(Copy, Eq, Show)
+priv enum CliError {
+    BadArgs
+}
+
+@derive(Eq, Show)
+priv struct ForwardCli {
+    path: str
+    tokens: Vec<i32>
+    max_ctx: u32
+    top_k: u32
+    logit_rows: u32
+}
+
+priv fn token_digits_only(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_token_csv(s: str) -> Vec<i32> fails { CliError } {
+    if s.len() == 0 {
+        fail .BadArgs
+    }
+    let parts = s.split(",")
+    if parts.len() == 0 {
+        fail .BadArgs
+    }
+    let out: Vec<i32> = []
+    for p in parts {
+        if !token_digits_only(p) {
+            fail .BadArgs
+        }
+        let v = std.num.parse_i32(p) catch {
+            std.Malformed => fail .BadArgs,
+            std.Overflow => fail .BadArgs,
+        }
+        out.push(v)
+    }
+    if out.len() == 0 {
+        fail .BadArgs
+    }
+    out
+}
+
+priv fn parse_u32_flag(s: str) -> u32 fails { CliError } {
+    if !token_digits_only(s) {
+        fail .BadArgs
+    }
+    std.num.parse_u32(s) catch {
+        std.Malformed => fail .BadArgs,
+        std.Overflow => fail .BadArgs,
+    }
+}
+
+priv fn parse_forward_cli(args: [str]) -> ForwardCli fails { CliError } {
+    if args.len() < 4 {
+        fail .BadArgs
+    }
+    if args[0] != "forward" {
+        fail .BadArgs
+    }
+    let path = args[1].clone()
+    let tokens: Vec<i32> = []
+    let max_ctx: u32 = 4096
+    let top_k: u32 = 5
+    let logit_rows: u32 = 1
+    let saw_tokens = false
+    let saw_ctx = false
+    let saw_topk = false
+    let saw_rows = false
+    let i: u64 = 2
+    while i < args.len() {
+        let flag = args[i].clone()
+        if i + 1 >= args.len() {
+            fail .BadArgs
+        }
+        let val = args[i + 1].clone()
+        if flag == "--tokens" {
+            if saw_tokens {
+                fail .BadArgs
+            }
+            tokens = parse_token_csv(val)?
+            saw_tokens = true
+        } else if flag == "--max-ctx" {
+            if saw_ctx {
+                fail .BadArgs
+            }
+            max_ctx = parse_u32_flag(val)?
+            saw_ctx = true
+        } else if flag == "--top-k" {
+            if saw_topk {
+                fail .BadArgs
+            }
+            top_k = parse_u32_flag(val)?
+            saw_topk = true
+        } else if flag == "--logit-rows" {
+            if saw_rows {
+                fail .BadArgs
+            }
+            logit_rows = parse_u32_flag(val)?
+            saw_rows = true
+        } else {
+            fail .BadArgs
+        }
+        i = i + 2
+    }
+    if !saw_tokens {
+        fail .BadArgs
+    }
+    ForwardCli {
+        path: path,
+        tokens: move tokens,
+        max_ctx: max_ctx,
+        top_k: top_k,
+        logit_rows: logit_rows,
+    }
+}
+
+priv fn catch_parse_tokens(s: str) -> bool {
+    try {
+        let _ = parse_token_csv(s)?
+        false
+    } catch {
+        CliError.BadArgs => true,
+    }
+}
+
+priv fn catch_parse_cli(args: [str]) -> bool {
+    try {
+        let _ = parse_forward_cli(args)?
+        false
+    } catch {
+        CliError.BadArgs => true,
+    }
 }
 
 priv fn write_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -48,162 +192,6 @@ priv fn cmd_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             return 1
         }
     }
-    try {
-        let fd = std.sys.Fs.open(path, .Read) catch {
-            std.sys.IoError { .. } => fail LoadError.Io
-        }
-        defer std.sys.Fs.close_quiet(move fd)
-        for t in header.tensors {
-            let .Some(meta) = find_tensor(header, t.name) else {
-                fail LoadError.MissingTensor
-            }
-            let _ = tensor_file_offset(header, meta)?
-            let empty = read_tensor_slice_from_fd(fd, header, meta, 0, 0)?
-            if empty.len() != 0 {
-                fail LoadError.Io
-            }
-            let named_empty = read_named_tensor_slice(path, header, t.name, 0, 0)?
-            if named_empty.len() != 0 {
-                fail LoadError.Io
-            }
-            let slice_empty = read_tensor_slice(path, header, meta, 0, 0)?
-            if slice_empty.len() != 0 {
-                fail LoadError.Io
-            }
-            if meta.byte_len == 0 {
-                let full = read_tensor_bytes(path, header, meta)?
-                if full.len() != 0 {
-                    fail LoadError.Io
-                }
-                let named_full = read_named_tensor_bytes(path, header, t.name)?
-                if named_full.len() != 0 {
-                    fail LoadError.Io
-                }
-            }
-        }
-    } catch {
-        LoadError.Io => {
-            let _ = say("failed to read $path\n")
-            return 1
-        },
-        LoadError.BadGguf { status } => {
-            let _ = say("gguf inspect failed: $status\n")
-            return 1
-        },
-        LoadError.RejectedQuant { ggml_type: _, message } => {
-            let _ = say("$message\n")
-            return 1
-        },
-        LoadError.MissingTensor => {
-            let _ = say("missing tensor\n")
-            return 1
-        },
-        LoadError.OutOfBounds => {
-            let _ = say("tensor slice out of bounds\n")
-            return 1
-        },
-    }
-    let _ = try {
-        read_model_config(path)?
-        true
-    } catch {
-        ConfigError.Io => true,
-        ConfigError.BadGguf { status: _ } => true,
-        ConfigError.MissingArchitecture => true,
-        ConfigError.UnsupportedArchitecture { architecture: _ } => true,
-        ConfigError.MissingKey { key: _ } => true,
-        ConfigError.WrongType { key: _, found: _ } => true,
-        ConfigError.WrongArrayLength { key: _, expected: _, found: _ } => true,
-        ConfigError.OutOfRange { key: _ } => true,
-        ConfigError.Invariant { key: _ } => true,
-        ConfigError.HeaderTooLarge { header_bytes: _ } => true,
-    }
-    let _ = try {
-        let w = std.bytes.Writer.new()
-        w.push_u16_le(0x3c00)
-        w.push_u16_le(0)
-        w.push_u32_le(0)
-        for _ in 0..16 {
-            w.push_u8(0)
-        }
-        let block = w.into_vec()
-        let decoded: Vec<f32> = []
-        dequant_q5_1_block(block, mut decoded)?
-        let row: Vec<f32> = []
-        dequant_q5_1_row(block, 32, mut row)?
-        let tokens: Vec<i32> = [1]
-        let tiny = PleConfig {
-            enabled: true,
-            layer: 1,
-            ngram_size: 2,
-            heads_per_ngram: 1,
-            n_heads: 1,
-            conv_kernel: 4,
-            eos_token_id: 2,
-            image_token_id: .None,
-            embd_token: 2,
-            head_dim: 32,
-            layer_multipliers: [3, 5],
-            head_offsets: [0],
-            head_vocab_sizes: [7],
-            table_rows: 7,
-        }
-        let prev = ple_prev_tokens(tiny, tokens)
-        let hashed = ple_ngram_rows(tiny, tokens, prev)?
-        let empty_rows: Vec<u32> = []
-        let gathered = ple_gather_rows(path, header, tiny, empty_rows)?
-        let fd = std.sys.Fs.open(path, .Read) catch {
-            std.sys.IoError { .. } => fail PleError.Io
-        }
-        defer std.sys.Fs.close_quiet(move fd)
-        let gathered_fd = ple_gather_rows_from_fd(fd, header, tiny, empty_rows)?
-        let _ = decoded
-        let _ = row
-        let _ = hashed
-        let _ = gathered
-        let _ = gathered_fd
-        true
-    } catch {
-        PleError.BadLength => true,
-        PleError.PleDisabled => true,
-        PleError.MissingTensor => true,
-        PleError.UnsupportedType { ggml_type: _ } => true,
-        PleError.BadShape => true,
-        PleError.RowOutOfRange => true,
-        PleError.Io => true,
-        PleError.OutOfBounds => true,
-    }
-    let _ = try {
-        match read_model_config(path)? {
-            .Qwen4Exp { config } => {
-                if config.ple.enabled {
-                    let tokens: Vec<i32> = [1]
-                    let prev = ple_prev_tokens(config.ple, tokens)
-                    let _ = ple_ngram_rows(config.ple, tokens, prev)?
-                }
-                true
-            }
-        }
-    } catch {
-        ConfigError.Io => true,
-        ConfigError.BadGguf { status: _ } => true,
-        ConfigError.MissingArchitecture => true,
-        ConfigError.UnsupportedArchitecture { architecture: _ } => true,
-        ConfigError.MissingKey { key: _ } => true,
-        ConfigError.WrongType { key: _, found: _ } => true,
-        ConfigError.WrongArrayLength { key: _, expected: _, found: _ } => true,
-        ConfigError.OutOfRange { key: _ } => true,
-        ConfigError.Invariant { key: _ } => true,
-        ConfigError.HeaderTooLarge { header_bytes: _ } => true,
-        PleError.BadLength => true,
-        PleError.PleDisabled => true,
-        PleError.MissingTensor => true,
-        PleError.UnsupportedType { ggml_type: _ } => true,
-        PleError.BadShape => true,
-        PleError.RowOutOfRange => true,
-        PleError.Io => true,
-        PleError.OutOfBounds => true,
-    }
     if say("GGUF v${header.version} tensors=${header.tensor_count} alignment=${header.alignment}\n") != 0 {
         return 1
     }
@@ -246,19 +234,6 @@ priv fn cmd_probe() -> u8 needs { std.mem.Arena, std.sys.Stdio, Dyn, std.Unsafe,
     try {
         let session = open_session()?
         let module = load_module(session, .Ptx(emit_module()))?
-        let _ = try {
-            memcpy_dtod(session, 0, 0, 0)?
-            memset_zero(session, 0, 0)?
-            let lint_info = mem_info(session)?
-            let _ = lint_info.free_bytes
-            let _ = lint_info.total_bytes
-            true
-        } catch {
-            CudaError.NoDriver => true,
-            CudaError.MissingSymbol => true,
-            CudaError.Alloc => true,
-            CudaError.Driver { code: _ } => true,
-        }
         unload_module(session, module)?
         close_session(session)?
         0
@@ -592,6 +567,420 @@ priv fn cmd_gpu_check() -> u8 needs { std.mem.Arena, std.sys.Stdio, std.sys.Cloc
     }
 }
 
+priv fn say_forward_error(e: ForwardError) -> u8 needs { std.sys.Stdio } {
+    match e {
+        .Cuda { source } => say_cuda_error(source),
+        .Weights { source } => {
+            match source {
+                .Load { source: load_e } => {
+                    match load_e {
+                        .Io => say("failed to read model\n"),
+                        .BadGguf { status } => say("gguf inspect failed: $status\n"),
+                        .RejectedQuant { ggml_type: _, message } => say("$message\n"),
+                        .MissingTensor => say("missing tensor\n"),
+                        .OutOfBounds => say("tensor slice out of bounds\n"),
+                    }
+                },
+                .Config { source: cfg_e } => {
+                    match cfg_e {
+                        .Io => say("failed to read model\n"),
+                        .BadGguf { status } => say("gguf inspect failed: $status\n"),
+                        .MissingArchitecture => say("missing architecture\n"),
+                        .UnsupportedArchitecture { architecture } => say("unsupported architecture $architecture\n"),
+                        .MissingKey { key } => say("missing key $key\n"),
+                        .WrongType { key, found: _ } => say("wrong type for $key\n"),
+                        .WrongArrayLength { key, expected: _, found: _ } => say("wrong array length for $key\n"),
+                        .OutOfRange { key } => say("out of range $key\n"),
+                        .Invariant { key } => say("invariant $key\n"),
+                        .HeaderTooLarge { header_bytes: _ } => say("header too large\n"),
+                    }
+                },
+                .Cuda { source: cuda_e } => say_cuda_error(cuda_e),
+                .MissingTensor { name } => say("missing tensor $name\n"),
+                .UnexpectedTensor { name } => say("unexpected tensor $name\n"),
+                .BadType { name, ggml_type } => say("bad type $ggml_type for $name\n"),
+                .BadShape { name } => say("bad shape for $name\n"),
+                .BadExpertIds => say("bad expert ids\n"),
+                .LayerOutOfRange => say("layer out of range\n"),
+                .Budget { needed, free_bytes } => say("forward refused: weights budget needed $needed free $free_bytes\n"),
+                .Io => say("failed to read model\n"),
+            }
+        },
+        .State { source } => {
+            match source {
+                .Cuda { source: cuda_e } => say_cuda_error(cuda_e),
+                .ZeroDim { what } => say("zero dim $what\n"),
+                .TooLarge { what } => say("too large $what\n"),
+                .ContextTooLong { max_ctx, context_length } => say("max_ctx $max_ctx exceeds context_length $context_length\n"),
+                .TokensExceedCtx { max_tokens, max_ctx } => say("max_tokens $max_tokens exceeds max_ctx $max_ctx\n"),
+                .LogitRowsExceedTokens { n_logit_rows, max_tokens } => say("logit rows $n_logit_rows exceed max_tokens $max_tokens\n"),
+                .UnsupportedConvKernel { kernel } => say("unsupported conv kernel $kernel\n"),
+                .BadConfig { what } => say("bad config $what\n"),
+                .SeqOutOfRange => say("seq out of range\n"),
+                .LayerOutOfRange => say("layer out of range\n"),
+                .WrongLayerKind => say("wrong layer kind\n"),
+                .Overflow => say("state overflow\n"),
+                .Budget { needed, free_bytes } => say("forward refused: state budget needed $needed free $free_bytes\n"),
+            }
+        },
+        .Load { source } => {
+            match source {
+                .Io => say("failed to read model\n"),
+                .BadGguf { status } => say("gguf inspect failed: $status\n"),
+                .RejectedQuant { ggml_type: _, message } => say("$message\n"),
+                .MissingTensor => say("missing tensor\n"),
+                .OutOfBounds => say("tensor slice out of bounds\n"),
+            }
+        },
+        .LayerOutOfRange => say("layer out of range\n"),
+        .NotRecurrentLayer { layer } => say("layer $layer is not recurrent\n"),
+        .PleLayerUnsupported { layer } => say("PLE layer $layer is unsupported here\n"),
+        .UnsupportedTokens { tokens } => say("unsupported tokens $tokens\n"),
+        .MissingWeight { suffix } => say("missing weight $suffix\n"),
+        .BadWeightType { suffix, ggml_type } => say("bad weight type $ggml_type for $suffix\n"),
+        .BadLaunchArg { step } => say("bad launch arg at step $step\n"),
+        .BadExpertId { id } => say("bad expert id $id\n"),
+        .StageMismatch => say("expert stage mismatch\n"),
+        .Io => say("forward io failed\n"),
+        .Ple { source } => {
+            match source {
+                .BadLength => say("PLE bad length\n"),
+                .PleDisabled => say("PLE disabled\n"),
+                .MissingTensor => say("PLE missing tensor\n"),
+                .UnsupportedType { ggml_type } => say("PLE unsupported type $ggml_type\n"),
+                .BadShape => say("PLE bad shape\n"),
+                .RowOutOfRange => say("PLE row out of range\n"),
+                .Io => say("PLE io failed\n"),
+                .OutOfBounds => say("PLE out of bounds\n"),
+            }
+        },
+        .NotPleLayer { layer } => say("layer $layer is not the PLE layer\n"),
+        .TokensExceedMax { tokens, max_tokens } => say("tokens $tokens exceed max_tokens $max_tokens\n"),
+        .SeqUnsupported { n_seqs } => say("n_seqs $n_seqs is unsupported\n"),
+        .StateBudget { needed, free_bytes } => say("forward refused: state budget needed $needed free $free_bytes\n"),
+        .NotAttentionLayer { layer } => say("layer $layer is not attention\n"),
+        .ContextExceeded { pos0, tokens, max_ctx } => say("pos0 $pos0 plus tokens $tokens exceeds max_ctx $max_ctx\n"),
+        .BadTokenId { index, token } => say("bad token id $token at index $index\n"),
+        .LogitRowsOutOfRange { rows, tokens } => say("logit rows $rows out of range for tokens $tokens\n"),
+    }
+}
+
+priv fn say_weights_error(e: WeightsError) -> u8 needs { std.sys.Stdio } {
+    match e {
+        .Load { source } => {
+            match source {
+                .Io => say("failed to read model\n"),
+                .BadGguf { status } => say("gguf inspect failed: $status\n"),
+                .RejectedQuant { ggml_type: _, message } => say("$message\n"),
+                .MissingTensor => say("missing tensor\n"),
+                .OutOfBounds => say("tensor slice out of bounds\n"),
+            }
+        },
+        .Config { source } => {
+            match source {
+                .Io => say("failed to read model\n"),
+                .BadGguf { status } => say("gguf inspect failed: $status\n"),
+                .MissingArchitecture => say("missing architecture\n"),
+                .UnsupportedArchitecture { architecture } => say("unsupported architecture $architecture\n"),
+                .MissingKey { key } => say("missing key $key\n"),
+                .WrongType { key, found: _ } => say("wrong type for $key\n"),
+                .WrongArrayLength { key, expected: _, found: _ } => say("wrong array length for $key\n"),
+                .OutOfRange { key } => say("out of range $key\n"),
+                .Invariant { key } => say("invariant $key\n"),
+                .HeaderTooLarge { header_bytes: _ } => say("header too large\n"),
+            }
+        },
+        .Cuda { source } => say_cuda_error(source),
+        .MissingTensor { name } => say("missing tensor $name\n"),
+        .UnexpectedTensor { name } => say("unexpected tensor $name\n"),
+        .BadType { name, ggml_type } => say("bad type $ggml_type for $name\n"),
+        .BadShape { name } => say("bad shape for $name\n"),
+        .BadExpertIds => say("bad expert ids\n"),
+        .LayerOutOfRange => say("layer out of range\n"),
+        .Budget { needed, free_bytes } => say("forward refused: weights budget needed $needed free $free_bytes\n"),
+        .Io => say("failed to read model\n"),
+    }
+}
+
+priv fn say_state_error(e: StateError) -> u8 needs { std.sys.Stdio } {
+    match e {
+        .Cuda { source } => say_cuda_error(source),
+        .ZeroDim { what } => say("zero dim $what\n"),
+        .TooLarge { what } => say("too large $what\n"),
+        .ContextTooLong { max_ctx, context_length } => say("max_ctx $max_ctx exceeds context_length $context_length\n"),
+        .TokensExceedCtx { max_tokens, max_ctx } => say("max_tokens $max_tokens exceeds max_ctx $max_ctx\n"),
+        .LogitRowsExceedTokens { n_logit_rows, max_tokens } => say("logit rows $n_logit_rows exceed max_tokens $max_tokens\n"),
+        .UnsupportedConvKernel { kernel } => say("unsupported conv kernel $kernel\n"),
+        .BadConfig { what } => say("bad config $what\n"),
+        .SeqOutOfRange => say("seq out of range\n"),
+        .LayerOutOfRange => say("layer out of range\n"),
+        .WrongLayerKind => say("wrong layer kind\n"),
+        .Overflow => say("state overflow\n"),
+        .Budget { needed, free_bytes } => say("forward refused: state budget needed $needed free $free_bytes\n"),
+    }
+}
+
+priv fn say_config_error(e: ConfigError) -> u8 needs { std.sys.Stdio } {
+    match e {
+        .Io => say("failed to read model\n"),
+        .BadGguf { status } => say("gguf inspect failed: $status\n"),
+        .MissingArchitecture => say("missing architecture\n"),
+        .UnsupportedArchitecture { architecture } => say("unsupported architecture $architecture\n"),
+        .MissingKey { key } => say("missing key $key\n"),
+        .WrongType { key, found: _ } => say("wrong type for $key\n"),
+        .WrongArrayLength { key, expected: _, found: _ } => say("wrong array length for $key\n"),
+        .OutOfRange { key } => say("out of range $key\n"),
+        .Invariant { key } => say("invariant $key\n"),
+        .HeaderTooLarge { header_bytes: _ } => say("header too large\n"),
+    }
+}
+
+priv fn unload_forward(session: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } {
+    if module != 0 {
+        let _ = try {
+            unload_module(session, module)?
+            true
+        } catch {
+            CudaError.NoDriver => false,
+            CudaError.MissingSymbol => false,
+            CudaError.Alloc => false,
+            CudaError.Driver { code: _ } => false,
+        }
+    }
+    let _ = try {
+        close_session(session)?
+        true
+    } catch {
+        CudaError.NoDriver => false,
+        CudaError.MissingSymbol => false,
+        CudaError.Alloc => false,
+        CudaError.Driver { code: _ } => false,
+    }
+}
+
+priv fn cmd_forward(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+    let cli = try {
+        parse_forward_cli(args)?
+    } catch {
+        CliError.BadArgs => {
+            let _ = say(usage())
+            return 1
+        }
+    }
+    let tcount = cli.tokens.len().to_u32()
+    let cfg = try {
+        match read_model_config(cli.path)? {
+            .Qwen4Exp { config } => config,
+        }
+    } catch {
+        e => {
+            let _ = say_config_error(e)
+            return 1
+        }
+    }
+    if cli.max_ctx < tcount || cli.max_ctx > cfg.context_length {
+        let _ = say(usage())
+        return 1
+    }
+    if cli.logit_rows < 1 || cli.logit_rows > tcount {
+        let _ = say(usage())
+        return 1
+    }
+    if cli.top_k < 1 {
+        let _ = say(usage())
+        return 1
+    }
+    let p = probe()
+    if p is .NoDriver {
+        let _ = say("no CUDA driver\n")
+        return 1
+    }
+    if p is .Failed { code } {
+        if code == 100 {
+            let _ = say("no CUDA device (code 100)\n")
+            return 1
+        }
+        let _ = say("CUDA driver error $code\n")
+        return 1
+    }
+    let session = try {
+        open_session()?
+    } catch {
+        e => {
+            let _ = say_cuda_error(e)
+            return 1
+        }
+    }
+    let start_info = try {
+        mem_info(session)?
+    } catch {
+        e => {
+            unload_forward(session, 0)
+            let _ = say_cuda_error(e)
+            return 1
+        }
+    }
+    let k = try {
+        load_layer_kernels(session)?
+    } catch {
+        e => {
+            unload_forward(session, 0)
+            let _ = say_forward_error(e)
+            return 1
+        }
+    }
+    let pk = try {
+        load_ple_kernels(session, k.module)?
+    } catch {
+        e => {
+            unload_forward(session, k.module)
+            let _ = say_forward_error(e)
+            return 1
+        }
+    }
+    let ak = try {
+        load_attn_kernels(session, k.module)?
+    } catch {
+        e => {
+            unload_forward(session, k.module)
+            let _ = say_forward_error(e)
+            return 1
+        }
+    }
+    let weights = try {
+        load_qwen4_weights(session, cli.path, cfg)?
+    } catch {
+        e => {
+            unload_forward(session, k.module)
+            let _ = say_weights_error(e)
+            return 1
+        }
+    }
+    let vocab = weights.token_embd.meta.dims[1].to_u32()
+    if cli.top_k > vocab {
+        free_qwen4_weights(session, mut weights)
+        unload_forward(session, k.module)
+        let _ = say(usage())
+        return 1
+    }
+    let loaded_info = try {
+        mem_info(session)?
+    } catch {
+        e => {
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say_cuda_error(e)
+            return 1
+        }
+    }
+    let params = StateParams {
+        n_seqs: 1,
+        max_ctx: cli.max_ctx,
+        max_tokens: tcount,
+        n_logit_rows: cli.logit_rows,
+        vocab_size: vocab,
+    }
+    let state = try {
+        alloc_qwen4_state(session, cfg, params)?
+    } catch {
+        e => {
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say_state_error(e)
+            return 1
+        }
+    }
+    let fd = try {
+        std.sys.Fs.open(cli.path, .Read) catch {
+            std.sys.IoError { .. } => fail LoadError.Io
+        }
+    } catch {
+        LoadError.Io => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.path}\n")
+            return 1
+        },
+        LoadError.BadGguf { status: _ } => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.path}\n")
+            return 1
+        },
+        LoadError.RejectedQuant { ggml_type: _, message: _ } => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.path}\n")
+            return 1
+        },
+        LoadError.MissingTensor => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.path}\n")
+            return 1
+        },
+        LoadError.OutOfBounds => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say("failed to read ${cli.path}\n")
+            return 1
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let result = try {
+        run_forward(session, k, pk, ak, cfg, mut weights, mut state, fd, 0, cli.tokens, cli.logit_rows, cli.top_k)?
+    } catch {
+        e => {
+            free_qwen4_state(session, mut state)
+            free_qwen4_weights(session, mut weights)
+            unload_forward(session, k.module)
+            let _ = say_forward_error(e)
+            return 1
+        }
+    }
+    let print_ok = true
+    for r in 0..cli.logit_rows.to_u64() {
+        let src = tcount - cli.logit_rows + r.to_u32()
+        let row: Vec<f32> = []
+        let base = r * result.vocab.to_u64()
+        for i in 0..result.vocab.to_u64() {
+            row.push(result.logits[base + i])
+        }
+        let finite = count_finite_f32(row)
+        let top = top_k_logits_host(row, cli.top_k)
+        if top.0.len() == 0 {
+            if say("row $src finite $finite/${result.vocab}\n") != 0 {
+                print_ok = false
+            }
+        } else {
+            if say("row $src finite $finite/${result.vocab} greedy ${top.0[0]} ${top.1[0]}\n") != 0 {
+                print_ok = false
+            }
+            for rank in 0..top.0.len() {
+                if say("top ${rank + 1} ${top.0[rank]} ${top.1[rank]}\n") != 0 {
+                    print_ok = false
+                }
+            }
+        }
+    }
+    if say("tokens $tcount max_ctx ${cli.max_ctx} vram_free_start ${start_info.free_bytes} vram_free_loaded ${loaded_info.free_bytes}\n") != 0 {
+        print_ok = false
+    }
+    free_qwen4_state(session, mut state)
+    free_qwen4_weights(session, mut weights)
+    unload_forward(session, k.module)
+    if print_ok {
+        0
+    } else {
+        1
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Host, std.sys.Env } {
     provide { std.mem.Arena, Dyn, std.Unsafe } {
         provide { Driver } {
@@ -618,6 +1007,9 @@ pub fn main() -> u8 needs { std.sys.Host, std.sys.Env } {
             }
             if cmd == "gpu-check" {
                 return cmd_gpu_check()
+            }
+            if cmd == "forward" {
+                return cmd_forward(args)
             }
             let _ = say(usage())
             1
