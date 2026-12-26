@@ -1,0 +1,1047 @@
+namespace hemoptx
+
+priv struct ResidentTensor {
+    meta: TensorMeta
+    dptr: u64
+}
+
+priv struct ExpertTensor {
+    meta: TensorMeta
+    expert_stride: u64
+}
+
+priv struct LayerWeights {
+    kind: LayerKind
+    ple: bool
+    resident: Vec<ResidentTensor>
+    gate_exps: ExpertTensor
+    up_exps: ExpertTensor
+    down_exps: ExpertTensor
+    resident_bytes: u64
+}
+
+priv struct ExpertStage {
+    dptr: u64
+    bytes: u64
+    slots: u32
+    gate_slot_bytes: u64
+    up_slot_bytes: u64
+    down_slot_bytes: u64
+    gate_base: u64
+    up_base: u64
+    down_base: u64
+    host: Vec<u8>
+    staged_layer: u32
+    staged_ids: Vec<u32>
+    valid: bool
+}
+
+priv struct Qwen4Weights {
+    header: ModelHeader
+    token_embd: ResidentTensor
+    output: ResidentTensor
+    output_tied: bool
+    globals: Vec<ResidentTensor>
+    layers: Vec<LayerWeights>
+    ple_table: TensorMeta
+    stage: ExpertStage
+    resident_bytes: u64
+    resident_count: u64
+    device_bytes: u64
+    expert_count: u32
+    expert_used_count: Vec<u32>
+}
+
+@derive(Eq, Show)
+priv enum WeightsError {
+    Load { source: LoadError }
+    Config { source: ConfigError }
+    Cuda { source: CudaError }
+    MissingTensor { name: str }
+    UnexpectedTensor { name: str }
+    BadType { name: str, ggml_type: u32 }
+    BadShape { name: str }
+    BadExpertIds
+    LayerOutOfRange
+    Budget { needed: u64, free_bytes: u64 }
+    Io
+}
+
+priv const BUDGET_MARGIN: u64 = 268435456
+priv const GGML_F32: u32 = 0
+priv const GGML_Q5_1: u32 = 7
+priv const GGML_Q4_K: u32 = 12
+priv const GGML_Q6_K: u32 = 14
+priv const GGML_BF16: u32 = 30
+priv const Q4_K_BLOCK_BYTES: u64 = 144
+priv const Q6_K_BLOCK_BYTES: u64 = 210
+
+priv fn map_load(e: LoadError) -> WeightsError {
+    WeightsError.Load { source: e.clone() }
+}
+
+priv fn map_cuda(e: CudaError) -> WeightsError {
+    WeightsError.Cuda { source: e }
+}
+
+priv fn empty_meta() -> TensorMeta {
+    TensorMeta {
+        name: "",
+        ggml_type: 0,
+        dims: [0, 0, 0, 0],
+        n_dims: 0,
+        offset: 0,
+        byte_len: 0,
+    }
+}
+
+priv fn zero_resident(meta: TensorMeta) -> ResidentTensor {
+    ResidentTensor { meta: meta.clone(), dptr: 0 }
+}
+
+priv fn checked_add(a: u64, b: u64, name: str) -> u64 fails { WeightsError } {
+    if a > std.u64.MAX - b {
+        fail .BadShape { name: name.clone() }
+    }
+    a + b
+}
+
+priv fn checked_mul(a: u64, b: u64, name: str) -> u64 fails { WeightsError } {
+    if a != 0 && b > std.u64.MAX / a {
+        fail .BadShape { name: name.clone() }
+    }
+    a * b
+}
+
+priv fn layer_prefix(layer: u32, suffix: str) -> str {
+    "blk.${layer}.${suffix}"
+}
+
+priv fn names_contain(names: [str], name: str) -> bool {
+    for n in names {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn require_tensor(header: ModelHeader, name: str) -> TensorMeta fails { WeightsError } {
+    let .Some(t) = find_tensor(header, name) else {
+        fail .MissingTensor { name: name.clone() }
+    }
+    t
+}
+
+priv fn optional_tensor(header: ModelHeader, name: str) -> Option<TensorMeta> {
+    find_tensor(header, name)
+}
+
+priv fn require_type(t: TensorMeta, ggml_type: u32) fails { WeightsError } {
+    if t.ggml_type != ggml_type {
+        fail .BadType { name: t.name.clone(), ggml_type: t.ggml_type }
+    }
+}
+
+priv fn require_q4_or_q6(t: TensorMeta) fails { WeightsError } {
+    if t.ggml_type != GGML_Q4_K && t.ggml_type != GGML_Q6_K {
+        fail .BadType { name: t.name.clone(), ggml_type: t.ggml_type }
+    }
+}
+
+priv fn tensor_elems(t: TensorMeta) -> u64 fails { WeightsError } {
+    if t.n_dims == 0 || t.n_dims > 4 {
+        fail .BadShape { name: t.name.clone() }
+    }
+    let n = 1
+    for i in 0..t.n_dims.to_u64() {
+        n = checked_mul(n, t.dims[i], t.name)?
+    }
+    n
+}
+
+priv fn require_nbytes(t: TensorMeta) fails { WeightsError } {
+    let .Some(layout) = gguf.block_layout(t.ggml_type) else {
+        fail .BadType { name: t.name.clone(), ggml_type: t.ggml_type }
+    }
+    if t.dims[0] == 0 || t.dims[0] % layout.elements != 0 {
+        fail .BadShape { name: t.name.clone() }
+    }
+    let elems = tensor_elems(t)?
+    if elems % layout.elements != 0 {
+        fail .BadShape { name: t.name.clone() }
+    }
+    let blocks = elems / layout.elements
+    let bytes = checked_mul(blocks, layout.bytes, t.name)?
+    if bytes != t.byte_len {
+        fail .BadShape { name: t.name.clone() }
+    }
+}
+
+priv fn require_1d(t: TensorMeta, d0: u64) fails { WeightsError } {
+    if t.n_dims != 1 || t.dims[0] != d0 {
+        fail .BadShape { name: t.name.clone() }
+    }
+    require_nbytes(t)?
+}
+
+priv fn require_2d(t: TensorMeta, d0: u64, d1: u64) fails { WeightsError } {
+    if t.n_dims != 2 || t.dims[0] != d0 || t.dims[1] != d1 {
+        fail .BadShape { name: t.name.clone() }
+    }
+    require_nbytes(t)?
+}
+
+priv fn require_ple_conv(t: TensorMeta, kernel: u64, hc_dim: u64) fails { WeightsError } {
+    if t.n_dims == 2 {
+        if t.dims[0] != kernel || t.dims[1] != hc_dim {
+            fail .BadShape { name: t.name.clone() }
+        }
+    } else if t.n_dims == 3 {
+        if t.dims[0] != kernel || t.dims[1] != 1 || t.dims[2] != hc_dim {
+            fail .BadShape { name: t.name.clone() }
+        }
+    } else {
+        fail .BadShape { name: t.name.clone() }
+    }
+    require_nbytes(t)?
+}
+
+priv fn expert_block_bytes(ggml_type: u32, name: str) -> u64 fails { WeightsError } {
+    if ggml_type == GGML_Q4_K {
+        return Q4_K_BLOCK_BYTES
+    }
+    if ggml_type == GGML_Q6_K {
+        return Q6_K_BLOCK_BYTES
+    }
+    fail .BadType { name: name.clone(), ggml_type: ggml_type }
+}
+
+priv fn plan_expert(t: TensorMeta, expert_count: u32) -> ExpertTensor fails { WeightsError } {
+    if t.n_dims != 3 || t.dims[2] != expert_count.to_u64() || t.dims[2] == 0 {
+        fail .BadShape { name: t.name.clone() }
+    }
+    require_nbytes(t)?
+    if t.byte_len % t.dims[2] != 0 {
+        fail .BadShape { name: t.name.clone() }
+    }
+    let stride = t.byte_len / t.dims[2]
+    let block = expert_block_bytes(t.ggml_type, t.name)?
+    if stride == 0 || stride % block != 0 {
+        fail .BadShape { name: t.name.clone() }
+    }
+    ExpertTensor { meta: t.clone(), expert_stride: stride }
+}
+
+priv fn push_expected(mut names: Vec<str>, name: str) {
+    names.push(name.clone())
+}
+
+priv fn push_layer_common(mut names: Vec<str>, layer: u32) {
+    push_expected(mut names, layer_prefix(layer, "hc_attn_norm.weight"))
+    push_expected(mut names, layer_prefix(layer, "hc_attn_up.weight"))
+    push_expected(mut names, layer_prefix(layer, "hc_attn_down_inject.weight"))
+    push_expected(mut names, layer_prefix(layer, "hc_ffn_norm.weight"))
+    push_expected(mut names, layer_prefix(layer, "hc_ffn_up.weight"))
+    push_expected(mut names, layer_prefix(layer, "hc_ffn_down_inject.weight"))
+    push_expected(mut names, layer_prefix(layer, "ffn_gate_inp.weight"))
+    push_expected(mut names, layer_prefix(layer, "ffn_gate_inp_shexp.weight"))
+    push_expected(mut names, layer_prefix(layer, "ffn_gate_shexp.weight"))
+    push_expected(mut names, layer_prefix(layer, "ffn_up_shexp.weight"))
+    push_expected(mut names, layer_prefix(layer, "ffn_down_shexp.weight"))
+    push_expected(mut names, layer_prefix(layer, "ffn_gate_exps.weight"))
+    push_expected(mut names, layer_prefix(layer, "ffn_up_exps.weight"))
+    push_expected(mut names, layer_prefix(layer, "ffn_down_exps.weight"))
+}
+
+priv fn expected_names(cfg: Qwen4ExpConfig, header: ModelHeader) -> Vec<str> fails { WeightsError } {
+    let names: Vec<str> = []
+    push_expected(mut names, "token_embd.weight")
+    push_expected(mut names, "output_hc_norm.weight")
+    push_expected(mut names, "output_hc_down.weight")
+    push_expected(mut names, "output_hc_up.weight")
+    if find_tensor(header, "output.weight") is .Some(_) {
+        push_expected(mut names, "output.weight")
+    }
+    if find_tensor(header, "per_layer_token_embd.scale") is .Some(_) {
+        push_expected(mut names, "per_layer_token_embd.scale")
+    }
+    if cfg.ple.enabled {
+        push_expected(mut names, "per_layer_token_embd.weight")
+    }
+    for il in 0..cfg.block_count {
+        push_layer_common(mut names, il)
+        let .Some(kind) = cfg.layer_kind(il) else {
+            fail .Config { source: ConfigError.Invariant { key: "qwen4exp.block_count" } }
+        }
+        if kind is .Recurrent {
+            push_expected(mut names, layer_prefix(il, "attn_qkv_gate.weight"))
+            push_expected(mut names, layer_prefix(il, "ssm_conv1d.weight"))
+            push_expected(mut names, layer_prefix(il, "ssm_dt.bias"))
+            push_expected(mut names, layer_prefix(il, "ssm_a"))
+            push_expected(mut names, layer_prefix(il, "ssm_beta_alpha.weight"))
+            push_expected(mut names, layer_prefix(il, "ssm_norm.weight"))
+            push_expected(mut names, layer_prefix(il, "ssm_out.weight"))
+        } else {
+            push_expected(mut names, layer_prefix(il, "attn_q.weight"))
+            push_expected(mut names, layer_prefix(il, "attn_k.weight"))
+            push_expected(mut names, layer_prefix(il, "attn_v.weight"))
+            push_expected(mut names, layer_prefix(il, "attn_output.weight"))
+            push_expected(mut names, layer_prefix(il, "attn_q_norm.weight"))
+            push_expected(mut names, layer_prefix(il, "attn_k_norm.weight"))
+            push_expected(mut names, layer_prefix(il, "indexer.q_proj.weight"))
+            push_expected(mut names, layer_prefix(il, "indexer.k_proj.weight"))
+            push_expected(mut names, layer_prefix(il, "indexer.q_norm.weight"))
+            push_expected(mut names, layer_prefix(il, "indexer.k_norm.weight"))
+        }
+        if cfg.is_ple_layer(il) {
+            push_expected(mut names, layer_prefix(il, "ple_key.weight"))
+            push_expected(mut names, layer_prefix(il, "ple_value.weight"))
+            push_expected(mut names, layer_prefix(il, "ple_norm_key.weight"))
+            push_expected(mut names, layer_prefix(il, "ple_norm_query.weight"))
+            push_expected(mut names, layer_prefix(il, "ple_norm_conv.weight"))
+            push_expected(mut names, layer_prefix(il, "ple_conv1d.weight"))
+        }
+    }
+    names
+}
+
+priv fn validate_cfg(cfg: Qwen4ExpConfig) fails { WeightsError } {
+    if cfg.block_count < 1 {
+        fail .Config { source: ConfigError.Invariant { key: "qwen4exp.block_count" } }
+    }
+    if cfg.expert_count < 1 {
+        fail .Config { source: ConfigError.Invariant { key: "qwen4exp.expert_count" } }
+    }
+    if cfg.expert_used_count.len() == 0 {
+        fail .Config { source: ConfigError.Invariant { key: "qwen4exp.expert_used_count" } }
+    }
+    if cfg.expert_used_count.len() != cfg.block_count.to_u64() {
+        fail .Config { source: ConfigError.WrongArrayLength { key: "qwen4exp.expert_used_count", expected: cfg.block_count.to_u64(), found: cfg.expert_used_count.len() } }
+    }
+    if cfg.expert_feed_forward_length.len() != cfg.block_count.to_u64() {
+        fail .Config { source: ConfigError.WrongArrayLength { key: "qwen4exp.expert_feed_forward_length", expected: cfg.block_count.to_u64(), found: cfg.expert_feed_forward_length.len() } }
+    }
+    if cfg.head_count.len() != cfg.block_count.to_u64() || cfg.head_count_kv.len() != cfg.block_count.to_u64() {
+        fail .Config { source: ConfigError.Invariant { key: "qwen4exp.attention.head_count" } }
+    }
+    if cfg.recurrent_layers.len() != cfg.block_count.to_u64() {
+        fail .Config { source: ConfigError.Invariant { key: "qwen4exp.recurrent_layers" } }
+    }
+    for used in cfg.expert_used_count {
+        if used < 1 || used > cfg.expert_count {
+            fail .Config { source: ConfigError.OutOfRange { key: "qwen4exp.expert_used_count" } }
+        }
+    }
+}
+
+priv fn max_used(cfg: Qwen4ExpConfig) -> u32 {
+    let slots = 0
+    for used in cfg.expert_used_count {
+        if used > slots {
+            slots = used
+        }
+    }
+    slots
+}
+
+priv fn take_resident(header: ModelHeader, name: str) -> ResidentTensor fails { WeightsError } {
+    zero_resident(require_tensor(header, name)?)
+}
+
+priv fn add_resident(move list: Vec<ResidentTensor>, move tensor: ResidentTensor, mut bytes: u64, mut count: u64) -> (Vec<ResidentTensor>, u64, u64) fails { WeightsError } {
+    bytes = checked_add(bytes, tensor.meta.byte_len, tensor.meta.name)?
+    count = checked_add(count, 1, tensor.meta.name)?
+    list.push(move tensor)
+    (move list, bytes, count)
+}
+
+priv fn plan_hc(header: ModelHeader, cfg: Qwen4ExpConfig, layer: u32, move resident: Vec<ResidentTensor>, mut bytes: u64, mut count: u64) -> (Vec<ResidentTensor>, u64, u64) fails { WeightsError } {
+    let hc_dim = cfg.hc_dim.to_u64()
+    let hc_lr = cfg.hc_low_rank.to_u64()
+    let inject = checked_add(hc_lr, cfg.hc_count.to_u64(), "hc_down_inject")?
+    let n0 = take_resident(header, layer_prefix(layer, "hc_attn_norm.weight"))?
+    require_type(n0.meta, GGML_F32)?
+    require_1d(n0.meta, hc_dim)?
+    let added0 = add_resident(move resident, n0, mut bytes, mut count)?
+    resident = move added0.0
+    bytes = added0.1
+    count = added0.2
+    let n1 = take_resident(header, layer_prefix(layer, "hc_attn_up.weight"))?
+    require_type(n1.meta, GGML_BF16)?
+    require_2d(n1.meta, hc_lr, hc_dim)?
+    let added1 = add_resident(move resident, n1, mut bytes, mut count)?
+    resident = move added1.0
+    bytes = added1.1
+    count = added1.2
+    let n2 = take_resident(header, layer_prefix(layer, "hc_attn_down_inject.weight"))?
+    require_type(n2.meta, GGML_BF16)?
+    require_2d(n2.meta, hc_dim, inject)?
+    let added2 = add_resident(move resident, n2, mut bytes, mut count)?
+    resident = move added2.0
+    bytes = added2.1
+    count = added2.2
+    let n3 = take_resident(header, layer_prefix(layer, "hc_ffn_norm.weight"))?
+    require_type(n3.meta, GGML_F32)?
+    require_1d(n3.meta, hc_dim)?
+    let added3 = add_resident(move resident, n3, mut bytes, mut count)?
+    resident = move added3.0
+    bytes = added3.1
+    count = added3.2
+    let n4 = take_resident(header, layer_prefix(layer, "hc_ffn_up.weight"))?
+    require_type(n4.meta, GGML_BF16)?
+    require_2d(n4.meta, hc_lr, hc_dim)?
+    let added4 = add_resident(move resident, n4, mut bytes, mut count)?
+    resident = move added4.0
+    bytes = added4.1
+    count = added4.2
+    let n5 = take_resident(header, layer_prefix(layer, "hc_ffn_down_inject.weight"))?
+    require_type(n5.meta, GGML_BF16)?
+    require_2d(n5.meta, hc_dim, inject)?
+    let added5 = add_resident(move resident, n5, mut bytes, mut count)?
+    (move added5.0, added5.1, added5.2)
+}
+
+priv fn plan_recurrent(header: ModelHeader, cfg: Qwen4ExpConfig, layer: u32, move resident: Vec<ResidentTensor>, mut bytes: u64, mut count: u64) -> (Vec<ResidentTensor>, u64, u64) fails { WeightsError } {
+    let n_embd = cfg.embedding_length.to_u64()
+    let key_dim = checked_mul(cfg.ssm_state_size.to_u64(), cfg.ssm_group_count.to_u64(), "ssm.key_dim")?
+    let value_dim = cfg.ssm_inner_size.to_u64()
+    let qkv = checked_add(checked_mul(key_dim, 2, "attn_qkv_gate")?, checked_mul(value_dim, 2, "attn_qkv_gate")?, "attn_qkv_gate")?
+    let conv_dim = checked_add(checked_mul(key_dim, 2, "ssm_conv1d")?, value_dim, "ssm_conv1d")?
+    let qkv_t = take_resident(header, layer_prefix(layer, "attn_qkv_gate.weight"))?
+    require_q4_or_q6(qkv_t.meta)?
+    require_2d(qkv_t.meta, n_embd, qkv)?
+    let a0 = add_resident(move resident, qkv_t, mut bytes, mut count)?
+    resident = move a0.0
+    bytes = a0.1
+    count = a0.2
+    let conv = take_resident(header, layer_prefix(layer, "ssm_conv1d.weight"))?
+    require_type(conv.meta, GGML_F32)?
+    require_2d(conv.meta, cfg.ssm_conv_kernel.to_u64(), conv_dim)?
+    let a1 = add_resident(move resident, conv, mut bytes, mut count)?
+    resident = move a1.0
+    bytes = a1.1
+    count = a1.2
+    let dt = take_resident(header, layer_prefix(layer, "ssm_dt.bias"))?
+    require_type(dt.meta, GGML_F32)?
+    require_1d(dt.meta, cfg.ssm_time_step_rank.to_u64())?
+    let a2 = add_resident(move resident, dt, mut bytes, mut count)?
+    resident = move a2.0
+    bytes = a2.1
+    count = a2.2
+    let ssm_a = take_resident(header, layer_prefix(layer, "ssm_a"))?
+    require_type(ssm_a.meta, GGML_F32)?
+    require_1d(ssm_a.meta, cfg.ssm_time_step_rank.to_u64())?
+    let a3 = add_resident(move resident, ssm_a, mut bytes, mut count)?
+    resident = move a3.0
+    bytes = a3.1
+    count = a3.2
+    let beta = take_resident(header, layer_prefix(layer, "ssm_beta_alpha.weight"))?
+    require_type(beta.meta, GGML_BF16)?
+    require_2d(beta.meta, n_embd, checked_mul(cfg.ssm_time_step_rank.to_u64(), 2, "ssm_beta_alpha")?)?
+    let a4 = add_resident(move resident, beta, mut bytes, mut count)?
+    resident = move a4.0
+    bytes = a4.1
+    count = a4.2
+    let norm = take_resident(header, layer_prefix(layer, "ssm_norm.weight"))?
+    require_type(norm.meta, GGML_F32)?
+    require_1d(norm.meta, cfg.ssm_state_size.to_u64())?
+    let a5 = add_resident(move resident, norm, mut bytes, mut count)?
+    resident = move a5.0
+    bytes = a5.1
+    count = a5.2
+    let out = take_resident(header, layer_prefix(layer, "ssm_out.weight"))?
+    require_type(out.meta, GGML_Q4_K)?
+    require_2d(out.meta, value_dim, n_embd)?
+    let a6 = add_resident(move resident, out, mut bytes, mut count)?
+    (move a6.0, a6.1, a6.2)
+}
+
+priv fn plan_attention(header: ModelHeader, cfg: Qwen4ExpConfig, layer: u32, move resident: Vec<ResidentTensor>, mut bytes: u64, mut count: u64) -> (Vec<ResidentTensor>, u64, u64) fails { WeightsError } {
+    let n_embd = cfg.embedding_length.to_u64()
+    let n_head = cfg.head_count[layer.to_u64()].to_u64()
+    let n_kv = cfg.head_count_kv[layer.to_u64()].to_u64()
+    let q_dim = checked_mul(checked_mul(cfg.key_length.to_u64(), n_head, "attn_q")?, 2, "attn_q")?
+    let k_dim = checked_mul(cfg.key_length.to_u64(), n_kv, "attn_k")?
+    let v_dim = checked_mul(cfg.value_length.to_u64(), n_kv, "attn_v")?
+    let o_dim = checked_mul(cfg.key_length.to_u64(), n_head, "attn_output")?
+    let idx_q = checked_mul(cfg.indexer_head_count.to_u64(), cfg.indexer_key_length.to_u64(), "indexer.q_proj")?
+    let q = take_resident(header, layer_prefix(layer, "attn_q.weight"))?
+    require_type(q.meta, GGML_Q4_K)?
+    require_2d(q.meta, n_embd, q_dim)?
+    let a0 = add_resident(move resident, q, mut bytes, mut count)?
+    resident = move a0.0
+    bytes = a0.1
+    count = a0.2
+    let k = take_resident(header, layer_prefix(layer, "attn_k.weight"))?
+    require_type(k.meta, GGML_Q4_K)?
+    require_2d(k.meta, n_embd, k_dim)?
+    let a1 = add_resident(move resident, k, mut bytes, mut count)?
+    resident = move a1.0
+    bytes = a1.1
+    count = a1.2
+    let v = take_resident(header, layer_prefix(layer, "attn_v.weight"))?
+    require_q4_or_q6(v.meta)?
+    require_2d(v.meta, n_embd, v_dim)?
+    let a2 = add_resident(move resident, v, mut bytes, mut count)?
+    resident = move a2.0
+    bytes = a2.1
+    count = a2.2
+    let o = take_resident(header, layer_prefix(layer, "attn_output.weight"))?
+    require_type(o.meta, GGML_Q4_K)?
+    require_2d(o.meta, o_dim, n_embd)?
+    let a3 = add_resident(move resident, o, mut bytes, mut count)?
+    resident = move a3.0
+    bytes = a3.1
+    count = a3.2
+    let qn = take_resident(header, layer_prefix(layer, "attn_q_norm.weight"))?
+    require_type(qn.meta, GGML_F32)?
+    require_1d(qn.meta, cfg.key_length.to_u64())?
+    let a4 = add_resident(move resident, qn, mut bytes, mut count)?
+    resident = move a4.0
+    bytes = a4.1
+    count = a4.2
+    let kn = take_resident(header, layer_prefix(layer, "attn_k_norm.weight"))?
+    require_type(kn.meta, GGML_F32)?
+    require_1d(kn.meta, cfg.key_length.to_u64())?
+    let a5 = add_resident(move resident, kn, mut bytes, mut count)?
+    resident = move a5.0
+    bytes = a5.1
+    count = a5.2
+    let iq = take_resident(header, layer_prefix(layer, "indexer.q_proj.weight"))?
+    require_type(iq.meta, GGML_BF16)?
+    require_2d(iq.meta, n_embd, idx_q)?
+    let a6 = add_resident(move resident, iq, mut bytes, mut count)?
+    resident = move a6.0
+    bytes = a6.1
+    count = a6.2
+    let ik = take_resident(header, layer_prefix(layer, "indexer.k_proj.weight"))?
+    require_type(ik.meta, GGML_BF16)?
+    require_2d(ik.meta, n_embd, cfg.indexer_key_length.to_u64())?
+    let a7 = add_resident(move resident, ik, mut bytes, mut count)?
+    resident = move a7.0
+    bytes = a7.1
+    count = a7.2
+    let iqn = take_resident(header, layer_prefix(layer, "indexer.q_norm.weight"))?
+    require_type(iqn.meta, GGML_F32)?
+    require_1d(iqn.meta, cfg.indexer_key_length.to_u64())?
+    let a8 = add_resident(move resident, iqn, mut bytes, mut count)?
+    resident = move a8.0
+    bytes = a8.1
+    count = a8.2
+    let ikn = take_resident(header, layer_prefix(layer, "indexer.k_norm.weight"))?
+    require_type(ikn.meta, GGML_F32)?
+    require_1d(ikn.meta, cfg.indexer_key_length.to_u64())?
+    let a9 = add_resident(move resident, ikn, mut bytes, mut count)?
+    (move a9.0, a9.1, a9.2)
+}
+
+priv fn plan_ple_layer(header: ModelHeader, cfg: Qwen4ExpConfig, layer: u32, move resident: Vec<ResidentTensor>, mut bytes: u64, mut count: u64) -> (Vec<ResidentTensor>, u64, u64) fails { WeightsError } {
+    let n_embd = cfg.embedding_length.to_u64()
+    let hc_dim = cfg.hc_dim.to_u64()
+    let key = take_resident(header, layer_prefix(layer, "ple_key.weight"))?
+    require_type(key.meta, GGML_BF16)?
+    require_2d(key.meta, n_embd, hc_dim)?
+    let a0 = add_resident(move resident, key, mut bytes, mut count)?
+    resident = move a0.0
+    bytes = a0.1
+    count = a0.2
+    let value = take_resident(header, layer_prefix(layer, "ple_value.weight"))?
+    require_type(value.meta, GGML_BF16)?
+    require_2d(value.meta, n_embd, n_embd)?
+    let a1 = add_resident(move resident, value, mut bytes, mut count)?
+    resident = move a1.0
+    bytes = a1.1
+    count = a1.2
+    let nk = take_resident(header, layer_prefix(layer, "ple_norm_key.weight"))?
+    require_type(nk.meta, GGML_F32)?
+    require_1d(nk.meta, hc_dim)?
+    let a2 = add_resident(move resident, nk, mut bytes, mut count)?
+    resident = move a2.0
+    bytes = a2.1
+    count = a2.2
+    let nq = take_resident(header, layer_prefix(layer, "ple_norm_query.weight"))?
+    require_type(nq.meta, GGML_F32)?
+    require_1d(nq.meta, hc_dim)?
+    let a3 = add_resident(move resident, nq, mut bytes, mut count)?
+    resident = move a3.0
+    bytes = a3.1
+    count = a3.2
+    let nc = take_resident(header, layer_prefix(layer, "ple_norm_conv.weight"))?
+    require_type(nc.meta, GGML_F32)?
+    require_1d(nc.meta, hc_dim)?
+    let a4 = add_resident(move resident, nc, mut bytes, mut count)?
+    resident = move a4.0
+    bytes = a4.1
+    count = a4.2
+    let conv = take_resident(header, layer_prefix(layer, "ple_conv1d.weight"))?
+    require_type(conv.meta, GGML_BF16)?
+    require_ple_conv(conv.meta, cfg.ple.conv_kernel.to_u64(), hc_dim)?
+    let a5 = add_resident(move resident, conv, mut bytes, mut count)?
+    (move a5.0, a5.1, a5.2)
+}
+
+priv fn plan_moe(header: ModelHeader, cfg: Qwen4ExpConfig, layer: u32, move resident: Vec<ResidentTensor>, mut bytes: u64, mut count: u64) -> (Vec<ResidentTensor>, u64, u64) fails { WeightsError } {
+    let n_embd = cfg.embedding_length.to_u64()
+    let n_expert = cfg.expert_count.to_u64()
+    let n_shexp = cfg.expert_shared_feed_forward_length.to_u64()
+    let gate_inp = take_resident(header, layer_prefix(layer, "ffn_gate_inp.weight"))?
+    require_type(gate_inp.meta, GGML_F32)?
+    require_2d(gate_inp.meta, n_embd, n_expert)?
+    let a0 = add_resident(move resident, gate_inp, mut bytes, mut count)?
+    resident = move a0.0
+    bytes = a0.1
+    count = a0.2
+    let shexp_inp = take_resident(header, layer_prefix(layer, "ffn_gate_inp_shexp.weight"))?
+    require_type(shexp_inp.meta, GGML_F32)?
+    require_1d(shexp_inp.meta, n_embd)?
+    let a1 = add_resident(move resident, shexp_inp, mut bytes, mut count)?
+    resident = move a1.0
+    bytes = a1.1
+    count = a1.2
+    let gate = take_resident(header, layer_prefix(layer, "ffn_gate_shexp.weight"))?
+    require_type(gate.meta, GGML_Q4_K)?
+    require_2d(gate.meta, n_embd, n_shexp)?
+    let a2 = add_resident(move resident, gate, mut bytes, mut count)?
+    resident = move a2.0
+    bytes = a2.1
+    count = a2.2
+    let up = take_resident(header, layer_prefix(layer, "ffn_up_shexp.weight"))?
+    require_type(up.meta, GGML_Q4_K)?
+    require_2d(up.meta, n_embd, n_shexp)?
+    let a3 = add_resident(move resident, up, mut bytes, mut count)?
+    resident = move a3.0
+    bytes = a3.1
+    count = a3.2
+    let down = take_resident(header, layer_prefix(layer, "ffn_down_shexp.weight"))?
+    require_q4_or_q6(down.meta)?
+    require_2d(down.meta, n_shexp, n_embd)?
+    let a4 = add_resident(move resident, down, mut bytes, mut count)?
+    (move a4.0, a4.1, a4.2)
+}
+
+priv fn plan_layer(header: ModelHeader, cfg: Qwen4ExpConfig, layer: u32) -> LayerWeights fails { WeightsError } {
+    let .Some(kind) = cfg.layer_kind(layer) else {
+        fail .LayerOutOfRange
+    }
+    let resident: Vec<ResidentTensor> = []
+    let bytes = 0
+    let count = 0
+    let hc = plan_hc(header, cfg, layer, move resident, mut bytes, mut count)?
+    resident = move hc.0
+    bytes = hc.1
+    count = hc.2
+    if kind is .Recurrent {
+        let rec = plan_recurrent(header, cfg, layer, move resident, mut bytes, mut count)?
+        resident = move rec.0
+        bytes = rec.1
+        count = rec.2
+    } else {
+        let attn = plan_attention(header, cfg, layer, move resident, mut bytes, mut count)?
+        resident = move attn.0
+        bytes = attn.1
+        count = attn.2
+    }
+    let ple = cfg.is_ple_layer(layer)
+    if ple {
+        let p = plan_ple_layer(header, cfg, layer, move resident, mut bytes, mut count)?
+        resident = move p.0
+        bytes = p.1
+        count = p.2
+    }
+    let moe = plan_moe(header, cfg, layer, move resident, mut bytes, mut count)?
+    resident = move moe.0
+    bytes = moe.1
+    count = moe.2
+    let n_ff = cfg.expert_feed_forward_length[layer.to_u64()].to_u64()
+    let n_embd = cfg.embedding_length.to_u64()
+    let gate_meta = require_tensor(header, layer_prefix(layer, "ffn_gate_exps.weight"))?
+    require_type(gate_meta, GGML_Q4_K)?
+    if gate_meta.dims[0] != n_embd || gate_meta.dims[1] != n_ff {
+        fail .BadShape { name: gate_meta.name.clone() }
+    }
+    let up_meta = require_tensor(header, layer_prefix(layer, "ffn_up_exps.weight"))?
+    require_type(up_meta, GGML_Q4_K)?
+    if up_meta.dims[0] != n_embd || up_meta.dims[1] != n_ff {
+        fail .BadShape { name: up_meta.name.clone() }
+    }
+    let down_meta = require_tensor(header, layer_prefix(layer, "ffn_down_exps.weight"))?
+    require_q4_or_q6(down_meta)?
+    if down_meta.dims[0] != n_ff || down_meta.dims[1] != n_embd {
+        fail .BadShape { name: down_meta.name.clone() }
+    }
+    LayerWeights {
+        kind: kind,
+        ple: ple,
+        resident: move resident,
+        gate_exps: plan_expert(gate_meta, cfg.expert_count)?,
+        up_exps: plan_expert(up_meta, cfg.expert_count)?,
+        down_exps: plan_expert(down_meta, cfg.expert_count)?,
+        resident_bytes: bytes,
+    }
+}
+
+priv fn layer_tensor(layer: LayerWeights, suffix: str) -> Option<ResidentTensor> {
+    for t in layer.resident {
+        if t.meta.name.ends_with(suffix) {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+priv fn resident_has_name(weights: Qwen4Weights, name: str) -> bool {
+    if weights.token_embd.meta.name == name {
+        return true
+    }
+    if !weights.output_tied && weights.output.meta.name == name {
+        return true
+    }
+    for t in weights.globals {
+        if t.meta.name == name {
+            return true
+        }
+    }
+    for layer in weights.layers {
+        for t in layer.resident {
+            if t.meta.name == name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn plan_qwen4_weights(header: ModelHeader, cfg: Qwen4ExpConfig) -> Qwen4Weights fails { WeightsError } {
+    validate_cfg(cfg)?
+    let expected = expected_names(cfg, header)?
+    for name in expected {
+        if find_tensor(header, name) is .None {
+            fail .MissingTensor { name: name.clone() }
+        }
+    }
+    for t in header.tensors {
+        if !names_contain(expected, t.name) {
+            fail .UnexpectedTensor { name: t.name.clone() }
+        }
+    }
+    let token = take_resident(header, "token_embd.weight")?
+    require_type(token.meta, GGML_Q6_K)?
+    if token.meta.n_dims != 2 || token.meta.dims[0] != cfg.embedding_length.to_u64() || token.meta.dims[1] == 0 {
+        fail .BadShape { name: token.meta.name.clone() }
+    }
+    require_nbytes(token.meta)?
+    let vocab = token.meta.dims[1]
+    let output_tied = find_tensor(header, "output.weight") is .None
+    let output = if output_tied {
+        zero_resident(token.meta)
+    } else {
+        let out = take_resident(header, "output.weight")?
+        require_type(out.meta, GGML_Q6_K)?
+        require_2d(out.meta, cfg.embedding_length.to_u64(), vocab)?
+        out
+    }
+    let globals: Vec<ResidentTensor> = []
+    let resident_bytes = token.meta.byte_len
+    let resident_count = 1
+    if !output_tied {
+        resident_bytes = checked_add(resident_bytes, output.meta.byte_len, output.meta.name)?
+        resident_count = checked_add(resident_count, 1, output.meta.name)?
+    }
+    let hc_norm = take_resident(header, "output_hc_norm.weight")?
+    require_type(hc_norm.meta, GGML_F32)?
+    require_1d(hc_norm.meta, cfg.hc_dim.to_u64())?
+    let g0 = add_resident(move globals, hc_norm, mut resident_bytes, mut resident_count)?
+    globals = move g0.0
+    resident_bytes = g0.1
+    resident_count = g0.2
+    let hc_down = take_resident(header, "output_hc_down.weight")?
+    require_type(hc_down.meta, GGML_BF16)?
+    require_2d(hc_down.meta, cfg.hc_dim.to_u64(), cfg.hc_low_rank.to_u64())?
+    let g1 = add_resident(move globals, hc_down, mut resident_bytes, mut resident_count)?
+    globals = move g1.0
+    resident_bytes = g1.1
+    resident_count = g1.2
+    let hc_up = take_resident(header, "output_hc_up.weight")?
+    require_type(hc_up.meta, GGML_BF16)?
+    require_2d(hc_up.meta, cfg.hc_low_rank.to_u64(), cfg.hc_dim.to_u64())?
+    let g2 = add_resident(move globals, hc_up, mut resident_bytes, mut resident_count)?
+    globals = move g2.0
+    resident_bytes = g2.1
+    resident_count = g2.2
+    if optional_tensor(header, "per_layer_token_embd.scale") is .Some(scale) {
+        require_type(scale, GGML_F32)?
+        require_1d(scale, 1)?
+        let g3 = add_resident(move globals, zero_resident(scale), mut resident_bytes, mut resident_count)?
+        globals = move g3.0
+        resident_bytes = g3.1
+        resident_count = g3.2
+    }
+    let ple_table = if cfg.ple.enabled {
+        let table = require_tensor(header, "per_layer_token_embd.weight")?
+        require_type(table, GGML_Q5_1)?
+        if table.n_dims != 2 || table.dims[0] != cfg.ple.head_dim.to_u64() || table.dims[1] < cfg.ple.table_rows || table.dims[1] == 0 {
+            fail .BadShape { name: table.name.clone() }
+        }
+        require_nbytes(table)?
+        table
+    } else {
+        empty_meta()
+    }
+    let layers: Vec<LayerWeights> = []
+    let gate_slot = 0
+    let up_slot = 0
+    let down_slot = 0
+    for il in 0..cfg.block_count {
+        let layer = plan_layer(header, cfg, il)?
+        resident_bytes = checked_add(resident_bytes, layer.resident_bytes, "layer")?
+        resident_count = checked_add(resident_count, layer.resident.len(), "layer")?
+        if layer.gate_exps.expert_stride > gate_slot {
+            gate_slot = layer.gate_exps.expert_stride
+        }
+        if layer.up_exps.expert_stride > up_slot {
+            up_slot = layer.up_exps.expert_stride
+        }
+        if layer.down_exps.expert_stride > down_slot {
+            down_slot = layer.down_exps.expert_stride
+        }
+        layers.push(layer)
+    }
+    let slots = max_used(cfg)
+    let slot_sum = checked_add(checked_add(gate_slot, up_slot, "stage")?, down_slot, "stage")?
+    let stage_bytes = checked_mul(slots.to_u64(), slot_sum, "stage")?
+    let gate_base = 0
+    let up_base = checked_mul(slots.to_u64(), gate_slot, "stage")?
+    let down_base = checked_add(up_base, checked_mul(slots.to_u64(), up_slot, "stage")?, "stage")?
+    let device_bytes = checked_add(resident_bytes, stage_bytes, "device")?
+    let used: Vec<u32> = []
+    for u in cfg.expert_used_count {
+        used.push(u)
+    }
+    Qwen4Weights {
+        header: header.clone(),
+        token_embd: token,
+        output: output,
+        output_tied: output_tied,
+        globals: move globals,
+        layers: move layers,
+        ple_table: ple_table,
+        stage: ExpertStage {
+            dptr: 0,
+            bytes: stage_bytes,
+            slots: slots,
+            gate_slot_bytes: gate_slot,
+            up_slot_bytes: up_slot,
+            down_slot_bytes: down_slot,
+            gate_base: gate_base,
+            up_base: up_base,
+            down_base: down_base,
+            host: [],
+            staged_layer: 0,
+            staged_ids: [],
+            valid: false,
+        },
+        resident_bytes: resident_bytes,
+        resident_count: resident_count,
+        device_bytes: device_bytes,
+        expert_count: cfg.expert_count,
+        expert_used_count: move used,
+    }
+}
+
+priv fn expert_slot_offset(stage: ExpertStage, part: u32, slot: u32) -> u64 {
+    if part == 0 {
+        return stage.gate_base + slot.to_u64() * stage.gate_slot_bytes
+    }
+    if part == 1 {
+        return stage.up_base + slot.to_u64() * stage.up_slot_bytes
+    }
+    if part == 2 {
+        return stage.down_base + slot.to_u64() * stage.down_slot_bytes
+    }
+    0
+}
+
+priv fn check_stage_request(weights: Qwen4Weights, layer: u32, expert_ids: [u32]) fails { WeightsError } {
+    if layer.to_u64() >= weights.layers.len() {
+        fail .LayerOutOfRange
+    }
+    if layer.to_u64() >= weights.expert_used_count.len() {
+        fail .LayerOutOfRange
+    }
+    if expert_ids.len() == 0 || expert_ids.len() != weights.expert_used_count[layer.to_u64()].to_u64() {
+        fail .BadExpertIds
+    }
+    for id in expert_ids {
+        if id >= weights.expert_count {
+            fail .BadExpertIds
+        }
+    }
+}
+
+priv fn zero_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n {
+        out.push(0)
+    }
+    out
+}
+
+priv fn copy_into(mut dst: Vec<u8>, offset: u64, src: [u8]) fails { WeightsError } {
+    if offset > dst.len() || src.len() > dst.len() - offset {
+        fail .Load { source: LoadError.OutOfBounds }
+    }
+    for i in 0..src.len() {
+        dst[offset + i] = src[i]
+    }
+}
+
+priv fn free_dptr(session: Session, dptr: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } {
+    if dptr == 0 {
+        return
+    }
+    let _ = try {
+        mem_free(session, dptr)?
+        true
+    } catch {
+        CudaError.NoDriver => false,
+        CudaError.MissingSymbol => false,
+        CudaError.Driver { code: _ } => false,
+        CudaError.Alloc => false,
+    }
+}
+
+priv fn free_qwen4_weights(session: Session, mut weights: Qwen4Weights) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } {
+    for t in mut weights.globals {
+        free_dptr(session, t.dptr)
+        t.dptr = 0
+    }
+    free_dptr(session, weights.token_embd.dptr)
+    weights.token_embd.dptr = 0
+    if !weights.output_tied {
+        free_dptr(session, weights.output.dptr)
+    }
+    weights.output.dptr = 0
+    for layer in mut weights.layers {
+        for t in mut layer.resident {
+            free_dptr(session, t.dptr)
+            t.dptr = 0
+        }
+    }
+    free_dptr(session, weights.stage.dptr)
+    weights.stage.dptr = 0
+    weights.stage.host.clear()
+    weights.stage.staged_ids.clear()
+    weights.stage.valid = false
+}
+
+priv fn finish_upload(session: Session, dptr: u64, bytes: [u8]) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+    memcpy_htod(session, dptr, bytes) catch {
+        e => fail map_cuda(e)
+    }
+}
+
+priv fn load_qwen4_weights(session: Session, path: str, cfg: Qwen4ExpConfig) -> Qwen4Weights needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+    let header = read_gguf_header(path) catch {
+        e => fail map_load(e)
+    }
+    let weights = plan_qwen4_weights(header, cfg)?
+    let info = mem_info(session) catch {
+        e => fail map_cuda(e)
+    }
+    let needed = checked_add(weights.device_bytes, BUDGET_MARGIN, "budget")?
+    if info.free_bytes < needed {
+        fail .Budget { needed: needed, free_bytes: info.free_bytes }
+    }
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { .. } => fail .Io
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer free_qwen4_weights(session, mut weights)
+    for i in 0..weights.globals.len() {
+        let nbytes = weights.globals[i].meta.byte_len
+        let bytes = read_tensor_slice_from_fd(fd, weights.header, weights.globals[i].meta, 0, nbytes) catch {
+            e => fail map_load(e)
+        }
+        let dptr = mem_alloc(session, nbytes) catch {
+            e => fail map_cuda(e)
+        }
+        weights.globals[i].dptr = dptr
+        finish_upload(session, dptr, bytes)?
+    }
+    let token_bytes = read_tensor_slice_from_fd(fd, weights.header, weights.token_embd.meta, 0, weights.token_embd.meta.byte_len) catch {
+        e => fail map_load(e)
+    }
+    let token_ptr = mem_alloc(session, weights.token_embd.meta.byte_len) catch {
+        e => fail map_cuda(e)
+    }
+    weights.token_embd.dptr = token_ptr
+    finish_upload(session, token_ptr, token_bytes)?
+    if weights.output_tied {
+        weights.output.dptr = weights.token_embd.dptr
+        weights.output.meta = weights.token_embd.meta.clone()
+    } else {
+        let out_bytes = read_tensor_slice_from_fd(fd, weights.header, weights.output.meta, 0, weights.output.meta.byte_len) catch {
+            e => fail map_load(e)
+        }
+        let out_ptr = mem_alloc(session, weights.output.meta.byte_len) catch {
+            e => fail map_cuda(e)
+        }
+        weights.output.dptr = out_ptr
+        finish_upload(session, out_ptr, out_bytes)?
+    }
+    for li in 0..weights.layers.len() {
+        for ti in 0..weights.layers[li].resident.len() {
+            let nbytes = weights.layers[li].resident[ti].meta.byte_len
+            let bytes = read_tensor_slice_from_fd(fd, weights.header, weights.layers[li].resident[ti].meta, 0, nbytes) catch {
+                e => fail map_load(e)
+            }
+            let dptr = mem_alloc(session, nbytes) catch {
+                e => fail map_cuda(e)
+            }
+            weights.layers[li].resident[ti].dptr = dptr
+            finish_upload(session, dptr, bytes)?
+        }
+    }
+    let stage_ptr = mem_alloc(session, weights.stage.bytes) catch {
+        e => fail map_cuda(e)
+    }
+    weights.stage.dptr = stage_ptr
+    memset_zero(session, stage_ptr, weights.stage.bytes) catch {
+        e => fail map_cuda(e)
+    }
+    weights.stage.host = zero_bytes(weights.stage.bytes)
+    weights.stage.valid = false
+    weights
+}
+
+priv fn stage_part(fd: std.os.Fd, header: ModelHeader, expert: ExpertTensor, expert_ids: [u32], slot_bytes: u64, base: u64, mut host: Vec<u8>) needs { std.sys.Fs } fails { WeightsError } {
+    for s in 0..expert_ids.len() {
+        let id = expert_ids[s]
+        let offset = checked_mul(id.to_u64(), expert.expert_stride, expert.meta.name)?
+        let read = read_tensor_slice_from_fd(fd, header, expert.meta, offset, expert.expert_stride) catch {
+            e => fail map_load(e)
+        }
+        let dst = checked_add(base, checked_mul(s, slot_bytes, expert.meta.name)?, expert.meta.name)?
+        copy_into(mut host, dst, read)?
+    }
+}
+
+priv fn stage_layer_experts(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, expert_ids: [u32]) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+    check_stage_request(weights, layer, expert_ids)?
+    weights.stage.valid = false
+    let layer_w = weights.layers[layer.to_u64()].clone()
+    stage_part(fd, weights.header, layer_w.gate_exps, expert_ids, weights.stage.gate_slot_bytes, weights.stage.gate_base, mut weights.stage.host)?
+    stage_part(fd, weights.header, layer_w.up_exps, expert_ids, weights.stage.up_slot_bytes, weights.stage.up_base, mut weights.stage.host)?
+    stage_part(fd, weights.header, layer_w.down_exps, expert_ids, weights.stage.down_slot_bytes, weights.stage.down_base, mut weights.stage.host)?
+    memcpy_htod(session, weights.stage.dptr, weights.stage.host) catch {
+        e => fail map_cuda(e)
+    }
+    let ids: Vec<u32> = []
+    for id in expert_ids {
+        ids.push(id)
+    }
+    weights.stage.staged_layer = layer
+    weights.stage.staged_ids = move ids
+    weights.stage.valid = true
+}
