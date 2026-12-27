@@ -257,7 +257,7 @@ test "cuda.blood resolves the driver Api only in probe and open_session_on" {
         assert src.len() > 0
         assert !src.contains("load_api(s.lib)")
         assert src.count("load_api(") == 3
-        assert src.count("session_api(s)?") == 51
+        assert src.count("session_api(s)?") == 52
     }
 }
 
@@ -415,6 +415,128 @@ test "synthetic session without a staging handle copies through a temporary buff
             }
             Dyn.free(device)
             close_session(session)?
+        }
+    }
+}
+
+priv fn src_match(src: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > src.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if src.byte(at + i) != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn src_find(src: str, needle: str, start: u64) -> u64 {
+    if needle.len() == 0 {
+        return start
+    }
+    let i = start
+    while i + needle.len() <= src.len() {
+        if src_match(src, i, needle) {
+            return i
+        }
+        i += 1
+    }
+    src.len()
+}
+
+priv fn launch_fns_skip_ctx_sync(src: str) -> bool {
+    let launch_count: u64 = 0
+    let pos: u64 = 0
+    loop {
+        let at = src_find(src, "pub fn launch_", pos)
+        if at == src.len() {
+            break
+        }
+        launch_count += 1
+        let next_pub = src_find(src, "\npub fn ", at + 1)
+        let end = if next_pub == src.len() { src.len() } else { next_pub }
+        let i = at
+        while i < end {
+            if src_match(src, i, "cu_ctx_synchronize") {
+                return false
+            }
+            i += 1
+        }
+        pos = at + 1
+    }
+    launch_count == 40
+}
+
+test "cuda.blood launch functions do not call cu_ctx_synchronize" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("cuda.blood")?
+        assert src.len() > 0
+        assert src.count("pub fn launch_") == 40
+        assert src.count("Driver.cu_ctx_synchronize") == 1
+        assert src.contains("pub fn sync(s: Session)")
+        assert src.contains("pub fn unload_module(s: Session, module: u64)")
+        assert src.contains("sync(s)?")
+        assert launch_fns_skip_ctx_sync(src)
+        let sync_at = src_find(src, "pub fn sync(s: Session)", 0)
+        let unload_at = src_find(src, "pub fn unload_module(s: Session, module: u64)", 0)
+        assert sync_at < src.len()
+        assert unload_at < src.len()
+        let driver_sync = src_find(src, "Driver.cu_ctx_synchronize", 0)
+        assert driver_sync > sync_at
+        assert driver_sync < unload_at
+        let unload_sync = src_find(src, "sync(s)?", unload_at)
+        assert unload_sync > unload_at
+    }
+}
+
+test "sync succeeds on a host-fake session and fails on an unopened session" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let base = fake_api(true)
+            let api = Api {
+                cu_init: base.cu_init,
+                cu_device_get: base.cu_device_get,
+                cu_ctx_create: base.cu_ctx_create,
+                cu_ctx_destroy: base.cu_ctx_destroy,
+                cu_ctx_synchronize: 1,
+                cu_driver_get_version: base.cu_driver_get_version,
+                cu_module_load_data: base.cu_module_load_data,
+                cu_module_get_function: base.cu_module_get_function,
+                cu_module_unload: base.cu_module_unload,
+                cu_mem_alloc: base.cu_mem_alloc,
+                cu_mem_free: base.cu_mem_free,
+                cu_memcpy_htod: base.cu_memcpy_htod,
+                cu_memcpy_dtoh: base.cu_memcpy_dtoh,
+                cu_memcpy_dtod: base.cu_memcpy_dtod,
+                cu_memset_d8: base.cu_memset_d8,
+                cu_mem_get_info: base.cu_mem_get_info,
+                cu_launch_kernel: base.cu_launch_kernel,
+                cu_mem_alloc_host: base.cu_mem_alloc_host,
+                cu_mem_free_host: base.cu_mem_free_host,
+            }
+            let session = Session { lib: 0, ctx: 1, device: 0, api, host: 0 }
+            let synced = try {
+                sync(session)?
+                true
+            } catch {
+                CudaError.NoDriver => false,
+                CudaError.MissingSymbol => false,
+                CudaError.Alloc => false,
+                CudaError.Driver { code: _ } => false,
+            }
+            assert synced
+            let dummy = Session { lib: 0, ctx: 0, device: 0, api: empty_api() }
+            let failed = try {
+                sync(dummy)?
+                false
+            } catch {
+                CudaError.Driver { code: _ } => true,
+                CudaError.NoDriver => true,
+                CudaError.MissingSymbol => false,
+                CudaError.Alloc => false,
+            }
+            assert failed
         }
     }
 }
