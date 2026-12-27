@@ -29,6 +29,7 @@ pub struct DecodeConfig {
     pub stop_token_ids: Vec<u32>
     pub stop_strings: Vec<str>
     pub skip_special_tokens: bool = true
+    pub keep_special_token_ids: Vec<u32> = []
 }
 
 pub struct DecodeResult {
@@ -226,6 +227,18 @@ priv fn decode_is_stop_token(id: u32, stop_token_ids: [u32]) -> bool {
     false
 }
 
+priv fn decode_skip_special(cfg: DecodeConfig, id: u32) -> bool {
+    if !cfg.skip_special_tokens {
+        return false
+    }
+    for keep in cfg.keep_special_token_ids {
+        if keep == id {
+            return false
+        }
+    }
+    true
+}
+
 priv fn decode_ids_to_i32(ids: [u32]) -> Vec<i32> {
     let out: Vec<i32> = []
     for id in ids {
@@ -319,7 +332,7 @@ priv fn run_decode_loop(index: TokenizerIndex, prompt_ids: [u32], cfg: DecodeCon
         generated_ids.push(next_id)
         recent_tokens.push(next_id)
         n_past += 1
-        let piece = push_token(mut decoder, index, next_id, cfg.skip_special_tokens) catch {
+        let piece = push_token(mut decoder, index, next_id, decode_skip_special(cfg, next_id)) catch {
             e => fail .Tokenizer { err: e }
         }
         let fed = stop_buffer_push(mut buf, piece, on_text)
@@ -401,7 +414,7 @@ priv fn run_decode_gpu(session: Session, k: LayerKernels, pk: PleKernels, ak: At
         generated_ids.push(next_id)
         recent_tokens.push(next_id)
         n_past += 1
-        let piece = push_token(mut decoder, index, next_id, decode_cfg.skip_special_tokens) catch {
+        let piece = push_token(mut decoder, index, next_id, decode_skip_special(decode_cfg, next_id)) catch {
             e => fail .Tokenizer { err: e }
         }
         let fed = stop_buffer_push(mut buf, piece, on_text)

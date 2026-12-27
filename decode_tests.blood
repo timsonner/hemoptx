@@ -431,4 +431,62 @@ test "decode config skip_special_tokens defaults to true" {
         stop_strings: [],
     }
     assert cfg.skip_special_tokens
+    assert cfg.keep_special_token_ids.len() == 0
+}
+
+priv fn decode_control_index() -> TokenizerIndex {
+    let extra: Vec<str> = ["</think>", "<|pad|>"]
+    let types: Vec<i32> = [3, 3]
+    let mut_meta = bpe_meta(.Some("qwen2"), extra, types, [])
+    mut_meta.special_tokens = [
+        SpecialToken { id: 256, text: "</think>", token_type: 3 },
+        SpecialToken { id: 257, text: "<|pad|>", token_type: 3 },
+    ]
+    build_tokenizer_index(mut_meta)
+}
+
+priv fn decode_run_script(idx: TokenizerIndex, prompt: [u32], script: [u32], cfg: DecodeConfig) -> DecodeResult fails { DecodeError } {
+    let call_index: u64 = 0
+    let prefill_calls = decode_prefill_calls(prompt.len(), cfg.prefill_chunk)
+    run_decode_loop(idx, prompt, cfg, { _tokens =>
+        let peak = decode_script_peak(script, prefill_calls, call_index)
+        call_index += 1
+        decode_peak_logits(vocab_size(idx.meta), peak)
+    }, { _chunk =>
+        true
+    })?
+}
+
+test "control tokens stay skipped when keep_special_token_ids is empty" {
+    let idx = decode_control_index()
+    let prompt: Vec<u32> = [65]
+    let script: Vec<u32> = [66, 256, 67, 257]
+    let cfg = decode_test_cfg(4, 32, 1)
+    let result = decode_run_script(idx, prompt, script, cfg)?
+    assert result.text == "BC"
+    assert !result.text.contains("</think>")
+    assert !result.text.contains("<|pad|>")
+    assert decode_ids_eq(result.generated_ids, [66, 256, 67, 257])
+}
+
+test "keep_special_token_ids emits listed control tokens and still skips others" {
+    let idx = decode_control_index()
+    let prompt: Vec<u32> = [65]
+    let script: Vec<u32> = [66, 256, 67, 257]
+    let cfg = DecodeConfig {
+        max_new_tokens: 4,
+        max_ctx: 32,
+        prefill_chunk: 1,
+        sample_params: greedy_sample_params(),
+        seed: 1,
+        stop_token_ids: [],
+        stop_strings: [],
+        skip_special_tokens: true,
+        keep_special_token_ids: [256],
+    }
+    let result = decode_run_script(idx, prompt, script, cfg)?
+    assert result.text == "B</think>C"
+    assert result.text.contains("</think>")
+    assert !result.text.contains("<|pad|>")
+    assert decode_ids_eq(result.generated_ids, [66, 256, 67, 257])
 }
