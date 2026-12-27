@@ -1482,13 +1482,16 @@ test "emitted gated_delta_net_f32 PTX is one thread per state column" {
     let saw_psbh = false
     let saw_psbt = false
     let saw_psbs = false
-    let saw_copy = false
     let saw_token = false
-    let saw_decay = false
+    let saw_src = false
     let saw_kv = false
+    let saw_delta = false
     let saw_update = false
-    let saw_out = false
+    let saw_next = false
     let saw_done = false
+    let saw_no_copy = true
+    let saw_no_decay = true
+    let saw_no_out_loop = true
     let saw_bounds = false
     let saw_done_label = false
     let saw_rem = false
@@ -1600,22 +1603,31 @@ test "emitted gated_delta_net_f32 PTX is one thread per state column" {
                 saw_psbs = true
             }
             if line.contains("GDN_COPY:") {
-                saw_copy = true
+                saw_no_copy = false
             }
             if line.contains("GDN_TOKEN:") {
                 saw_token = true
             }
+            if line.contains("GDN_SRC:") {
+                saw_src = true
+            }
             if line.contains("GDN_DECAY:") {
-                saw_decay = true
+                saw_no_decay = false
             }
             if line.contains("GDN_KV:") {
                 saw_kv = true
+            }
+            if line.contains("GDN_DELTA:") {
+                saw_delta = true
             }
             if line.contains("GDN_UPDATE:") {
                 saw_update = true
             }
             if line.contains("GDN_OUT:") {
-                saw_out = true
+                saw_no_out_loop = false
+            }
+            if line.contains("GDN_NEXT:") {
+                saw_next = true
             }
             if line.contains("GDN_DONE:") {
                 saw_done = true
@@ -1686,12 +1698,15 @@ test "emitted gated_delta_net_f32 PTX is one thread per state column" {
     assert saw_psbh
     assert saw_psbt
     assert saw_psbs
-    assert saw_copy
+    assert saw_no_copy
     assert saw_token
-    assert saw_decay
+    assert saw_src
+    assert saw_no_decay
     assert saw_kv
+    assert saw_delta
     assert saw_update
-    assert saw_out
+    assert saw_no_out_loop
+    assert saw_next
     assert saw_done
     assert saw_bounds
     assert saw_rem
@@ -1704,6 +1719,96 @@ test "emitted gated_delta_net_f32 PTX is one thread per state column" {
     assert saw_sqrt
     assert saw_div
     assert saw_wide
+}
+
+test "emitted gated_delta_net_f32 PTX fuses vector state passes" {
+    let ptx = emit_module()
+    assert ptx.contains(".visible .entry gated_delta_net_f32")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+    let in_gdn = false
+    let saw_v4_ld = false
+    let saw_v4_st = false
+    let saw_state_eq = false
+    let saw_token_nz = false
+    let saw_src_in = false
+    let saw_src_out = false
+    let saw_step4 = false
+    let saw_kv = false
+    let saw_update = false
+    let saw_scalar_g = false
+    let saw_scalar_out = false
+    let n_v4_ld: u64 = 0
+    let n_v4_st: u64 = 0
+    for line in ptx.lines() {
+        if line.contains(".visible .entry gated_delta_net_f32") {
+            in_gdn = true
+        }
+        if in_gdn {
+            if line.contains("ld.global.v4.f32") {
+                saw_v4_ld = true
+                n_v4_ld += 1
+            }
+            if line.contains("st.global.v4.f32") {
+                saw_v4_st = true
+                n_v4_st += 1
+            }
+            if line.contains("setp.eq.u64 %p3, %rd5, %rd7;") {
+                saw_state_eq = true
+            }
+            if line.contains("setp.ne.u32 %p3, %r28, 0;") {
+                saw_token_nz = true
+            }
+            if line.contains("mov.u64 %rd22, %rd12;") {
+                saw_src_in = true
+            }
+            if line.contains("mov.u64 %rd22, %rd13;") {
+                saw_src_out = true
+            }
+            if line.contains("add.u32 %r27, %r27, 4;") {
+                saw_step4 = true
+            }
+            if line.contains("GDN_KV:") {
+                saw_kv = true
+            }
+            if line.contains("GDN_UPDATE:") {
+                saw_update = true
+            }
+            if line.contains("ld.global.f32 %f4, [%rd15];") {
+                saw_scalar_g = true
+            }
+            if line.contains("st.global.f32 [%rd15], %f13;") {
+                saw_scalar_out = true
+            }
+            assert !line.contains("GDN_COPY:")
+            assert !line.contains("GDN_DECAY:")
+            assert !line.contains("GDN_OUT:")
+            assert !line.contains("GDN_KV_I:")
+            assert !line.contains("GDN_UPDATE_I:")
+            assert !line.contains("GDN_OUT_I:")
+            assert !line.contains("fma.rn.f32")
+            assert !line.contains(".shared")
+            assert !line.contains("bar.")
+            if line.trim() == "}" {
+                in_gdn = false
+            }
+        }
+    }
+    assert !in_gdn
+    assert saw_v4_ld
+    assert saw_v4_st
+    assert n_v4_ld == 5
+    assert n_v4_st == 1
+    assert saw_state_eq
+    assert saw_token_nz
+    assert saw_src_in
+    assert saw_src_out
+    assert saw_step4
+    assert saw_kv
+    assert saw_update
+    assert saw_scalar_g
+    assert saw_scalar_out
 }
 
 test "emitted mul_row_f32 PTX is one thread per element" {
