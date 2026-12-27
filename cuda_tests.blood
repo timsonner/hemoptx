@@ -540,3 +540,154 @@ test "sync succeeds on a host-fake session and fails on an unopened session" {
         }
     }
 }
+
+priv fn fake_launch_api() -> Api {
+    let base = fake_api(true)
+    Api {
+        cu_init: base.cu_init,
+        cu_device_get: base.cu_device_get,
+        cu_ctx_create: base.cu_ctx_create,
+        cu_ctx_destroy: base.cu_ctx_destroy,
+        cu_ctx_synchronize: base.cu_ctx_synchronize,
+        cu_driver_get_version: base.cu_driver_get_version,
+        cu_module_load_data: base.cu_module_load_data,
+        cu_module_get_function: base.cu_module_get_function,
+        cu_module_unload: base.cu_module_unload,
+        cu_mem_alloc: base.cu_mem_alloc,
+        cu_mem_free: base.cu_mem_free,
+        cu_memcpy_htod: base.cu_memcpy_htod,
+        cu_memcpy_dtoh: base.cu_memcpy_dtoh,
+        cu_memcpy_dtod: base.cu_memcpy_dtod,
+        cu_memset_d8: base.cu_memset_d8,
+        cu_mem_get_info: base.cu_mem_get_info,
+        cu_launch_kernel: 1,
+        cu_mem_alloc_host: base.cu_mem_alloc_host,
+        cu_mem_free_host: base.cu_mem_free_host,
+    }
+}
+
+priv fn fake_launch_session(with_host: bool) -> Session needs { Dyn, std.Unsafe } fails { CudaError } {
+    let host = if with_host { alloc_staging_block()? } else { 0 }
+    Session { lib: 0, ctx: 1, device: 0, api: fake_launch_api(), host }
+}
+
+priv fn read_launch_u32(p: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(p).read()
+}
+
+priv fn read_launch_i32(p: u64) -> i32 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i32>(p).read()
+}
+
+priv fn read_launch_f32(p: u64) -> f32 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<f32>(p).read()
+}
+
+test "packing launch parameters writes values and pointer table without touching staging words" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let session = fake_session(true, true)?
+            let scratch = session.host + 24
+            let word0 = staging_word(session.host, 0)
+            let word8 = staging_word(session.host, 8)
+            let word16 = staging_word(session.host, 16)
+            pack_launch_u64(scratch, 0, 81985529216486895)
+            pack_launch_u32(scratch, 1, 42)
+            pack_launch_i32(scratch, 2, 0 - 7)
+            pack_launch_f32(scratch, 3, 1.5)
+            assert staging_word(session.host, 0) == word0
+            assert staging_word(session.host, 8) == word8
+            assert staging_word(session.host, 16) == word16
+            assert read_u64(scratch) == scratch + 256
+            assert read_u64(scratch + 8) == scratch + 264
+            assert read_u64(scratch + 16) == scratch + 272
+            assert read_u64(scratch + 24) == scratch + 280
+            assert read_u64(scratch + 256) == 81985529216486895
+            assert read_launch_u32(scratch + 264) == 42
+            assert read_launch_i32(scratch + 272) == 0 - 7
+            assert read_launch_f32(scratch + 280) == 1.5
+            close_session(session)?
+        }
+    }
+}
+
+test "launch reuses the session scratch buffer and falls back when host is zero" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let session = fake_launch_session(true)?
+            let word0 = staging_word(session.host, 0)
+            let word8 = staging_word(session.host, 8)
+            let word16 = staging_word(session.host, 16)
+            launch_silu_f32(session, 1, 4096, 8192, 16)?
+            assert staging_word(session.host, 0) == word0
+            assert staging_word(session.host, 8) == word8
+            assert staging_word(session.host, 16) == word16
+            let scratch = session.host + 24
+            assert read_u64(scratch) == scratch + 256
+            assert read_u64(scratch + 8) == scratch + 264
+            assert read_u64(scratch + 16) == scratch + 272
+            assert read_u64(scratch + 256) == 4096
+            assert read_u64(scratch + 264) == 8192
+            assert read_launch_u32(scratch + 272) == 16
+            launch_silu_f32(session, 1, 12288, 16384, 32)?
+            assert staging_word(session.host, 0) == word0
+            assert staging_word(session.host, 8) == word8
+            assert staging_word(session.host, 16) == word16
+            assert read_u64(scratch) == scratch + 256
+            assert read_u64(scratch + 256) == 12288
+            assert read_u64(scratch + 264) == 16384
+            assert read_launch_u32(scratch + 272) == 32
+            launch_scale_f32(session, 1, 2048, 4096, 8, 0.5)?
+            assert staging_word(session.host, 0) == word0
+            assert staging_word(session.host, 8) == word8
+            assert staging_word(session.host, 16) == word16
+            assert read_u64(scratch + 256) == 2048
+            assert read_u64(scratch + 264) == 4096
+            assert read_launch_u32(scratch + 272) == 8
+            assert read_launch_f32(scratch + 280) == 0.5
+            close_session(session)?
+            let bare = fake_launch_session(false)?
+            assert bare.host == 0
+            launch_silu_f32(bare, 1, 4096, 8192, 16)?
+            launch_scale_f32(bare, 1, 2048, 4096, 8, 0.5)?
+            close_session(bare)?
+        }
+    }
+}
+
+priv fn launch_fns_skip_slot_alloc(src: str) -> bool {
+    let launch_count: u64 = 0
+    let pos: u64 = 0
+    loop {
+        let at = src_find(src, "pub fn launch_", pos)
+        if at == src.len() {
+            break
+        }
+        launch_count += 1
+        let next_pub = src_find(src, "\npub fn ", at + 1)
+        let end = if next_pub == src.len() { src.len() } else { next_pub }
+        let i = at
+        while i < end {
+            if src_match(src, i, "malloc_bytes") {
+                return false
+            }
+            if src_match(src, i, "slot_u64") {
+                return false
+            }
+            i += 1
+        }
+        pos = at + 1
+    }
+    launch_count == 40
+}
+
+test "cuda.blood launch functions do not call malloc_bytes or slot_u64" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("cuda.blood")?
+        assert src.len() > 0
+        assert src.count("pub fn launch_") == 40
+        assert src.contains("malloc_bytes(536)")
+        assert src.contains("acquire_launch_scratch(s)")
+        assert launch_fns_skip_slot_alloc(src)
+    }
+}
