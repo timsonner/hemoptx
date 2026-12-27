@@ -304,3 +304,95 @@ test "thinking medium maps from template strings without model names" {
     assert map_thinking_effort("enable_thinking", .Off) == "off"
     assert default_chat_render_options().thinking == ThinkingLevel.Medium
 }
+
+test "jinja comments ignore quotes and apostrophes" {
+    assert render_template_src("A{# encoder's note #}B", [])? == "AB"
+    assert render_template_src("A{#- encoder's note -#}  B", [])? == "AB"
+    assert render_template_src("A{# it's encoder's note #}B", [])? == "AB"
+    assert render_template_src("A{#- it's encoder's note -#}B", [])? == "AB"
+    assert render_template_src("A{# say \"hi #}B", [])? == "AB"
+    assert render_template_src("A{#- say \"hi -#}B", [])? == "AB"
+    assert render_template_src("A{# say \"hi\" there #}B", [])? == "AB"
+    assert render_template_src("A{#- say \"hi\" there -#}B", [])? == "AB"
+    assert render_template_src("A{# encoder's \"quote #}B", [])? == "AB"
+}
+
+test "parenthesized tuple literals and grouping" {
+    assert render_template_src("{{ () | length }}", [])? == "0"
+    assert render_template_src("{{ ('a',) | join(',') }}", [])? == "a"
+    assert render_template_src("{{ ('image', 'image_url') | join(',') }}", [])? == "image,image_url"
+    assert render_template_src("{{ (none, 'text') | length }}", [])? == "2"
+    assert render_template_src("{{ (none, 'text')[1] }}", [])? == "text"
+    assert render_template_src("{{ 'image' in ('image', 'image_url') }}", [])? == "True"
+    assert render_template_src("{{ 'video' in ('image', 'image_url') }}", [])? == "False"
+    assert render_template_src("{{ 'video' not in ('image', 'image_url') }}", [])? == "True"
+    assert render_template_src("{{ 'system' in ('system', 'user') }}", [])? == "True"
+    assert render_template_src("{%- for x in ('a', 'b') %}{{ x }}{%- endfor %}", [])? == "ab"
+    assert render_template_src("{%- for x in ('a',) %}{{ x }}{%- endfor %}", [])? == "a"
+    assert render_template_src("{%- for x in () %}{{ x }}{%- else %}empty{%- endfor %}", [])? == "empty"
+    assert render_template_src("{{ (1 + 2) * 3 }}", [])? == "9"
+    assert render_template_src("{{ (1) + 2 }}", [])? == "3"
+}
+
+test "sort filter orders lists by value and attribute" {
+    assert render_template_src("{{ [3, 1, 2] | sort | join(',') }}", [])? == "1,2,3"
+    assert render_template_src("{{ [3, 1.5, 2] | sort | join(',') }}", [])? == "1.5,2,3"
+    assert render_template_src("{{ ['b', 'A', 'B'] | sort | join(',') }}", [])? == "A,b,B"
+    assert render_template_src("{{ ['b', 'A', 'B'] | sort(case_sensitive=true) | join(',') }}", [])? == "A,B,b"
+    assert render_template_src("{{ ['b', 'A', 'B'] | sort(case_sensitive=false) | join(',') }}", [])? == "A,b,B"
+    assert render_template_src("{{ [3, 1, 2] | sort(reverse=true) | join(',') }}", [])? == "3,2,1"
+    assert render_template_src("{{ [true, false, true] | sort | join(',') }}", [])? == "False,True,True"
+    assert render_template_src("{{ [1, none, 0] | sort | join(',') }}", [])? == "None,0,1"
+    assert render_template_src("{%- for item in [{'n': 'b', 'position': 2}, {'n': 'a', 'position': 1}] | sort(attribute='position') %}{{ item.n }}{%- endfor %}", [])? == "ab"
+    assert render_template_src("{%- for item in [{'n': 'x', 'position': 1}, {'n': 'y', 'position': 1}, {'n': 'z', 'position': 0}] | sort(attribute='position') %}{{ item.n }}{%- endfor %}", [])? == "zxy"
+    assert render_template_src("{{ [] | sort | length }}", [])? == "0"
+}
+
+priv fn generic_jinja_template() -> str {
+    "{# encoder's note with \"quotes\" and it's fine #}{%- set _levels = ['low', 'medium', 'high'] -%}{%- macro emit(role, body) -%}{{- role ~ '=' ~ body ~ ';' -}}{%- endmacro -%}{%- set ns = namespace(calls=[], rows=[]) -%}{%- for message in messages -%}{%- if message.role in ('system', 'user') -%}{{- emit(message.role, message.content) -}}{%- endif -%}{%- if message.role == 'assistant' -%}{%- if reasoning_effort is defined and reasoning_effort != 'off' -%}{%- if message.reasoning_content is string -%}{{- emit('think', message.reasoning_content) -}}{%- endif -%}{%- endif -%}{{- emit('assistant', message.content) -}}{%- if message.tool_calls -%}{%- set ns.calls = message.tool_calls -%}{%- for tool_call in message.tool_calls -%}{{- {'name': tool_call.function.name, 'id': tool_call.id} | tojson -}}{%- endfor -%}{%- endif -%}{%- endif -%}{%- if message.role == 'tool' -%}{%- set ns.pos = 0 -%}{%- for call in ns.calls -%}{%- if call.id == message.tool_call_id -%}{%- set ns.pos = loop.index0 -%}{%- endif -%}{%- endfor -%}{%- set ns.rows = ns.rows + [{'position': ns.pos, 'content': message.content}] -%}{%- endif -%}{%- endfor -%}{%- for row in ns.rows | sort(attribute='position') -%}{{- emit('tool', row.content) -}}{%- endfor -%}{%- for k, v in {'effort': reasoning_effort} | items -%}{{- k ~ '=' ~ v ~ ';' -}}{%- endfor -%}{%- if add_generation_prompt -%}{%- generation -%}{{- 'assistant=' -}}{%- if reasoning_effort is defined and reasoning_effort != 'off' -%}{{- 'think=' -}}{%- endif -%}{%- endgeneration -%}{%- endif -%}{%- if none in (none, 'text') -%}{{- 'ok;' -}}{%- endif -%}"
+}
+
+test "model agnostic jinja template covers comments tuples sort tools and thinking" {
+    let tmpl = generic_jinja_template()
+    let calls: Vec<ChatToolCall> = [
+        ChatToolCall { id: .Some("c1"), name: "lookup", arguments_json: "{\"q\":\"x\"}" },
+        ChatToolCall { id: .Some("c2"), name: "search", arguments_json: "{\"q\":\"y\"}" },
+    ]
+    let messages: Vec<ChatMessage> = [
+        ct_msg("user", "hello"),
+        ct_msg_reason("assistant", "", "plan"),
+        ct_msg_tool_result("found-search", "c2"),
+        ct_msg_tool_result("found-lookup", "c1"),
+        ct_msg("user", "again"),
+    ]
+    messages[1].tool_calls = calls
+    let medium = render_chat_template(tmpl, messages, [], ct_opts_think(.Medium, true))?
+    assert medium.contains("user=hello;")
+    assert medium.contains("think=plan;")
+    assert medium.contains("assistant=;")
+    assert medium.contains("{\"name\": \"lookup\", \"id\": \"c1\"}")
+    assert medium.contains("{\"name\": \"search\", \"id\": \"c2\"}")
+    assert medium.contains("user=again;")
+    assert medium.contains("tool=found-lookup;")
+    assert medium.contains("tool=found-search;")
+    let lookup_at = medium.find("tool=found-lookup;") catch {
+        NotFound => medium.len()
+    }
+    let search_at = medium.find("tool=found-search;") catch {
+        NotFound => medium.len()
+    }
+    assert lookup_at < search_at
+    assert medium.contains("effort=medium;")
+    assert medium.contains("assistant=think=")
+    assert medium.contains("ok;")
+    let off = render_chat_template(tmpl, messages, [], ct_opts_think(.Off, true))?
+    assert off.contains("user=hello;")
+    assert !off.contains("think=plan;")
+    assert off.contains("effort=off;")
+    assert off.contains("assistant=")
+    assert !off.contains("assistant=think=")
+    let high = render_chat_template(tmpl, messages, [], ct_opts_think(.High, true))?
+    assert high.contains("think=plan;")
+    assert high.contains("effort=high;")
+    assert high.contains("assistant=think=")
+}
