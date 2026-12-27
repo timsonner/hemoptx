@@ -858,3 +858,278 @@ test "host cached staging matches uncached bytes for misses hits and duplicates"
     assert weight_bytes_eq(stage_cached3, stage_plain3)
 }
 
+priv fn resolve_fake_api(dtod: u64) -> Api {
+    Api {
+        cu_init: 1,
+        cu_device_get: 0,
+        cu_ctx_create: 0,
+        cu_ctx_destroy: 1,
+        cu_ctx_synchronize: 0,
+        cu_driver_get_version: 0,
+        cu_module_load_data: 0,
+        cu_module_get_function: 0,
+        cu_module_unload: 0,
+        cu_mem_alloc: 0,
+        cu_mem_free: 0,
+        cu_memcpy_htod: 1,
+        cu_memcpy_dtoh: 1,
+        cu_memcpy_dtod: dtod,
+        cu_memset_d8: 0,
+        cu_mem_get_info: 0,
+        cu_launch_kernel: 0,
+        cu_mem_alloc_host: 0,
+        cu_mem_free_host: 0,
+    }
+}
+
+priv fn resolve_fake_session(dtod: u64) -> Session {
+    Session { lib: 0, ctx: 1, device: 0, api: resolve_fake_api(dtod), host: 0 }
+}
+
+priv fn resolve_malloc(n: u64) -> u64 needs { Dyn } {
+    let p = Dyn.malloc(n)
+    p
+}
+
+priv fn resolve_free(p: u64) needs { Dyn } {
+    if p != 0 {
+        Dyn.free(p)
+    }
+}
+
+priv fn fill_host(mut host: Vec<u8>, value: u8) {
+    for i in 0..host.len() {
+        host[i] = value
+    }
+}
+
+priv fn host_is_filled(host: [u8], value: u8) -> bool {
+    for b in host {
+        if b != value {
+            return false
+        }
+    }
+    true
+}
+
+priv fn enable_resolve_stage(mut weights: Qwen4Weights) needs { Dyn } {
+    weights.stage.dptr = resolve_malloc(weights.stage.bytes)
+    weights.stage.host = zero_bytes(weights.stage.bytes)
+    fill_host(mut weights.stage.host, 165)
+    weights.stage.valid = false
+}
+
+priv fn enable_resolve_cache(mut weights: Qwen4Weights, capacity: u32) needs { Dyn } fails { WeightsError } {
+    weights.cache.capacity = capacity
+    weights.cache.bytes = cache_slot_bytes(capacity, weights.cache.slot_total_bytes)?
+    weights.cache.dptr = resolve_malloc(weights.cache.bytes)
+    weights.cache.index = make_indexed_cache_index(capacity, weights.layers.len().to_u32(), weights.expert_count)
+    weights.cache.host = zero_bytes(weights.cache.slot_total_bytes)
+}
+
+priv fn disable_resolve_cache(mut weights: Qwen4Weights) {
+    weights.cache.capacity = 0
+    weights.cache.bytes = 0
+    weights.cache.dptr = 0
+    weights.cache.index = empty_cache_index()
+    weights.cache.host = []
+}
+
+priv fn compile_fake_dtod(dir_path: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.mem.Arena, Dyn } fails { std.sys.IoError, std.sys.Nonzero, CudaError } {
+    let src_path = std.path.join(dir_path, "fake_dtod.c")
+    let so_path = std.path.join(dir_path, "fake_dtod.so")
+    let src = "int hemoptx_fake_dtod(unsigned long long dst, unsigned long long src, unsigned long long n) { unsigned char *d = (unsigned char *)dst; unsigned char *s = (unsigned char *)src; unsigned long long i = 0; while (i < n) { d[i] = s[i]; i = i + 1; } return 0; }\n"
+    std.sys.write_text(src_path, src)?
+    let cmd = std.sys.command("clang")
+    std.sys.arg(mut cmd, "-shared")
+    std.sys.arg(mut cmd, "-fPIC")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, so_path)
+    std.sys.arg(mut cmd, src_path)
+    let _ = std.sys.Process.run(cmd)?
+    let lib = Dyn.dlopen(cstr(so_path)?, 2)
+    if lib == 0 {
+        fail .MissingSymbol
+    }
+    let fp = Dyn.dlsym(lib, cstr("hemoptx_fake_dtod")?)
+    if fp == 0 {
+        fail .MissingSymbol
+    }
+    fp
+}
+
+priv fn ptr_in_cache(weights: Qwen4Weights, ptr: u64) -> bool {
+    ptr >= weights.cache.dptr && ptr < weights.cache.dptr + weights.cache.bytes
+}
+
+test "resolve_layer_experts reads cache slots and skips stage copies when capacity fits" {
+    provide { std.sys.Host } {
+        provide { std.mem.Arena, Dyn, std.Unsafe } {
+            provide { Driver } {
+                let dir = std.r#test.TempDir.with_prefix("hemoptx-resolve-cache")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = dir.join("tiny.gguf")?
+                let buf = build_fix_gguf(default_opts())
+                std.sys.Fs.write(path, buf)?
+                let header = read_gguf_header(path)?
+                let weights = plan_qwen4_weights(header, tiny_cfg())?
+                enable_resolve_stage(mut weights)
+                enable_resolve_cache(mut weights, 4)?
+                let fd = std.sys.Fs.open(path, .Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let session = resolve_fake_session(0)
+                let ids: [u32] = [3, 0]
+                let ptrs = resolve_layer_experts(session, mut weights, fd, 0, ids)?
+                assert ptrs.len() == ids.len()
+                assert cache_enabled(weights.cache)
+                assert weights.cache.index.capacity >= ids.len().to_u32()
+                assert !weights.stage.valid
+                assert host_is_filled(weights.stage.host, 165)
+                for s in 0..ids.len() {
+                    let id = ids[s]
+                    let .Some(slot) = cache_find_slot(weights.cache.index, 0, id) else {
+                        assert false
+                        return
+                    }
+                    let gate = weights.cache.dptr + cache_part_offset(weights.cache, slot, 0)?
+                    let up = weights.cache.dptr + cache_part_offset(weights.cache, slot, 1)?
+                    let down = weights.cache.dptr + cache_part_offset(weights.cache, slot, 2)?
+                    assert ptrs[s].gate_dptr == gate
+                    assert ptrs[s].up_dptr == up
+                    assert ptrs[s].down_dptr == down
+                    assert ptr_in_cache(weights, ptrs[s].gate_dptr)
+                    assert ptr_in_cache(weights, ptrs[s].up_dptr)
+                    assert ptr_in_cache(weights, ptrs[s].down_dptr)
+                    let layer_w = weights.layers[0]
+                    let gate_bytes = memcpy_dtoh(session, layer_w.gate_exps.expert_stride, ptrs[s].gate_dptr)?
+                    let up_bytes = memcpy_dtoh(session, layer_w.up_exps.expert_stride, ptrs[s].up_dptr)?
+                    let down_bytes = memcpy_dtoh(session, layer_w.down_exps.expert_stride, ptrs[s].down_dptr)?
+                    assert weight_bytes_eq(gate_bytes, filled_bytes(layer_w.gate_exps.expert_stride, (50 + id).to_u8()))
+                    assert weight_bytes_eq(up_bytes, filled_bytes(layer_w.up_exps.expert_stride, (60 + id).to_u8()))
+                    assert weight_bytes_eq(down_bytes, filled_bytes(layer_w.down_exps.expert_stride, (70 + id).to_u8()))
+                }
+                resolve_free(weights.cache.dptr)
+                resolve_free(weights.stage.dptr)
+                close_session(session)?
+            }
+        }
+    }
+}
+
+test "resolve_layer_experts falls back to stage pointers when cache is disabled" {
+    provide { std.sys.Host } {
+        provide { std.mem.Arena, Dyn, std.Unsafe } {
+            provide { Driver } {
+                let dir = std.r#test.TempDir.with_prefix("hemoptx-resolve-nocache")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = dir.join("tiny.gguf")?
+                let buf = build_fix_gguf(default_opts())
+                std.sys.Fs.write(path, buf)?
+                let header = read_gguf_header(path)?
+                let weights = plan_qwen4_weights(header, tiny_cfg())?
+                enable_resolve_stage(mut weights)
+                disable_resolve_cache(mut weights)
+                let fd = std.sys.Fs.open(path, .Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let session = resolve_fake_session(0)
+                let ids: [u32] = [3, 0]
+                let ptrs = resolve_layer_experts(session, mut weights, fd, 0, ids)?
+                assert ptrs.len() == ids.len()
+                assert !cache_enabled(weights.cache)
+                assert weights.stage.valid
+                for s in 0..ids.len() {
+                    let slot = s.to_u32()
+                    assert ptrs[s].gate_dptr == weights.stage.dptr + expert_slot_offset(weights.stage, 0, slot)
+                    assert ptrs[s].up_dptr == weights.stage.dptr + expert_slot_offset(weights.stage, 1, slot)
+                    assert ptrs[s].down_dptr == weights.stage.dptr + expert_slot_offset(weights.stage, 2, slot)
+                }
+                resolve_free(weights.stage.dptr)
+                close_session(session)?
+            }
+        }
+    }
+}
+
+test "resolve_layer_experts falls back to stage pointers when cache capacity is below the request" {
+    provide { std.sys.Host } {
+        provide { std.mem.Arena, Dyn, std.Unsafe } {
+            provide { Driver } {
+                let dir = std.r#test.TempDir.with_prefix("hemoptx-resolve-smallcap")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = dir.join("tiny.gguf")?
+                let buf = build_fix_gguf(default_opts())
+                std.sys.Fs.write(path, buf)?
+                let dtod = compile_fake_dtod(dir.path())?
+                let header = read_gguf_header(path)?
+                let weights = plan_qwen4_weights(header, tiny_cfg())?
+                enable_resolve_stage(mut weights)
+                enable_resolve_cache(mut weights, 1)?
+                let fd = std.sys.Fs.open(path, .Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let session = resolve_fake_session(dtod)
+                let ids: [u32] = [3, 0]
+                assert weights.cache.index.capacity < ids.len().to_u32()
+                let ptrs = resolve_layer_experts(session, mut weights, fd, 0, ids)?
+                assert ptrs.len() == ids.len()
+                assert cache_enabled(weights.cache)
+                assert weights.stage.valid
+                for s in 0..ids.len() {
+                    let slot = s.to_u32()
+                    assert ptrs[s].gate_dptr == weights.stage.dptr + expert_slot_offset(weights.stage, 0, slot)
+                    assert ptrs[s].up_dptr == weights.stage.dptr + expert_slot_offset(weights.stage, 1, slot)
+                    assert ptrs[s].down_dptr == weights.stage.dptr + expert_slot_offset(weights.stage, 2, slot)
+                    assert ptrs[s].gate_dptr < weights.cache.dptr || ptrs[s].gate_dptr >= weights.cache.dptr + weights.cache.bytes
+                }
+                resolve_free(weights.cache.dptr)
+                resolve_free(weights.stage.dptr)
+                close_session(session)?
+            }
+        }
+    }
+}
+
+test "resolve_layer_experts repeats cache hits with the same slot pointers and no disk reads" {
+    provide { std.sys.Host } {
+        provide { std.mem.Arena, Dyn, std.Unsafe } {
+            provide { Driver } {
+                let dir = std.r#test.TempDir.with_prefix("hemoptx-resolve-hits")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = dir.join("tiny.gguf")?
+                let buf = build_fix_gguf(default_opts())
+                std.sys.Fs.write(path, buf)?
+                let header = read_gguf_header(path)?
+                let weights = plan_qwen4_weights(header, tiny_cfg())?
+                enable_resolve_stage(mut weights)
+                enable_resolve_cache(mut weights, 4)?
+                let fd = std.sys.Fs.open(path, .Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let session = resolve_fake_session(0)
+                let ids: [u32] = [3, 0]
+                let first = resolve_layer_experts(session, mut weights, fd, 0, ids)?
+                assert weights.cache.index.misses == ids.len()
+                assert weights.cache.index.hits == 0
+                let misses = weights.cache.index.misses
+                std.sys.Fs.write(path, zero_bytes(buf.len()))?
+                let second = resolve_layer_experts(session, mut weights, fd, 0, ids)?
+                assert second.len() == first.len()
+                assert weights.cache.index.misses == misses
+                assert weights.cache.index.hits == ids.len()
+                assert !weights.stage.valid
+                assert host_is_filled(weights.stage.host, 165)
+                for s in 0..ids.len() {
+                    assert second[s].gate_dptr == first[s].gate_dptr
+                    assert second[s].up_dptr == first[s].up_dptr
+                    assert second[s].down_dptr == first[s].down_dptr
+                    let id = ids[s]
+                    let layer_w = weights.layers[0]
+                    let gate_bytes = memcpy_dtoh(session, layer_w.gate_exps.expert_stride, second[s].gate_dptr)?
+                    assert weight_bytes_eq(gate_bytes, filled_bytes(layer_w.gate_exps.expert_stride, (50 + id).to_u8()))
+                }
+                resolve_free(weights.cache.dptr)
+                resolve_free(weights.stage.dptr)
+                close_session(session)?
+            }
+        }
+    }
+}
+
