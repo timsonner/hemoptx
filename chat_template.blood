@@ -959,7 +959,7 @@ priv fn ct_skip_inner_end(src: str, from: u64, close_a: u8, close_b: u8) -> u64 
             i += 1
             continue
         }
-        if b == '\'' || b == '"' {
+        if close_a != '#' && (b == '\'' || b == '"') {
             quote = b
             i += 1
             continue
@@ -1682,9 +1682,32 @@ priv fn ct_parse_primary(mut p: ExprParser) -> JinjaExpr fails { ChatTemplateErr
         .None => .Lit { value: .Null },
         .Name => .Name { name: t.text },
         .LParen => {
-            let e = ct_parse_ternary(mut p)?
+            if ct_peek(p).kind is .RParen {
+                ct_eat(mut p)
+                return .ListLit { items: [] }
+            }
+            let first = ct_parse_ternary(mut p)?
+            if ct_peek(p).kind is .Comma {
+                ct_eat(mut p)
+                let items: Vec<JinjaExpr> = [first]
+                if ct_peek(p).kind != .RParen {
+                    loop {
+                        items.push(ct_parse_ternary(mut p)?)
+                        if ct_peek(p).kind is .Comma {
+                            ct_eat(mut p)
+                            if ct_peek(p).kind is .RParen {
+                                break
+                            }
+                            continue
+                        }
+                        break
+                    }
+                }
+                ct_expect(mut p, .RParen)?
+                return .ListLit { items: items }
+            }
             ct_expect(mut p, .RParen)?
-            e
+            first
         },
         .LBracket => {
             let items: Vec<JinjaExpr> = []
@@ -3326,6 +3349,12 @@ priv fn ct_eval_filter(mut ctx: EvalCtx, v: JinjaVal, name: str, args: Vec<Jinja
             _ => fail .Eval { message: "reverse needs a sequence" },
         }
     }
+    if name == "sort" {
+        match v {
+            .List(items) => return ct_filter_sort(items, ev.0, ev.1),
+            _ => fail .Eval { message: "sort needs a list" },
+        }
+    }
     if name == "startswith" {
         return ct_call_method(mut ctx, v, "startswith", ev.0, ev.1)?
     }
@@ -3401,6 +3430,183 @@ priv fn ct_filter_attr(v: JinjaVal, reject: bool, args: Vec<JinjaVal>) -> JinjaV
         },
         _ => fail .Eval { message: "selectattr needs a list" },
     }
+}
+
+priv fn ct_sort_num(v: JinjaVal) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64()),
+        .Float(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+priv fn ct_sort_rank(v: JinjaVal) -> i64 {
+    match v {
+        .Null => 0,
+        .Undefined => 0,
+        .Bool(_) => 1,
+        .Int(_) => 2,
+        .Float(_) => 2,
+        .Str(_) => 3,
+        .List(_) => 4,
+        .Map(_) => 5,
+        _ => 6,
+    }
+}
+
+priv fn ct_sort_cmp(a: JinjaVal, b: JinjaVal, case_sensitive: bool) -> i64 {
+    if (a is .Null || a is .Undefined) && (b is .Null || b is .Undefined) {
+        return 0
+    }
+    if a is .Null || a is .Undefined {
+        return -1
+    }
+    if b is .Null || b is .Undefined {
+        return 1
+    }
+    match a {
+        .Bool(x) => {
+            match b {
+                .Bool(y) => {
+                    if x == y {
+                        return 0
+                    }
+                    if x {
+                        return 1
+                    }
+                    return -1
+                },
+                _ => {},
+            }
+        },
+        .Str(px) => {
+            match b {
+                .Str(py) => {
+                    let sx = if case_sensitive {
+                        ct_pieces_text(px)
+                    } else {
+                        std.text.lower(ct_pieces_text(px))
+                    }
+                    let sy = if case_sensitive {
+                        ct_pieces_text(py)
+                    } else {
+                        std.text.lower(ct_pieces_text(py))
+                    }
+                    if sx < sy {
+                        return -1
+                    }
+                    if sx > sy {
+                        return 1
+                    }
+                    return 0
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    if ct_sort_num(a) is .Some(x) && ct_sort_num(b) is .Some(y) {
+        if x < y {
+            return -1
+        }
+        if x > y {
+            return 1
+        }
+        return 0
+    }
+    let ra = ct_sort_rank(a)
+    let rb = ct_sort_rank(b)
+    if ra < rb {
+        return -1
+    }
+    if ra > rb {
+        return 1
+    }
+    0
+}
+
+priv fn ct_sort_attr(item: JinjaVal, attribute: str) -> JinjaVal {
+    if attribute.len() == 0 {
+        return item.clone()
+    }
+    let cur = item.clone()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < attribute.len() {
+        if attribute.byte(i) == '.' {
+            let part = ct_substr(attribute, start, i)
+            match cur {
+                .Map(m) => cur = ct_map_get(m, part),
+                _ => return .Undefined,
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    let part = ct_substr(attribute, start, attribute.len())
+    match cur {
+        .Map(m) => ct_map_get(m, part),
+        _ => .Undefined,
+    }
+}
+
+priv fn ct_filter_sort(items: Vec<JinjaVal>, args: Vec<JinjaVal>, kwargs: Vec<(str, JinjaVal)>) -> JinjaVal {
+    let reverse = false
+    let case_sensitive = false
+    let attribute = ""
+    let rev_kw = ct_kw_get(kwargs, "reverse")
+    if !(rev_kw is .Undefined) {
+        reverse = ct_truthy(rev_kw)
+    } else {
+        if args.len() > 0 {
+            reverse = ct_truthy(args[0].clone())
+        }
+    }
+    let cs_kw = ct_kw_get(kwargs, "case_sensitive")
+    if !(cs_kw is .Undefined) {
+        case_sensitive = ct_truthy(cs_kw)
+    } else {
+        if args.len() > 1 {
+            case_sensitive = ct_truthy(args[1].clone())
+        }
+    }
+    let attr_kw = ct_kw_get(kwargs, "attribute")
+    if !(attr_kw is .Undefined) && !(attr_kw is .Null) {
+        attribute = ct_val_text(attr_kw)
+    } else {
+        if args.len() > 2 {
+            attribute = ct_val_text(args[2].clone())
+        }
+    }
+    let out = items.clone()
+    let keys: Vec<JinjaVal> = []
+    for item in out {
+        keys.push(ct_sort_attr(item, attribute))
+    }
+    let i: u64 = 1
+    while i < out.len() {
+        let j = i
+        while j > 0 {
+            let cmp = ct_sort_cmp(keys[j - 1].clone(), keys[j].clone(), case_sensitive)
+            let swap = if reverse {
+                cmp < 0
+            } else {
+                cmp > 0
+            }
+            if !swap {
+                break
+            }
+            let item_tmp = out[j].clone()
+            out[j] = out[j - 1].clone()
+            out[j - 1] = item_tmp
+            let key_tmp = keys[j].clone()
+            keys[j] = keys[j - 1].clone()
+            keys[j - 1] = key_tmp
+            j -= 1
+        }
+        i += 1
+    }
+    .List(out)
 }
 
 priv fn ct_filter_map(mut ctx: EvalCtx, v: JinjaVal, args: Vec<JinjaVal>, kwargs: Vec<(str, JinjaVal)>) -> JinjaVal fails { ChatTemplateError } {
@@ -3529,7 +3735,7 @@ priv fn ct_thinking_conflict(template_src: str) -> bool {
         return false
     }
     let both = ct_template_has(template_src, "reasoning_effort") && ct_template_has(template_src, "enable_thinking")
-    both && (ct_template_has(template_src, "both") || ct_template_has(template_src, "conflict") || ct_template_has(template_src, "either"))
+    both && (ct_template_has(template_src, "both") || ct_template_has(template_src, "conflict") || ct_template_has(template_src, "Conflict") || ct_template_has(template_src, "either"))
 }
 
 priv fn ct_tool_call_val(tc: ChatToolCall) -> JinjaVal {
