@@ -1558,3 +1558,168 @@ test "SIGPIPE ignored write to a closed peer returns error without exiting" {
         assert !chat_sse_write_content(conn, limits, 1, 0, "demo", "later")
     }
 }
+
+priv fn serve_delimiter_index() -> TokenizerIndex {
+    let extra: Vec<str> = ["<|im_start|>", "<|im_end|>", "<eos>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<|pad|>"]
+    let types: Vec<i32> = [3, 3, 3, 3, 3, 3, 3, 3]
+    let meta = bpe_meta(.Some("qwen2"), extra, types, [])
+    meta.eos_token_id = .Some(258)
+    meta.special_tokens = [
+        SpecialToken { id: 256, text: "<|im_start|>", token_type: 3 },
+        SpecialToken { id: 257, text: "<|im_end|>", token_type: 3 },
+        SpecialToken { id: 258, text: "<eos>", token_type: 3 },
+        SpecialToken { id: 259, text: "<think>", token_type: 3 },
+        SpecialToken { id: 260, text: "</think>", token_type: 3 },
+        SpecialToken { id: 261, text: "<tool_call>", token_type: 3 },
+        SpecialToken { id: 262, text: "</tool_call>", token_type: 3 },
+        SpecialToken { id: 263, text: "<|pad|>", token_type: 3 },
+    ]
+    meta.chat_template = .Some("{%- for message in messages -%}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- if reasoning_effort is defined and reasoning_effort != 'off' -%}<think>\n{%- endif -%}{%- endif -%}")
+    build_tokenizer_index(meta)
+}
+
+priv fn serve_delimiter_host() -> ChatHost {
+    ChatHost {
+        model_id: "demo",
+        max_ctx: 4096,
+        default_thinking: .Medium,
+        sampling_defaults: SamplingDefaults { top_k: .None, top_p: .None, temp: .None },
+        index: serve_delimiter_index(),
+    }
+}
+
+priv fn serve_ids_contain(ids: [u32], id: u32) -> bool {
+    for x in ids {
+        if x == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn serve_push_text_ids(mut ids: Vec<u32>, text: str) {
+    for i in 0..text.len() {
+        ids.push(text.byte(i).to_u32())
+    }
+}
+
+priv fn serve_run_script(idx: TokenizerIndex, prompt: [u32], script: [u32], cfg: DecodeConfig) -> DecodeResult fails { DecodeError } {
+    let call_index: u64 = 0
+    let prefill_calls = decode_prefill_calls(prompt.len(), cfg.prefill_chunk)
+    run_decode_loop(idx, prompt, cfg, { _tokens =>
+        let peak = decode_script_peak(script, prefill_calls, call_index)
+        call_index += 1
+        serve_peak_logits(vocab_size(idx.meta), peak)
+    }, { _chunk =>
+        true
+    })?
+}
+
+test "chat decode keeps think delimiters and splits reasoning from content" {
+    let host = serve_delimiter_host()
+    let req = serve_parse_ok("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
+    assert req.thinking == .Medium
+    let cfg = chat_decode_config(host, req)?
+    assert cfg.skip_special_tokens
+    assert serve_ids_contain(cfg.keep_special_token_ids, 259)
+    assert serve_ids_contain(cfg.keep_special_token_ids, 260)
+    assert !serve_ids_contain(cfg.keep_special_token_ids, 261)
+    assert !serve_ids_contain(cfg.keep_special_token_ids, 262)
+    assert !serve_ids_contain(cfg.keep_special_token_ids, 263)
+    let messages: Vec<ChatMessage> = [ChatMessage {
+        role: "user",
+        content: "hi",
+        reasoning_content: .None,
+        tool_calls: [],
+        tool_call_id: .None,
+        name: .None,
+    }]
+    let prompt_ids = encode_serve_chat_prompt(host.index, messages, .Medium, [])?
+    assert chat_prompt_opens_think(host.index, prompt_ids, .Medium)
+    let script: Vec<u32> = []
+    serve_push_text_ids(mut script, "plan")
+    script.push(260)
+    serve_push_text_ids(mut script, "hello")
+    let decode_cfg = cfg
+    decode_cfg.max_new_tokens = script.len().to_u32()
+    decode_cfg.prefill_chunk = 1
+    decode_cfg.sample_params = greedy_sample_params()
+    decode_cfg.stop_token_ids = []
+    let result = serve_run_script(host.index, prompt_ids, script, decode_cfg)?
+    assert result.text.contains("</think>")
+    assert !result.text.contains("<|pad|>")
+    let split = split_chat_reasoning(.Medium, true, result.text)
+    assert split.reasoning == "plan"
+    assert split.content == "hello"
+    let skipped = DecodeConfig {
+        max_new_tokens: script.len().to_u32(),
+        max_ctx: 4096,
+        prefill_chunk: 1,
+        sample_params: greedy_sample_params(),
+        seed: 1,
+        stop_token_ids: [],
+        stop_strings: [],
+        skip_special_tokens: true,
+    }
+    let skipped_result = serve_run_script(host.index, prompt_ids, script, skipped)?
+    assert skipped_result.text == "planhello"
+    let skipped_split = split_chat_reasoning(.Medium, true, skipped_result.text)
+    assert skipped_split.reasoning == "planhello"
+    assert skipped_split.content == ""
+}
+
+test "chat decode keeps tool call delimiters when extract_tools is enabled" {
+    let host = serve_delimiter_host()
+    let req = serve_parse_ok(serve_tools_request("\"reasoning_effort\":\"none\""))
+    assert req.thinking == .Off
+    assert chat_extract_tools_enabled(req.tools, req.tool_choice)
+    let cfg = chat_decode_config(host, req)?
+    assert !serve_ids_contain(cfg.keep_special_token_ids, 259)
+    assert !serve_ids_contain(cfg.keep_special_token_ids, 260)
+    assert serve_ids_contain(cfg.keep_special_token_ids, 261)
+    assert serve_ids_contain(cfg.keep_special_token_ids, 262)
+    assert !serve_ids_contain(cfg.keep_special_token_ids, 263)
+    let prompt: Vec<u32> = [65]
+    let script: Vec<u32> = []
+    script.push(261)
+    serve_push_text_ids(mut script, "{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Boise\"}}")
+    script.push(262)
+    let decode_cfg = cfg
+    decode_cfg.max_new_tokens = script.len().to_u32()
+    decode_cfg.prefill_chunk = 1
+    decode_cfg.sample_params = greedy_sample_params()
+    decode_cfg.stop_token_ids = []
+    let result = serve_run_script(host.index, prompt, script, decode_cfg)?
+    assert result.text.contains("<tool_call>")
+    assert result.text.contains("</tool_call>")
+    let extracted = extract_chat_tool_calls(true, .Auto, 1, result.text)
+    assert extracted.calls.len() == 1
+    assert extracted.calls[0].name == "get_weather"
+    assert serve_args_city(extracted.calls[0].arguments_json) == "Boise"
+    let none = serve_parse_ok(serve_tools_request("\"tool_choice\":\"none\",\"reasoning_effort\":\"none\""))
+    assert none.thinking == .Off
+    assert !chat_extract_tools_enabled(none.tools, none.tool_choice)
+    let none_cfg = chat_decode_config(host, none)?
+    assert none_cfg.keep_special_token_ids.len() == 0
+    let none_decode = none_cfg
+    none_decode.max_new_tokens = script.len().to_u32()
+    none_decode.prefill_chunk = 1
+    none_decode.sample_params = greedy_sample_params()
+    none_decode.stop_token_ids = []
+    let none_result = serve_run_script(host.index, prompt, script, none_decode)?
+    assert !none_result.text.contains("<tool_call>")
+    assert !none_result.text.contains("</tool_call>")
+    let none_extracted = extract_chat_tool_calls(false, .Auto, 1, none_result.text)
+    assert none_extracted.calls.len() == 0
+    assert none_extracted.content.contains("get_weather")
+}
+
+test "chat decode omits think delimiters when thinking is off" {
+    let host = serve_delimiter_host()
+    let req = serve_parse_ok("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"none\"}")
+    assert req.thinking == .Off
+    let cfg = chat_decode_config(host, req)?
+    assert cfg.keep_special_token_ids.len() == 0
+    assert !serve_ids_contain(cfg.keep_special_token_ids, 259)
+    assert !serve_ids_contain(cfg.keep_special_token_ids, 260)
+}

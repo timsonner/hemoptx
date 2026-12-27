@@ -1956,11 +1956,32 @@ priv fn encode_serve_chat_prompt(index: TokenizerIndex, messages: [ChatMessage],
     encode_chat_prompt(index, tmpl, messages, tools, chat_render_options(index, thinking))?
 }
 
+priv fn chat_push_keep_special_id(mut ids: Vec<u32>, index: TokenizerIndex, text: str) {
+    if token_to_id(index.meta, text) is .Some(id) {
+        ids.push(id)
+    }
+}
+
+priv fn chat_keep_special_token_ids(index: TokenizerIndex, thinking: ThinkingLevel, extract_tools: bool) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    if thinking != ThinkingLevel.Off {
+        chat_push_keep_special_id(mut ids, index, SERVE_THINK_OPEN)
+        chat_push_keep_special_id(mut ids, index, SERVE_THINK_CLOSE)
+    }
+    if extract_tools {
+        chat_push_keep_special_id(mut ids, index, SERVE_TOOL_OPEN)
+        chat_push_keep_special_id(mut ids, index, SERVE_TOOL_CLOSE)
+    }
+    ids
+}
+
 priv fn chat_decode_config(host: ChatHost, req: ChatCompletionsRequest) -> DecodeConfig fails { ChatRequestError } {
     let sample_params = resolve_sample_params(req.temperature, req.top_k, req.top_p, false, req.repeat_penalty, 64, host.sampling_defaults) catch {
         CliError.BadArgs { message: _ } => fail .Invalid { message: "invalid sampling parameters" },
     }
-    decode_config_of(req.max_tokens, host.max_ctx, sample_params, req.seed, stop_token_ids_of(host.index), copy_stop_strings(req.stop))
+    let decode_cfg = decode_config_of(req.max_tokens, host.max_ctx, sample_params, req.seed, stop_token_ids_of(host.index), copy_stop_strings(req.stop))
+    decode_cfg.keep_special_token_ids = chat_keep_special_token_ids(host.index, req.thinking, chat_extract_tools_enabled(req.tools, req.tool_choice))
+    decode_cfg
 }
 
 priv enum ChatPrep {
