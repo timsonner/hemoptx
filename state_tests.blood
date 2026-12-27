@@ -225,11 +225,11 @@ priv fn slot_end(slot: StateRegion) -> u64 {
 test "real config decode plan matches ctx 4096 byte budgets" {
     let plan = plan_qwen4_state(measured_state_cfg(), decode_params())?
     assert plan.state_bytes == 260145152
-    assert plan.scratch_bytes == 2162944
-    assert plan.device_bytes == 262308096
+    assert plan.scratch_bytes == 2172160
+    assert plan.device_bytes == 262317312
     assert plan.seq_stride == 260145152
     assert count_persistent(plan) == 101
-    assert plan.scratch.len() == 59
+    assert plan.scratch.len() == 60
     assert plan.n_recurrent == 30
     assert plan.n_full_attention == 10
     assert plan.n_ple == 1
@@ -246,7 +246,7 @@ test "real config decode plan matches ctx 2048 byte budgets" {
     params.max_ctx = 2048
     let plan = plan_qwen4_state(measured_state_cfg(), params)?
     assert plan.state_bytes == 163151872
-    assert plan.scratch_bytes == 2151680
+    assert plan.scratch_bytes == 2160896
 }
 
 test "prefill scratch sizes match ctx 4096 and 2048" {
@@ -254,17 +254,17 @@ test "prefill scratch sizes match ctx 4096 and 2048" {
     let p64 = decode_params()
     p64.max_tokens = 64
     let plan64 = plan_qwen4_state(cfg, p64)?
-    assert plan64.scratch_bytes == 49380096
+    assert plan64.scratch_bytes == 49389312
     p64.max_ctx = 2048
     let plan64b = plan_qwen4_state(cfg, p64)?
-    assert plan64b.scratch_bytes == 49175296
+    assert plan64b.scratch_bytes == 49184512
     let p512 = decode_params()
     p512.max_tokens = 512
     let plan512 = plan_qwen4_state(cfg, p512)?
-    assert plan512.scratch_bytes == 385163264
+    assert plan512.scratch_bytes == 385172480
     p512.max_ctx = 2048
     let plan512b = plan_qwen4_state(cfg, p512)?
-    assert plan512b.scratch_bytes == 383582208
+    assert plan512b.scratch_bytes == 383591424
 }
 
 test "per layer persistent sizes match GDN PLE KV and QSA contracts" {
@@ -439,7 +439,7 @@ test "lookup helpers use plan offsets and reject wrong kinds" {
     let conv_off = plan.seq_layers[0].conv.offset
     let k_off = plan.seq_layers[3].k.offset
     let tok_off = plan.scratch[0].offset
-    let logits_off = plan.scratch[58].offset
+    let logits_off = plan.scratch[59].offset
     let state = host_qwen4_state(move plan, cfg)
     state.state_dptr = 4096
     state.scratch_dptr = 8192
@@ -494,8 +494,24 @@ test "logit rows 512 grow scratch with the output head" {
     let wide = base
     wide.n_logit_rows = 512
     let plan512 = plan_qwen4_state(cfg, wide)?
-    assert plan1.scratch_bytes == 385163264
-    assert plan512.scratch_bytes == 896915456
+    assert plan1.scratch_bytes == 385172480
+    assert plan512.scratch_bytes == 896924672
     assert plan512.scratch_bytes - plan1.scratch_bytes == 511752192
-    assert plan512.scratch[58].bytes - plan1.scratch[58].bytes == 507566080
+    assert plan512.scratch[59].bytes - plan1.scratch[59].bytes == 507566080
+}
+
+test "Q8Act scratch holds the largest Q4_K Q6_K matvec activation" {
+    let plan = plan_qwen4_state(measured_state_cfg(), decode_params())?
+    assert max_matvec_cols(measured_state_cfg())? == 8192
+    assert q8_act_scratch_bytes(measured_state_cfg())? == 9216
+    assert plan.scratch[57].bytes == 9216
+    assert plan.scratch[57].bytes >= 8192 / 32 * 36
+    assert plan.scratch[57].offset % 256 == 0
+    let state = host_qwen4_state(move plan, measured_state_cfg())
+    state.scratch_dptr = 8192
+    assert scratch_ptr(state, .Q8Act) == 8192 + state.plan.scratch[57].offset
+    let prefill = decode_params()
+    prefill.max_tokens = 64
+    let plan64 = plan_qwen4_state(measured_state_cfg(), prefill)?
+    assert plan64.scratch[57].bytes == 9216
 }

@@ -834,7 +834,7 @@ test "Layer 0 subset byte math matches resident and stage totals" {
     }
     let st = plan_qwen4_state(fwd_measured_cfg(), params)?
     assert st.seq_layers[0].conv.bytes + st.seq_layers[0].ssm.bytes == 2195456
-    assert st.scratch_bytes == 2162944
+    assert st.scratch_bytes == 2172160
 }
 
 test "synthetic small layer host reference matches independent stage values" {
@@ -2785,7 +2785,7 @@ test "live state budget math fits dense and sparse layer 3 footprints" {
     }
     let st16 = plan_qwen4_state(fwd_measured_cfg(), p16)?
     assert st16.state_bytes == 66916352
-    assert st16.scratch_bytes == 2131200
+    assert st16.scratch_bytes == 2140416
     assert st16.seq_layers[3].k.bytes == 32768
     let need16 = LAYER3_DEVICE_BYTES + st16.state_bytes + st16.scratch_bytes + LIVE_STATE_RESERVE
     assert need16 < LIVE_FREE_BYTES
@@ -2798,7 +2798,7 @@ test "live state budget math fits dense and sparse layer 3 footprints" {
     }
     let st2052 = plan_qwen4_state(fwd_measured_cfg(), p2052)?
     assert st2052.state_bytes == 163341312
-    assert st2052.scratch_bytes == 2152448
+    assert st2052.scratch_bytes == 2161664
     assert st2052.seq_layers[3].k.bytes == 4202496
     let need2052 = LAYER3_DEVICE_BYTES + st2052.state_bytes + st2052.scratch_bytes + LIVE_STATE_RESERVE
     assert need2052 < LIVE_FREE_BYTES
@@ -3303,5 +3303,40 @@ test "CLI token list and flag defaults parse and reject bad flags" {
     assert catch_parse_cli(bad)
     let missing: Vec<str> = ["forward", "model.gguf"]
     assert catch_parse_cli(missing)
+}
+
+test "dp4a matvec dispatch selects Q8 path only for aligned in-capacity activations" {
+    assert q8_bytes_for_cols(2048) == 2304
+    assert q8_bytes_for_cols(4096) == 4608
+    assert q8_bytes_for_cols(512) == 576
+    assert q8_bytes_for_cols(8192) == 9216
+    assert dp4a_matvec_ready(2048, 1, 9216)
+    assert dp4a_matvec_ready(4096, 1, 9216)
+    assert dp4a_matvec_ready(512, 1, 9216)
+    assert dp4a_matvec_ready(256, 1, 9216)
+    assert !dp4a_matvec_ready(0, 1, 9216)
+    assert !dp4a_matvec_ready(128, 1, 9216)
+    assert !dp4a_matvec_ready(255, 1, 9216)
+    assert !dp4a_matvec_ready(2048, 0, 9216)
+    assert !dp4a_matvec_ready(2048, 1, 2303)
+    assert dp4a_matvec_ready(2048, 1, 2304)
+    assert !dp4a_matvec_ready(4096, 1, 2304)
+}
+
+test "Q8Act scratch covers decode GDN attention and MoE matvec widths" {
+    let params = StateParams {
+        n_seqs: 1,
+        max_ctx: 4096,
+        max_tokens: 1,
+        n_logit_rows: 1,
+        vocab_size: 248320,
+    }
+    let st = plan_qwen4_state(fwd_measured_cfg(), params)?
+    assert st.scratch.len() == 60
+    assert st.scratch[57].bytes == 9216
+    assert dp4a_matvec_ready(2048, 1, st.scratch[57].bytes)
+    assert dp4a_matvec_ready(4096, 1, st.scratch[57].bytes)
+    assert dp4a_matvec_ready(512, 1, st.scratch[56].bytes)
+    assert DECODE_SCRATCH_BYTES == st.scratch_bytes
 }
 
