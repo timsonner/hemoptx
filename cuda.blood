@@ -735,6 +735,16 @@ pub fn mem_info(s: Session) -> MemInfo needs { std.mem.Arena, Dyn, std.Unsafe, D
     info
 }
 
+pub fn sync(s: Session) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if s.ctx == 0 {
+        fail .NoDriver
+    }
+    let api = session_api(s)?
+    if !host_fake(api.cu_ctx_synchronize) {
+        check(Driver.cu_ctx_synchronize(api.cu_ctx_synchronize))?
+    }
+}
+
 priv fn free_launch_slots(p_w: u64, p_x: u64, p_y: u64, p_rows: u64, p_cols: u64, params: u64) needs { Dyn } {
     free_ptr(params)
     free_ptr(p_w)
@@ -773,9 +783,7 @@ pub fn launch_q4k_f32_matvec(s: Session, func: u64, d_w: u64, d_x: u64, d_y: u64
         let block: u32 = 128
         let grid = (rows + warps_per_block - 1) / warps_per_block
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -819,9 +827,7 @@ pub fn launch_q8_1_quantize(s: Session, func: u64, d_x: u64, d_q8: u64, blocks: 
         let block: u32 = 128
         let grid = ((blocks - 1) / warps_per_block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -866,9 +872,7 @@ pub fn launch_q4k_q8_1_dp4a_matvec(s: Session, func: u64, d_w: u64, d_q8: u64, d
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -913,9 +917,7 @@ pub fn launch_q4k_q8_1_dp4a_vec4_matvec(s: Session, func: u64, d_w: u64, d_q8: u
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -980,9 +982,7 @@ pub fn launch_rms_norm_f32(s: Session, func: u64, d_x: u64, d_w: u64, d_y: u64, 
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -1072,9 +1072,7 @@ pub fn launch_rms_norm_bcast_f32(s: Session, func: u64, d_x: u64, d_w: u64, d_y:
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -1137,9 +1135,7 @@ pub fn launch_bf16_f32_matvec(s: Session, func: u64, d_w: u64, d_x: u64, d_y: u6
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -1182,9 +1178,7 @@ pub fn launch_silu_f32(s: Session, func: u64, d_x: u64, d_y: u64, n: u32) needs 
         let block: u32 = 256
         let grid = ((n - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -1227,9 +1221,7 @@ pub fn launch_sigmoid_f32(s: Session, func: u64, d_x: u64, d_y: u64, n: u32) nee
         let block: u32 = 256
         let grid = ((n - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -1288,9 +1280,7 @@ pub fn launch_hc_mix_f32(s: Session, func: u64, d_xn: u64, d_sig: u64, d_mixed: 
         let block: u32 = 256
         let grid = ((n - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -1358,9 +1348,7 @@ pub fn launch_hc_combine_f32(s: Session, func: u64, d_residual: u64, d_block_out
         let block: u32 = 256
         let grid = ((n - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -1406,9 +1394,7 @@ pub fn launch_q6k_dequant_row_f32(s: Session, func: u64, d_w: u64, d_y: u64, n: 
         let block: u32 = 256
         let grid = ((n - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -1468,9 +1454,7 @@ pub fn launch_q6k_f32_matvec(s: Session, func: u64, d_w: u64, d_x: u64, d_y: u64
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -1530,9 +1514,7 @@ pub fn launch_q6k_q8_1_dp4a_matvec(s: Session, func: u64, d_w: u64, d_q8: u64, d
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -1602,9 +1584,7 @@ pub fn launch_ssm_conv1d_f32(s: Session, func: u64, d_sx: u64, d_c: u64, d_y: u6
         let block: u32 = 256
         let grid = ((count - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -1731,9 +1711,7 @@ pub fn launch_l2_norm_f32(s: Session, func: u64, d_x: u64, d_y: u64, n: u32, n_h
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -1953,9 +1931,7 @@ pub fn launch_gated_delta_net_f32(s: Session, func: u64, d_q: u64, d_k: u64, d_v
         let block: u32 = 128
         let grid = ((total - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -2016,9 +1992,7 @@ pub fn launch_mul_row_f32(s: Session, func: u64, d_x: u64, d_w: u64, d_y: u64, r
         let block: u32 = 256
         let grid = ((total - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -2140,9 +2114,7 @@ pub fn launch_copy_strided_f32(s: Session, func: u64, d_src: u64, d_dst: u64, d0
         let block: u32 = 256
         let grid = ((total - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -2204,9 +2176,7 @@ pub fn launch_f32_f32_matvec(s: Session, func: u64, d_w: u64, d_x: u64, d_y: u64
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -2263,9 +2233,7 @@ pub fn launch_softmax_f32(s: Session, func: u64, d_x: u64, d_y: u64, rows: u32, 
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -2352,9 +2320,7 @@ pub fn launch_topk_norm_f32(s: Session, func: u64, d_probs: u64, d_out_indices: 
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -2407,9 +2373,7 @@ pub fn launch_swiglu_f32(s: Session, func: u64, d_gate: u64, d_up: u64, d_y: u64
         let block: u32 = 256
         let grid = ((n - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -2486,9 +2450,7 @@ pub fn launch_moe_weighted_sum_f32(s: Session, func: u64, d_experts: u64, d_weig
         let block: u32 = 256
         let grid = ((total - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -2557,9 +2519,7 @@ pub fn launch_shared_gate_add_f32(s: Session, func: u64, d_moe: u64, d_shared: u
         let block: u32 = 256
         let grid = ((total - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -2697,9 +2657,7 @@ pub fn launch_imrope_f32(s: Session, func: u64, d_x: u64, d_pos: u64, d_out: u64
         let block: u32 = 256
         let grid = ((total - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -2825,9 +2783,7 @@ pub fn launch_gqa_attn_f32(s: Session, func: u64, d_q: u64, d_k: u64, d_v: u64, 
         let grid: u32 = rows.to_u32()
         let block: u32 = 32
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -2904,9 +2860,7 @@ pub fn launch_attn_gate_f32(s: Session, func: u64, d_x: u64, d_qg: u64, d_out: u
         let block: u32 = 256
         let grid = ((total - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -2977,9 +2931,7 @@ pub fn launch_qsa_pool_mean_f32(s: Session, func: u64, d_rows: u64, d_out: u64, 
         let block: u32 = 256
         let grid = ((total - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -3091,9 +3043,7 @@ pub fn launch_lightning_indexer_f32(s: Session, func: u64, d_q: u64, d_k: u64, d
         let block: u32 = 128
         let grid = ((warps - 1) / 4) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -3165,9 +3115,7 @@ pub fn launch_top_k_f32(s: Session, func: u64, d_scores: u64, d_out: u64, n_rows
         let block: u32 = 256
         let grid = n_rows
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -3282,9 +3230,7 @@ pub fn launch_qsa_select_f32(s: Session, func: u64, d_top_k: u64, d_score: u64, 
         let block: u32 = 256
         let grid = n_rows
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -3425,9 +3371,7 @@ pub fn launch_qsa_attn_f32(s: Session, func: u64, d_q: u64, d_k: u64, d_v: u64, 
         let grid: u32 = q_rows.to_u32()
         let block: u32 = 32
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -3493,9 +3437,7 @@ pub fn launch_ssm_alpha_gate_f32(s: Session, func: u64, d_alpha: u64, d_dt: u64,
         let block: u32 = 256
         let grid = ((total - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -3543,9 +3485,7 @@ pub fn launch_scale_f32(s: Session, func: u64, d_x: u64, d_out: u64, n: u32, sca
         let block: u32 = 256
         let grid = ((n - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -3593,9 +3533,7 @@ pub fn launch_add_f32(s: Session, func: u64, d_a: u64, d_b: u64, d_out: u64, n: 
         let block: u32 = 256
         let grid = ((n - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -3672,9 +3610,7 @@ pub fn launch_ple_gate_f32(s: Session, func: u64, d_key: u64, d_query: u64, d_va
         let block: u32 = 128
         let grid = ((rows - 1) / 4) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -3793,9 +3729,7 @@ pub fn launch_ple_conv1d_bf16_f32(s: Session, func: u64, d_x: u64, d_w: u64, d_o
         let block: u32 = 256
         let grid = ((count - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -3864,9 +3798,7 @@ pub fn launch_conv_history_assemble_f32(s: Session, func: u64, d_dst: u64, d_his
         let block: u32 = 256
         let grid = ((count - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -3933,9 +3865,7 @@ pub fn launch_conv_history_store_f32(s: Session, func: u64, d_dst: u64, d_src: u
         let block: u32 = 256
         let grid = ((count - 1) / block) + 1
         let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
-        let sync = Driver.cu_ctx_synchronize(api.cu_ctx_synchronize)
         check(code)?
-        check(sync)?
         true
     } catch {
         e => {
@@ -3949,6 +3879,7 @@ pub fn launch_conv_history_store_f32(s: Session, func: u64, d_dst: u64, d_src: u
 }
 
 pub fn unload_module(s: Session, module: u64) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    sync(s)?
     let api = session_api(s)?
     check(Driver.cu_module_unload(api.cu_module_unload, module))?
 }
