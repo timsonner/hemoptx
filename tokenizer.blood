@@ -443,8 +443,8 @@ priv fn tok_build_merge_ranks(merges: Vec<str>) -> Map<str, u32> {
     ranks
 }
 
-priv fn parse_tokenizer_meta(buf: [u8]) -> TokenizerMeta fails { TokenizerError } {
-    let info = gguf.inspect(buf, buf.len())
+priv fn parse_tokenizer_meta_with_size(buf: [u8], file_size: u64) -> TokenizerMeta fails { TokenizerError } {
+    let info = gguf.inspect(buf, file_size)
     if info.status != .Ok {
         fail .BadGguf { status: info.status }
     }
@@ -516,6 +516,10 @@ priv fn parse_tokenizer_meta(buf: [u8]) -> TokenizerMeta fails { TokenizerError 
     }
 }
 
+priv fn parse_tokenizer_meta(buf: [u8]) -> TokenizerMeta fails { TokenizerError } {
+    parse_tokenizer_meta_with_size(buf, buf.len())?
+}
+
 priv fn tok_map_load_error(e: LoadError) -> TokenizerError {
     match e {
         .Io => .Io,
@@ -530,7 +534,7 @@ priv fn load_tokenizer_meta(path: str) -> TokenizerMeta needs { std.sys.Fs } fai
     let hb = read_gguf_header_bytes(path) catch {
         e => fail tok_map_load_error(e)
     }
-    parse_tokenizer_meta(hb.bytes)?
+    parse_tokenizer_meta_with_size(hb.bytes, hb.header.file_size)?
 }
 
 priv fn build_tokenizer_index(meta: TokenizerMeta) -> TokenizerIndex {

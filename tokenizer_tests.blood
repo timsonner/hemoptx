@@ -201,8 +201,7 @@ priv fn minimal_fix() -> TokFix {
     fix
 }
 
-priv fn build_tok_fix(fix: TokFix) -> Vec<u8> {
-    let w = tok_start_gguf()
+priv fn write_tok_fix_kvs(mut w: std.bytes.Writer, fix: TokFix) -> u64 {
     let n: u64 = 0
     if !fix.omit_model {
         if fix.model_as_u32 {
@@ -278,7 +277,37 @@ priv fn build_tok_fix(fix: TokFix) -> Vec<u8> {
         tok_write_f32_kv(mut w, "general.sampling.temp", fix.temp)
         n += 1
     }
+    n
+}
+
+priv fn build_tok_fix(fix: TokFix) -> Vec<u8> {
+    let w = tok_start_gguf()
+    let n = write_tok_fix_kvs(mut w, fix)
     tok_finish_gguf(move w, n)
+}
+
+priv fn build_tok_fix_with_f32(fix: TokFix, n_elems: u64) -> Vec<u8> {
+    let w = tok_start_gguf()
+    w.put_u64_le(8, 1)
+    let n = write_tok_fix_kvs(mut w, fix)
+    tok_push_str(mut w, "tok.weight")
+    w.push_u32_le(1)
+    w.push_u64_le(n_elems)
+    w.push_u32_le(0)
+    w.push_u64_le(0)
+    w.put_u64_le(16, n)
+    tok_pad32(mut w)
+    let payload_len = n_elems * 4
+    for _ in 0..payload_len {
+        w.push_u8(0)
+    }
+    tok_pad32(mut w)
+    w.into_vec()
+}
+
+priv fn tok_header_only(buf: [u8]) -> Vec<u8> {
+    let info = gguf.inspect(buf, buf.len())
+    tok_prefix(buf, info.data_offset)
 }
 
 priv fn expect_tok_error(buf: [u8]) -> TokenizerError {
@@ -498,6 +527,70 @@ test "truncated gguf header fails BadGguf" {
     let buf = build_tok_fix(full_fix())
     let err = expect_tok_error(tok_prefix(buf, 16))
     assert err is .BadGguf { status: _ }
+}
+
+test "header prefix parse fails TruncatedFile unless real GGUF file size is passed" {
+    let full = build_tok_fix_with_f32(full_fix(), 8)
+    let info = gguf.inspect(full, full.len())
+    assert info.status == .Ok
+    let header_only = tok_header_only(full)
+    assert header_only.len() < full.len()
+    let truncated = try {
+        parse_tokenizer_meta(header_only)?
+        TokenizerError.Io
+    } catch {
+        e => e
+    }
+    assert truncated is .BadGguf { status } && status == .TruncatedFile
+    let meta = parse_tokenizer_meta_with_size(header_only, full.len())?
+    assert meta.model == "gpt2"
+    assert meta.pre is .Some(pre) && pre == "default"
+    assert meta.tokens.len() == 8
+    assert meta.tokens[0] == "<unk>"
+    assert meta.tokens[1] == "hello"
+    assert meta.tokens[7] == "<unused>"
+    assert meta.token_types.len() == 8
+    assert meta.merges.len() == 3
+    assert meta.eos_token_id is .Some(id) && id == 4
+    assert meta.bos_token_id is .Some(id) && id == 3
+    assert meta.pad_token_id is .Some(id) && id == 5
+    assert meta.unk_token_id is .Some(id) && id == 0
+    assert meta.add_bos_token
+    assert meta.add_eos_token
+    assert meta.clean_spaces
+    assert meta.chat_template is .Some(tmpl) && tmpl == "{{ messages }}"
+    assert meta.sampling_defaults.top_k is .Some(k) && k == 40
+    assert meta.sampling_defaults.top_p is .Some(p) && p == 0.9
+    assert meta.sampling_defaults.temp is .Some(t) && t == 0.8
+    assert meta.special_tokens.len() == 5
+}
+
+test "load_tokenizer_meta succeeds when tensor payload extends past the header prefix" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemoptx-tokenizer-size")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("payload.gguf")?
+        let buf = build_tok_fix_with_f32(full_fix(), 20000)
+        std.sys.Fs.write(path, buf)?
+        let hb = read_gguf_header_bytes(path)?
+        assert hb.bytes.len() < hb.header.file_size
+        assert hb.header.file_size == buf.len()
+        let prefix_err = try {
+            parse_tokenizer_meta(hb.bytes)?
+            TokenizerError.Io
+        } catch {
+            e => e
+        }
+        assert prefix_err is .BadGguf { status } && status == .TruncatedFile
+        let from_disk = load_tokenizer_meta(path)?
+        let from_buf = parse_tokenizer_meta_with_size(hb.bytes, hb.header.file_size)?
+        assert from_disk == from_buf
+        assert from_disk.model == "gpt2"
+        assert from_disk.tokens.len() == 8
+        assert from_disk.tokens[1] == "hello"
+        assert from_disk.eos_token_id is .Some(id) && id == 4
+        assert from_disk.merges.len() == 3
+    }
 }
 
 test "load_tokenizer_meta matches parse_tokenizer_meta and missing path fails Io" {
