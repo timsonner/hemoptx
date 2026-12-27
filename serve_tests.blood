@@ -1425,7 +1425,7 @@ test "injected SIGTERM wakes idle accept and releases the listen socket" {
     }
 }
 
-test "opening shutdown watcher before work consumes SIGTERM and SIGINT with exit 0" {
+test "opening shutdown watcher before work consumes SIGTERM and SIGINT" {
     provide { std.os.Libc, std.sys.Signals.Test } {
         let watcher = try {
             open_http_signals()?
@@ -1462,12 +1462,6 @@ test "opening shutdown watcher before work consumes SIGTERM and SIGINT with exit
             },
         }
         assert http_shutdown_requested(stop)
-        let term_code: u8 = if http_shutdown_requested(stop) {
-            0
-        } else {
-            1
-        }
-        assert term_code == 0
         close_http_listener(move listener)
         close_http_signals(move watcher)
         let watcher_int = try {
@@ -1502,12 +1496,6 @@ test "opening shutdown watcher before work consumes SIGTERM and SIGINT with exit
             },
         }
         assert http_shutdown_requested(stop_int)
-        let int_code: u8 = if http_shutdown_requested(stop_int) {
-            0
-        } else {
-            1
-        }
-        assert int_code == 0
         close_http_listener(move listener_int)
         close_http_signals(move watcher_int)
         let watcher_again = try {
@@ -1516,6 +1504,24 @@ test "opening shutdown watcher before work consumes SIGTERM and SIGINT with exit
             e => fail e,
         }
         close_http_signals(move watcher_again)
+    }
+}
+
+test "run_serve missing model path returns 1 and closes the signal watcher" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.mem.Arena, Dyn, std.Unsafe } {
+            provide { Driver } {
+                let cli = serve_cli_of(["serve", "hemoptx-missing-serve-model.gguf"])
+                let code = run_serve(cli)
+                assert code == 1
+                let watcher = try {
+                    open_http_signals()?
+                } catch {
+                    e => fail e,
+                }
+                close_http_signals(move watcher)
+            }
+        }
     }
 }
 
