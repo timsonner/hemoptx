@@ -49,6 +49,9 @@ priv struct ExpertCacheIndex {
     filled: u32
     clock: u64
     slots: Vec<ExpertLruSlot>
+    lookup: Vec<u32>
+    n_layers: u32
+    experts_per_layer: u32
     hits: u64
     misses: u64
     evictions: u64
@@ -105,7 +108,6 @@ priv enum WeightsError {
 }
 
 priv const BUDGET_MARGIN: u64 = 268435456
-priv const CACHE_MAX_BYTES: u64 = 2147483648
 priv const CACHE_STATE_HEADROOM: u64 = 1073741824
 priv const GGML_F32: u32 = 0
 priv const GGML_Q5_1: u32 = 7
@@ -917,6 +919,9 @@ priv fn empty_cache_index() -> ExpertCacheIndex {
         filled: 0,
         clock: 0,
         slots: [],
+        lookup: [],
+        n_layers: 0,
+        experts_per_layer: 0,
         hits: 0,
         misses: 0,
         evictions: 0,
@@ -933,10 +938,29 @@ priv fn make_cache_index(capacity: u32) -> ExpertCacheIndex {
         filled: 0,
         clock: 0,
         slots: move slots,
+        lookup: [],
+        n_layers: 0,
+        experts_per_layer: 0,
         hits: 0,
         misses: 0,
         evictions: 0,
     }
+}
+
+priv fn make_indexed_cache_index(capacity: u32, n_layers: u32, experts_per_layer: u32) -> ExpertCacheIndex {
+    let index = make_cache_index(capacity)
+    if n_layers == 0 || experts_per_layer == 0 {
+        return index
+    }
+    let lookup: Vec<u32> = []
+    let n = n_layers.to_u64() * experts_per_layer.to_u64()
+    for _ in 0..n {
+        lookup.push(0)
+    }
+    index.lookup = move lookup
+    index.n_layers = n_layers
+    index.experts_per_layer = experts_per_layer
+    index
 }
 
 priv fn empty_expert_cache(gate_slot_bytes: u64, up_slot_bytes: u64, down_slot_bytes: u64, slot_total_bytes: u64) -> ExpertCache {
@@ -1016,7 +1040,37 @@ priv fn cache_reserved_bytes() -> u64 {
     BUDGET_MARGIN + CACHE_STATE_HEADROOM
 }
 
-priv fn cache_find_slot(index: ExpertCacheIndex, layer: u32, expert_id: u32) -> Option<u32> {
+priv fn model_total_experts(weights: Qwen4Weights) -> u64 fails { WeightsError } {
+    let total: u64 = 0
+    for i in 0..weights.layers.len() {
+        total = checked_add(total, weights.layers[i].gate_exps.meta.dims[2], "cache")?
+    }
+    total
+}
+
+priv fn expert_cache_cap_bytes(total_experts: u64, slot_total_bytes: u64) -> u64 fails { WeightsError } {
+    checked_mul(total_experts, slot_total_bytes, "cache")?
+}
+
+priv fn model_expert_cache_cap_bytes(weights: Qwen4Weights) -> u64 fails { WeightsError } {
+    expert_cache_cap_bytes(model_total_experts(weights)?, weights.cache.slot_total_bytes)?
+}
+
+priv fn cache_lookup_key(index: ExpertCacheIndex, layer: u32, expert_id: u32) -> Option<u64> {
+    if index.lookup.len() == 0 || index.n_layers == 0 || index.experts_per_layer == 0 {
+        return .None
+    }
+    if layer >= index.n_layers || expert_id >= index.experts_per_layer {
+        return .None
+    }
+    let key = layer.to_u64() * index.experts_per_layer.to_u64() + expert_id.to_u64()
+    if key >= index.lookup.len() {
+        return .None
+    }
+    .Some(key)
+}
+
+priv fn cache_find_slot_scan(index: ExpertCacheIndex, layer: u32, expert_id: u32) -> Option<u32> {
     for i in 0..index.slots.len() {
         let slot = index.slots[i]
         if slot.occupied && slot.layer == layer && slot.expert_id == expert_id {
@@ -1024,6 +1078,39 @@ priv fn cache_find_slot(index: ExpertCacheIndex, layer: u32, expert_id: u32) -> 
         }
     }
     .None
+}
+
+priv fn cache_find_slot(index: ExpertCacheIndex, layer: u32, expert_id: u32) -> Option<u32> {
+    let .Some(key) = cache_lookup_key(index, layer, expert_id) else {
+        return cache_find_slot_scan(index, layer, expert_id)
+    }
+    let stored = index.lookup[key]
+    if stored == 0 {
+        return .None
+    }
+    let slot = stored - 1
+    if slot.to_u64() >= index.slots.len() {
+        return .None
+    }
+    let entry = index.slots[slot.to_u64()]
+    if entry.occupied && entry.layer == layer && entry.expert_id == expert_id {
+        return .Some(slot)
+    }
+    .None
+}
+
+priv fn cache_lookup_clear(mut index: ExpertCacheIndex, layer: u32, expert_id: u32) {
+    let .Some(key) = cache_lookup_key(index, layer, expert_id) else {
+        return
+    }
+    index.lookup[key] = 0
+}
+
+priv fn cache_lookup_store(mut index: ExpertCacheIndex, layer: u32, expert_id: u32, slot: u32) {
+    let .Some(key) = cache_lookup_key(index, layer, expert_id) else {
+        return
+    }
+    index.lookup[key] = slot + 1
 }
 
 priv fn cache_touch(mut index: ExpertCacheIndex, slot: u32) {
@@ -1081,9 +1168,14 @@ priv fn cache_access(mut index: ExpertCacheIndex, layer: u32, expert_id: u32) ->
             index.evictions = index.evictions + 1
             assigned = cache_lru_slot(index)
         }
+        let prev = index.slots[assigned.to_u64()]
+        if prev.occupied {
+            cache_lookup_clear(mut index, prev.layer, prev.expert_id)
+        }
         index.slots[assigned.to_u64()].occupied = true
         index.slots[assigned.to_u64()].layer = layer
         index.slots[assigned.to_u64()].expert_id = expert_id
+        cache_lookup_store(mut index, layer, expert_id, assigned)
         cache_touch(mut index, assigned)
         return ExpertCacheAccess { slot: assigned, hit: false }
     }
@@ -1273,7 +1365,8 @@ priv fn load_qwen4_weights(session: Session, path: str, cfg: Qwen4ExpConfig) -> 
     let after = mem_info(session) catch {
         e => fail map_cuda(e)
     }
-    let slots = expert_cache_slots(after.free_bytes, cache_reserved_bytes(), weights.cache.slot_total_bytes, CACHE_MAX_BYTES)
+    let cap_bytes = model_expert_cache_cap_bytes(weights)?
+    let slots = expert_cache_slots(after.free_bytes, cache_reserved_bytes(), weights.cache.slot_total_bytes, cap_bytes)
     if slots > 0 {
         let cache_bytes = cache_slot_bytes(slots, weights.cache.slot_total_bytes)?
         let cache_ptr = mem_alloc(session, cache_bytes) catch {
@@ -1282,7 +1375,12 @@ priv fn load_qwen4_weights(session: Session, path: str, cfg: Qwen4ExpConfig) -> 
         weights.cache.dptr = cache_ptr
         weights.cache.bytes = cache_bytes
         weights.cache.capacity = slots
-        weights.cache.index = make_cache_index(slots)
+        let n_layers = if weights.layers.len() > 4294967295 {
+            0
+        } else {
+            weights.layers.len().to_u32()
+        }
+        weights.cache.index = make_indexed_cache_index(slots, n_layers, weights.expert_count)
         weights.cache.host = zero_bytes(weights.cache.slot_total_bytes)
         memset_zero(session, cache_ptr, cache_bytes) catch {
             e => fail map_cuda(e)
