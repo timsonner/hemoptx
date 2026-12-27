@@ -2281,8 +2281,7 @@ priv fn serve_loop_live(listener: HttpListener, host: ChatHost, mut seq: u64, se
     }
 }
 
-priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.mem.Arena, Dyn, std.Unsafe, Driver } {
-    ignore_http_sigpipe()
+priv fn run_serve_with_signals(cli: ServeConfig, watcher: std.sys.SignalWatcher) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.mem.Arena, Dyn, std.Unsafe, Driver } {
     let cfg = try {
         match read_model_config(cli.model_path)? {
             .Qwen4Exp { config } => config,
@@ -2499,19 +2498,6 @@ priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         index: index,
     }
     let seq: u64 = 0
-    let watcher = try {
-        open_http_signals()?
-    } catch {
-        std.sys.IoError { kind: _, path: _ } => {
-            close_http_listener(move listener)
-            std.sys.Fs.close_quiet(move fd)
-            free_qwen4_state(session, mut state)
-            free_qwen4_weights(session, mut weights)
-            unload_forward(session, k.module)
-            let _ = say("failed to watch shutdown signals\n")
-            return 1
-        },
-    }
     let stop = new_http_shutdown()
     let running = true
     let failed = false
@@ -2523,7 +2509,6 @@ priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
             }
         }
     }
-    close_http_signals(move watcher)
     close_http_listener(move listener)
     std.sys.Fs.close_quiet(move fd)
     free_qwen4_state(session, mut state)
@@ -2534,6 +2519,21 @@ priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     } else {
         0
     }
+}
+
+priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+    ignore_http_sigpipe()
+    let watcher = try {
+        open_http_signals()?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            let _ = say("failed to watch shutdown signals\n")
+            return 1
+        },
+    }
+    let code = run_serve_with_signals(cli, watcher)
+    close_http_signals(move watcher)
+    code
 }
 
 priv fn cmd_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.mem.Arena, Dyn, std.Unsafe, Driver } {

@@ -1425,6 +1425,100 @@ test "injected SIGTERM wakes idle accept and releases the listen socket" {
     }
 }
 
+test "opening shutdown watcher before work consumes SIGTERM and SIGINT with exit 0" {
+    provide { std.os.Libc, std.sys.Signals.Test } {
+        let watcher = try {
+            open_http_signals()?
+        } catch {
+            e => fail e,
+        }
+        let limits = default_http_limits()
+        limits.read_timeout_ms = 2000
+        limits.write_timeout_ms = 2000
+        let listener = bind_http_listener_with("127.0.0.1", 0, limits) catch {
+            e => {
+                close_http_signals(move watcher)
+                fail e
+            },
+        }
+        let stop = new_http_shutdown()
+        std.sys.Signals.Test.inject(.Term)
+        let got_term = try {
+            accept_until_http_shutdown(listener, stop, watcher)?
+        } catch {
+            e => {
+                close_http_signals(move watcher)
+                close_http_listener(move listener)
+                fail e
+            },
+        }
+        match got_term {
+            .None => {},
+            .Some(conn) => {
+                close_http_conn(move conn)
+                close_http_signals(move watcher)
+                close_http_listener(move listener)
+                assert false
+            },
+        }
+        assert http_shutdown_requested(stop)
+        let term_code: u8 = if http_shutdown_requested(stop) {
+            0
+        } else {
+            1
+        }
+        assert term_code == 0
+        close_http_listener(move listener)
+        close_http_signals(move watcher)
+        let watcher_int = try {
+            open_http_signals()?
+        } catch {
+            e => fail e,
+        }
+        let listener_int = bind_http_listener_with("127.0.0.1", 0, limits) catch {
+            e => {
+                close_http_signals(move watcher_int)
+                fail e
+            },
+        }
+        let stop_int = new_http_shutdown()
+        std.sys.Signals.Test.inject(.Int)
+        let got_int = try {
+            accept_until_http_shutdown(listener_int, stop_int, watcher_int)?
+        } catch {
+            e => {
+                close_http_signals(move watcher_int)
+                close_http_listener(move listener_int)
+                fail e
+            },
+        }
+        match got_int {
+            .None => {},
+            .Some(conn) => {
+                close_http_conn(move conn)
+                close_http_signals(move watcher_int)
+                close_http_listener(move listener_int)
+                assert false
+            },
+        }
+        assert http_shutdown_requested(stop_int)
+        let int_code: u8 = if http_shutdown_requested(stop_int) {
+            0
+        } else {
+            1
+        }
+        assert int_code == 0
+        close_http_listener(move listener_int)
+        close_http_signals(move watcher_int)
+        let watcher_again = try {
+            open_http_signals()?
+        } catch {
+            e => fail e,
+        }
+        close_http_signals(move watcher_again)
+    }
+}
+
 test "SIGPIPE ignored write to a closed peer returns error without exiting" {
     provide { std.os.Libc, std.sys.Host } {
         ignore_http_sigpipe()
