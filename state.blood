@@ -5,7 +5,7 @@ priv const STATE_BUDGET_MARGIN: u64 = 268435456
 priv const GDN_CONV_KERNEL_SUPPORTED: u32 = 4
 priv const MAX_N_SEQS: u32 = 1024
 priv const MAX_VOCAB_SIZE: u32 = 16777216
-priv const SCRATCH_COUNT: u64 = 59
+priv const SCRATCH_COUNT: u64 = 60
 priv const F32_BYTES: u64 = 4
 priv const F16_BYTES: u64 = 2
 priv const I32_BYTES: u64 = 4
@@ -99,6 +99,7 @@ priv enum ScratchId {
     PleConvIn
     PleConvOut
     Q8Scratch
+    Q8Act
     HeadNorm
     Logits
 }
@@ -218,6 +219,29 @@ priv fn max_u32(a: u32, b: u32) -> u32 {
     }
 }
 
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn align_up_u64(x: u64, align: u64) -> u64 fails { StateError } {
+    if align == 0 {
+        fail .BadConfig { what: "align" }
+    }
+    let rem = x % align
+    if rem == 0 {
+        return x
+    }
+    state_checked_add(x, align - rem)?
+}
+
+priv fn round_up_q8_cols(cols: u64) -> u64 fails { StateError } {
+    align_up_u64(cols, STATE_Q8_BLOCK)?
+}
+
 priv fn require_nonzero_u32(value: u32, what: str) fails { StateError } {
     if value < 1 {
         fail .ZeroDim { what: what.clone() }
@@ -283,8 +307,9 @@ priv fn scratch_id_index(id: ScratchId) -> u64 {
         .PleConvIn => 54,
         .PleConvOut => 55,
         .Q8Scratch => 56,
-        .HeadNorm => 57,
-        .Logits => 58,
+        .Q8Act => 57,
+        .HeadNorm => 58,
+        .Logits => 59,
     }
 }
 
@@ -324,6 +349,24 @@ priv fn max_expert_ff(cfg: Qwen4ExpConfig) -> u32 {
         m = max_u32(m, v)
     }
     m
+}
+
+priv fn max_matvec_cols(cfg: Qwen4ExpConfig) -> u64 fails { StateError } {
+    let cols = cfg.embedding_length.to_u64()
+    cols = max_u64(cols, state_checked_mul(max_head_count(cfg).to_u64(), cfg.key_length.to_u64())?)
+    cols = max_u64(cols, cfg.ssm_inner_size.to_u64())
+    cols = max_u64(cols, max_expert_ff(cfg).to_u64())
+    cols = max_u64(cols, cfg.expert_shared_feed_forward_length.to_u64())
+    cols = max_u64(cols, cfg.hc_dim.to_u64())
+    cols = max_u64(cols, 8192)
+    round_up_q8_cols(cols)?
+}
+
+priv fn q8_act_scratch_bytes(cfg: Qwen4ExpConfig) -> u64 fails { StateError } {
+    let cols = max_matvec_cols(cfg)?
+    let blocks = cols / STATE_Q8_BLOCK
+    let raw = state_checked_mul(blocks, Q8_1_BYTES)?
+    align_up_u64(raw, 16)?
 }
 
 priv fn validate_state_params(cfg: Qwen4ExpConfig, params: StateParams) fails { StateError } {
@@ -763,6 +806,9 @@ priv fn plan_qwen4_state(cfg: Qwen4ExpConfig, params: StateParams) -> StatePlan 
     sc = added.1
     let q8_blocks = hc_dim / STATE_Q8_BLOCK
     added = push_scratch(move scratch, sc, state_checked_mul(tt, state_checked_mul(q8_blocks, Q8_1_BYTES)?)?)?
+    scratch = move added.0
+    sc = added.1
+    added = push_scratch(move scratch, sc, q8_act_scratch_bytes(cfg)?)?
     scratch = move added.0
     sc = added.1
     added = push_scratch(move scratch, sc, f32_bytes(state_checked_mul(params.n_logit_rows.to_u64(), n_embd)?)?)?
