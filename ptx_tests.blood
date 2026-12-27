@@ -37,6 +37,7 @@ test "emitted PTX golden header and entries" {
     assert KERNEL_Q4K_F32_MATVEC == "q4k_f32_matvec"
     assert KERNEL_Q8_1_DEQUANT == "q8_1_dequant"
     assert KERNEL_Q8_1_QUANTIZE == "q8_1_quantize"
+    assert KERNEL_SWIGLU_Q8_1 == "swiglu_q8_1"
     assert KERNEL_Q4K_Q8_1_DP4A_MATVEC == "q4k_q8_1_dp4a_matvec"
     assert KERNEL_Q4K_Q8_1_DP4A_VEC4_MATVEC == "q4k_q8_1_dp4a_vec4_matvec"
     assert KERNEL_RMS_NORM_F32 == "rms_norm_f32"
@@ -129,7 +130,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 41
+    assert opens == 42
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -145,6 +146,32 @@ test "emitted q8_1_quantize PTX is warp-per-block" {
     assert ptx.contains("cvt.rni.s32.f32")
     assert ptx.contains("abs.f32")
     assert ptx.contains("QNT_SCALE:")
+    assert !ptx_has_comment_line(ptx)
+    assert !ptx.contains("//")
+    assert !ptx_has_mixed_add_u64(ptx)
+}
+
+test "emitted swiglu_q8_1 PTX fuses silu times up with q8_1 quantize" {
+    let ptx = emit_module()
+    assert KERNEL_SWIGLU_Q8_1 == "swiglu_q8_1"
+    assert ptx.contains(".visible .entry swiglu_q8_1")
+    assert ptx.contains(".param .u64 p_gate,")
+    assert ptx.contains(".param .u64 p_up,")
+    assert ptx.contains(".param .u64 p_q,")
+    assert ptx.contains(".param .u32 p_blocks")
+    assert ptx.contains("neg.f32 %f11, %f9;")
+    assert ptx.contains("mul.f32 %f11, %f11, 0f3FB8AA3B;")
+    assert ptx.contains("ex2.approx.f32 %f11, %f11;")
+    assert ptx.contains("div.rn.f32 %f12, %f9, %f12;")
+    assert ptx.contains("mul.rn.f32 %f0, %f12, %f10;")
+    assert ptx.contains("shfl.sync.bfly.b32")
+    assert ptx.contains("0xffffffff")
+    assert ptx.contains("cvt.rni.s32.f32")
+    assert ptx.contains("st.global.s8")
+    assert ptx.contains("cvt.rn.f16.f32")
+    assert ptx.contains("SQ1_SCALE:")
+    assert ptx.contains("SQ1_QUANT:")
+    assert ptx.contains("SQ1_DONE:")
     assert !ptx_has_comment_line(ptx)
     assert !ptx.contains("//")
     assert !ptx_has_mixed_add_u64(ptx)
