@@ -26,6 +26,11 @@ extern service Driver {
     @indirect fn cu_memset_d8(fp: u64, dst: u64, uc: u8, n: u64) -> i32
     @indirect fn cu_mem_get_info(fp: u64, free_bytes: u64, total_bytes: u64) -> i32
     @indirect fn cu_launch_kernel(fp: u64, f: u64, grid_x: u32, grid_y: u32, grid_z: u32, block_x: u32, block_y: u32, block_z: u32, shared_mem: u32, stream: u64, kernel_params: u64, extra: u64) -> i32
+    @indirect fn cu_mem_alloc_host(fp: u64, pptr: u64, bytesize: u64) -> i32
+    @indirect fn cu_mem_free_host(fp: u64, p: u64) -> i32
+    @indirect fn host_memcpy_from_slice(fp: u64, dst: u64, @ptr src: [u8], n: u64) -> u64
+    @indirect fn host_memcpy_to_slice(fp: u64, @ptr mut dst: [u8], src: u64, n: u64) -> u64
+    @indirect fn host_memcpy_raw(fp: u64, dst: u64, src: u64, n: u64) -> u64
 }
 
 @derive(Copy, Eq, Show)
@@ -48,6 +53,7 @@ pub struct Session {
     pub ctx: u64
     pub device: i32
     api: Api
+    host: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -79,6 +85,8 @@ priv struct Api {
     cu_memset_d8: u64
     cu_mem_get_info: u64
     cu_launch_kernel: u64
+    cu_mem_alloc_host: u64
+    cu_mem_free_host: u64
 }
 
 pub fn Probe.message(p: Probe) -> str {
@@ -160,6 +168,10 @@ priv fn must_sym(lib: u64, name: str) -> u64 needs { std.mem.Arena, Dyn } fails 
     addr
 }
 
+priv fn optional_sym(lib: u64, name: str) -> u64 needs { std.mem.Arena, Dyn } fails { CudaError } {
+    Dyn.dlsym(lib, cstr(name)?)
+}
+
 priv fn load_api(lib: u64) -> Api needs { std.mem.Arena, Dyn } fails { CudaError } {
     Api {
         cu_init: must_sym(lib, "cuInit")?,
@@ -179,6 +191,8 @@ priv fn load_api(lib: u64) -> Api needs { std.mem.Arena, Dyn } fails { CudaError
         cu_memset_d8: must_sym(lib, "cuMemsetD8_v2")?,
         cu_mem_get_info: must_sym(lib, "cuMemGetInfo_v2")?,
         cu_launch_kernel: must_sym(lib, "cuLaunchKernel")?,
+        cu_mem_alloc_host: optional_sym(lib, "cuMemAllocHost_v2")?,
+        cu_mem_free_host: optional_sym(lib, "cuMemFreeHost")?,
     }
 }
 
@@ -201,6 +215,8 @@ priv fn empty_api() -> Api {
         cu_memset_d8: 0,
         cu_mem_get_info: 0,
         cu_launch_kernel: 0,
+        cu_mem_alloc_host: 0,
+        cu_mem_free_host: 0,
     }
 }
 
@@ -267,10 +283,156 @@ priv fn malloc_bytes(n: u64) -> u64 needs { Dyn } fails { CudaError } {
     p
 }
 
-priv fn write_c_bytes(dst: u64, src: [u8]) needs { std.Unsafe } {
-    let bytes = std.ffi.MutPtr.from_raw<u8>(dst)
-    for i in 0..src.len() {
-        bytes.write_at(i, src[i])
+priv fn memcpy_addr() -> u64 needs { Dyn } {
+    Dyn.dlsym(0, std.ffi.cstr_static("memcpy"))
+}
+
+priv fn host_fake(fp: u64) -> bool {
+    fp == 1
+}
+
+priv fn copy_raw(dst: u64, src: u64, n: u64) needs { Dyn, Driver } {
+    if n == 0 {
+        return
+    }
+    let fp = memcpy_addr()
+    if fp == 0 {
+        return
+    }
+    let _ = Driver.host_memcpy_raw(fp, dst, src, n)
+}
+
+priv fn write_c_bytes(dst: u64, src: [u8]) needs { Dyn, Driver } {
+    if src.len() == 0 {
+        return
+    }
+    let fp = memcpy_addr()
+    if fp == 0 {
+        return
+    }
+    let _ = Driver.host_memcpy_from_slice(fp, dst, src, src.len())
+}
+
+priv fn read_c_bytes(dst_len: u64, src: u64) -> Vec<u8> needs { Dyn, Driver } {
+    let out: Vec<u8> = []
+    if dst_len == 0 {
+        return out
+    }
+    let fp = memcpy_addr()
+    if fp == 0 {
+        return out
+    }
+    let _ = Vec.write_zeroed_u8(mut out, dst_len, |mut buf| {
+        let _ = Driver.host_memcpy_to_slice(fp, mut buf, src, dst_len)
+        dst_len
+    })
+    out
+}
+
+priv fn staging_word(host: u64, off: u64) -> u64 needs { std.Unsafe } {
+    read_u64(host + off)
+}
+
+priv fn set_staging_word(host: u64, off: u64, v: u64) needs { std.Unsafe } {
+    write_u64(host + off, v)
+}
+
+priv fn free_staging_ptr(api: Api, ptr: u64, pinned: u64) needs { Dyn, Driver } {
+    if ptr == 0 {
+        return
+    }
+    if pinned != 0 && api.cu_mem_free_host != 0 {
+        if host_fake(api.cu_mem_free_host) {
+            Dyn.free(ptr)
+        } else {
+            let _ = Driver.cu_mem_free_host(api.cu_mem_free_host, ptr)
+        }
+    } else {
+        Dyn.free(ptr)
+    }
+}
+
+priv fn free_session_host(s: Session) needs { Dyn, std.Unsafe, Driver } {
+    if s.host == 0 {
+        return
+    }
+    let ptr = staging_word(s.host, 0)
+    let pinned = staging_word(s.host, 16)
+    free_staging_ptr(s.api, ptr, pinned)
+    Dyn.free(s.host)
+}
+
+priv fn alloc_staging_block() -> u64 needs { Dyn, std.Unsafe } fails { CudaError } {
+    let host = malloc_bytes(24)?
+    set_staging_word(host, 0, 0)
+    set_staging_word(host, 8, 0)
+    set_staging_word(host, 16, 0)
+    host
+}
+
+priv fn alloc_pinned_or_malloc(api: Api, n: u64, pinned_out: u64) -> u64 needs { Dyn, std.Unsafe, Driver } fails { CudaError } {
+    write_u64(pinned_out, 0)
+    if api.cu_mem_alloc_host != 0 {
+        let slot = slot_u64()?
+        if host_fake(api.cu_mem_alloc_host) {
+            let p = Dyn.malloc(n)
+            write_u64(slot, p)
+            free_ptr(slot)
+            if p != 0 {
+                write_u64(pinned_out, 1)
+                return p
+            }
+        } else {
+            let code = Driver.cu_mem_alloc_host(api.cu_mem_alloc_host, slot, n)
+            let p = read_u64(slot)
+            free_ptr(slot)
+            if code == 0 && p != 0 {
+                write_u64(pinned_out, 1)
+                return p
+            }
+        }
+    }
+    malloc_bytes(n)?
+}
+
+priv fn ensure_host_staging(s: Session, n: u64) -> u64 needs { Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if n == 0 {
+        return 0
+    }
+    if s.host == 0 {
+        return malloc_bytes(n)?
+    }
+    let ptr = staging_word(s.host, 0)
+    let cap = staging_word(s.host, 8)
+    if ptr != 0 && cap >= n {
+        return ptr
+    }
+    let pinned = staging_word(s.host, 16)
+    free_staging_ptr(s.api, ptr, pinned)
+    set_staging_word(s.host, 0, 0)
+    set_staging_word(s.host, 8, 0)
+    set_staging_word(s.host, 16, 0)
+    let pinned_slot = slot_u64()?
+    let grown = try {
+        alloc_pinned_or_malloc(s.api, n, pinned_slot)?
+    } catch {
+        e => {
+            free_ptr(pinned_slot)
+            rethrow(e)?
+            0
+        }
+    }
+    let pinned = read_u64(pinned_slot)
+    free_ptr(pinned_slot)
+    set_staging_word(s.host, 0, grown)
+    set_staging_word(s.host, 8, n)
+    set_staging_word(s.host, 16, pinned)
+    grown
+}
+
+priv fn release_temp_staging(s: Session, host: u64) needs { Dyn } {
+    if s.host == 0 && host != 0 {
+        Dyn.free(host)
     }
 }
 
@@ -309,7 +471,17 @@ priv fn open_session_on(lib: u64) -> Session needs { std.mem.Arena, Dyn, std.Uns
         let ctx_ready = try {
             check(Driver.cu_ctx_create(api.cu_ctx_create, ctx_slot, 0, dev))?
             let ctx = read_u64(ctx_slot)
-            Session { lib, ctx, device: dev, api }
+            let host_ready = try {
+                let host = alloc_staging_block()?
+                Session { lib, ctx, device: dev, api, host }
+            } catch {
+                e => {
+                    let _ = Driver.cu_ctx_destroy(api.cu_ctx_destroy, ctx)
+                    rethrow(e)?
+                    Session { lib: 0, ctx: 0, device: 0, api: empty_api() }
+                }
+            }
+            host_ready
         } catch {
             e => {
                 free_ptr(ctx_slot)
@@ -347,9 +519,12 @@ pub fn open_session() -> Session needs { std.mem.Arena, Dyn, std.Unsafe, Driver 
 }
 
 pub fn close_session(s: Session) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    free_session_host(s)
     let closed = try {
         let api = session_api(s)?
-        check(Driver.cu_ctx_destroy(api.cu_ctx_destroy, s.ctx))?
+        if !host_fake(api.cu_ctx_destroy) {
+            check(Driver.cu_ctx_destroy(api.cu_ctx_destroy, s.ctx))?
+        }
         true
     } catch {
         e => {
@@ -457,42 +632,51 @@ pub fn mem_free(s: Session, dptr: u64) needs { std.mem.Arena, Dyn, std.Unsafe, D
 }
 
 pub fn memcpy_htod(s: Session, dst: u64, src: [u8]) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if src.len() == 0 {
+        return
+    }
     let api = session_api(s)?
-    let host = malloc_bytes(src.len())?
+    let host = ensure_host_staging(s, src.len())?
     write_c_bytes(host, src)
     let copied = try {
-        check(Driver.cu_memcpy_htod(api.cu_memcpy_htod, dst, host, src.len()))?
+        if host_fake(api.cu_memcpy_htod) {
+            copy_raw(dst, host, src.len())
+        } else {
+            check(Driver.cu_memcpy_htod(api.cu_memcpy_htod, dst, host, src.len()))?
+        }
         true
     } catch {
         e => {
-            free_ptr(host)
+            release_temp_staging(s, host)
             rethrow(e)?
             false
         }
     }
-    free_ptr(host)
+    release_temp_staging(s, host)
     let _ = copied
 }
 
 pub fn memcpy_dtoh(s: Session, dst_len: u64, src: u64) -> Vec<u8> needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if dst_len == 0 {
+        return []
+    }
     let api = session_api(s)?
-    let host = malloc_bytes(dst_len)?
+    let host = ensure_host_staging(s, dst_len)?
     let copied = try {
-        check(Driver.cu_memcpy_dtoh(api.cu_memcpy_dtoh, host, src, dst_len))?
-        let bytes = std.ffi.MutPtr.from_raw<u8>(host)
-        let out: Vec<u8> = []
-        for i in 0..dst_len {
-            out.push(bytes.read_at(i))
+        if host_fake(api.cu_memcpy_dtoh) {
+            copy_raw(host, src, dst_len)
+        } else {
+            check(Driver.cu_memcpy_dtoh(api.cu_memcpy_dtoh, host, src, dst_len))?
         }
-        out
+        read_c_bytes(dst_len, host)
     } catch {
         e => {
-            free_ptr(host)
+            release_temp_staging(s, host)
             rethrow(e)?
             []
         }
     }
-    free_ptr(host)
+    release_temp_staging(s, host)
     copied
 }
 

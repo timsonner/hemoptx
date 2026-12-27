@@ -260,3 +260,161 @@ test "cuda.blood resolves the driver Api only in probe and open_session_on" {
         assert src.count("session_api(s)?") == 51
     }
 }
+
+priv fn patterned_bytes(n: u64) -> Vec<u8> {
+    Vec.from_fn(n, |i| ((i * 17 + 9) % 251).to_u8())
+}
+
+priv fn fake_api(pinned: bool) -> Api {
+    let api = empty_api()
+    Api {
+        cu_init: 1,
+        cu_device_get: api.cu_device_get,
+        cu_ctx_create: api.cu_ctx_create,
+        cu_ctx_destroy: 1,
+        cu_ctx_synchronize: api.cu_ctx_synchronize,
+        cu_driver_get_version: api.cu_driver_get_version,
+        cu_module_load_data: api.cu_module_load_data,
+        cu_module_get_function: api.cu_module_get_function,
+        cu_module_unload: api.cu_module_unload,
+        cu_mem_alloc: api.cu_mem_alloc,
+        cu_mem_free: api.cu_mem_free,
+        cu_memcpy_htod: 1,
+        cu_memcpy_dtoh: 1,
+        cu_memcpy_dtod: api.cu_memcpy_dtod,
+        cu_memset_d8: api.cu_memset_d8,
+        cu_mem_get_info: api.cu_mem_get_info,
+        cu_launch_kernel: api.cu_launch_kernel,
+        cu_mem_alloc_host: if pinned { 1 } else { 0 },
+        cu_mem_free_host: if pinned { 1 } else { 0 },
+    }
+}
+
+priv fn fake_session(pinned: bool, with_host: bool) -> Session needs { Dyn, std.Unsafe } fails { CudaError } {
+    let host = if with_host { alloc_staging_block()? } else { 0 }
+    Session { lib: 0, ctx: 1, device: 0, api: fake_api(pinned), host }
+}
+
+test "zero byte memcpy_htod and memcpy_dtoh skip allocation and driver copy" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let dummy = Session { lib: 0, ctx: 0, device: 0, api: empty_api() }
+            memcpy_htod(dummy, 0, [])?
+            let empty = memcpy_dtoh(dummy, 0, 0)?
+            assert empty.len() == 0
+            let session = fake_session(true, true)?
+            memcpy_htod(session, 4096, [])?
+            let none = memcpy_dtoh(session, 0, 4096)?
+            assert none.len() == 0
+            assert staging_word(session.host, 0) == 0
+            assert staging_word(session.host, 8) == 0
+            close_session(session)?
+        }
+    }
+}
+
+test "64 KiB memcpy_htod and memcpy_dtoh preserve every byte" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let session = fake_session(true, true)?
+            let n: u64 = 65536
+            let src = patterned_bytes(n)
+            let device = malloc_bytes(n)?
+            memcpy_htod(session, device, src)?
+            let back = memcpy_dtoh(session, n, device)?
+            assert back.len() == n
+            for i in 0..n {
+                assert back[i] == src[i]
+            }
+            Dyn.free(device)
+            close_session(session)?
+        }
+    }
+}
+
+test "pinned staging buffer is reused, grown, and freed on close_session" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let session = fake_session(true, true)?
+            let device = malloc_bytes(131072)?
+            let first = patterned_bytes(65536)
+            memcpy_htod(session, device, first)?
+            let ptr1 = staging_word(session.host, 0)
+            assert ptr1 != 0
+            assert staging_word(session.host, 8) == 65536
+            assert staging_word(session.host, 16) == 1
+            let second = patterned_bytes(32768)
+            memcpy_htod(session, device, second)?
+            assert staging_word(session.host, 0) == ptr1
+            assert staging_word(session.host, 8) == 65536
+            let back = memcpy_dtoh(session, 32768, device)?
+            assert back.len() == 32768
+            assert staging_word(session.host, 0) == ptr1
+            let grown = patterned_bytes(131072)
+            memcpy_htod(session, device, grown)?
+            let ptr2 = staging_word(session.host, 0)
+            assert ptr2 != 0
+            assert ptr2 != ptr1
+            assert staging_word(session.host, 8) == 131072
+            assert staging_word(session.host, 16) == 1
+            memcpy_htod(session, device, grown)?
+            assert staging_word(session.host, 0) == ptr2
+            Dyn.free(device)
+            close_session(session)?
+        }
+    }
+}
+
+test "malloc staging fallback is reused, grown, and freed on close_session" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let session = fake_session(false, true)?
+            let device = malloc_bytes(131072)?
+            let first = patterned_bytes(65536)
+            memcpy_htod(session, device, first)?
+            let ptr1 = staging_word(session.host, 0)
+            assert ptr1 != 0
+            assert staging_word(session.host, 8) == 65536
+            assert staging_word(session.host, 16) == 0
+            let second = patterned_bytes(1024)
+            memcpy_htod(session, device, second)?
+            assert staging_word(session.host, 0) == ptr1
+            let back = memcpy_dtoh(session, 1024, device)?
+            assert back.len() == 1024
+            for i in 0..1024 {
+                assert back[i] == second[i]
+            }
+            let grown = patterned_bytes(131072)
+            memcpy_htod(session, device, grown)?
+            let ptr2 = staging_word(session.host, 0)
+            assert ptr2 != 0
+            assert ptr2 != ptr1
+            assert staging_word(session.host, 8) == 131072
+            assert staging_word(session.host, 16) == 0
+            memcpy_htod(session, device, grown)?
+            assert staging_word(session.host, 0) == ptr2
+            Dyn.free(device)
+            close_session(session)?
+        }
+    }
+}
+
+test "synthetic session without a staging handle copies through a temporary buffer" {
+    provide { std.mem.Arena, Dyn, std.Unsafe } {
+        provide { Driver } {
+            let session = fake_session(false, false)?
+            assert session.host == 0
+            let n: u64 = 4096
+            let src = patterned_bytes(n)
+            let device = malloc_bytes(n)?
+            memcpy_htod(session, device, src)?
+            let back = memcpy_dtoh(session, n, device)?
+            assert back.len() == n
+            for i in 0..n {
+                assert back[i] == src[i]
+            }
+            Dyn.free(device)
+            close_session(session)?
+        }
+    }
+}
