@@ -253,16 +253,6 @@ priv fn slot_i32() -> u64 needs { Dyn, std.Unsafe } fails { CudaError } {
     p
 }
 
-priv fn slot_f32() -> u64 needs { Dyn, std.Unsafe } fails { CudaError } {
-    let p = Dyn.malloc(4)
-    if p == 0 {
-        fail .Alloc
-    }
-    let m = std.ffi.MutPtr.from_raw<f32>(p)
-    m.write(0.0)
-    p
-}
-
 priv fn read_u64(p: u64) -> u64 needs { std.Unsafe } {
     std.ffi.MutPtr.from_raw<u64>(p).read()
 }
@@ -363,11 +353,70 @@ priv fn free_session_host(s: Session) needs { Dyn, std.Unsafe, Driver } {
 }
 
 priv fn alloc_staging_block() -> u64 needs { Dyn, std.Unsafe } fails { CudaError } {
-    let host = malloc_bytes(24)?
+    let host = malloc_bytes(536)?
     set_staging_word(host, 0, 0)
     set_staging_word(host, 8, 0)
     set_staging_word(host, 16, 0)
     host
+}
+
+priv fn launch_scratch_bytes() -> u64 {
+    512
+}
+
+priv fn launch_ptr_bytes() -> u64 {
+    256
+}
+
+priv fn acquire_launch_scratch(s: Session) -> u64 needs { Dyn } fails { CudaError } {
+    if s.host != 0 {
+        return s.host + 24
+    }
+    malloc_bytes(launch_scratch_bytes())?
+}
+
+priv fn release_launch_scratch(s: Session, scratch: u64) needs { Dyn } {
+    if s.host == 0 {
+        free_ptr(scratch)
+    }
+}
+
+priv fn launch_val_slot(scratch: u64, i: u64) -> u64 {
+    scratch + launch_ptr_bytes() + i * 8
+}
+
+priv fn pack_launch_u64(scratch: u64, i: u64, v: u64) needs { std.Unsafe } {
+    let slot = launch_val_slot(scratch, i)
+    write_u64(slot, v)
+    write_u64(scratch + i * 8, slot)
+}
+
+priv fn pack_launch_u32(scratch: u64, i: u64, v: u32) needs { std.Unsafe } {
+    let slot = launch_val_slot(scratch, i)
+    write_u64(slot, 0)
+    std.ffi.MutPtr.from_raw<u32>(slot).write(v)
+    write_u64(scratch + i * 8, slot)
+}
+
+priv fn pack_launch_i32(scratch: u64, i: u64, v: i32) needs { std.Unsafe } {
+    let slot = launch_val_slot(scratch, i)
+    write_u64(slot, 0)
+    std.ffi.MutPtr.from_raw<i32>(slot).write(v)
+    write_u64(scratch + i * 8, slot)
+}
+
+priv fn pack_launch_f32(scratch: u64, i: u64, v: f32) needs { std.Unsafe } {
+    let slot = launch_val_slot(scratch, i)
+    write_u64(slot, 0)
+    std.ffi.MutPtr.from_raw<f32>(slot).write(v)
+    write_u64(scratch + i * 8, slot)
+}
+
+priv fn launch_kernel_code(api: Api, func: u64, grid: u32, block: u32, scratch: u64) -> i32 needs { Driver } {
+    if host_fake(api.cu_launch_kernel) {
+        return 0
+    }
+    Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, scratch, 0)
 }
 
 priv fn alloc_pinned_or_malloc(api: Api, n: u64, pinned_out: u64) -> u64 needs { Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -745,62 +794,30 @@ pub fn sync(s: Session) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails {
     }
 }
 
-priv fn free_launch_slots(p_w: u64, p_x: u64, p_y: u64, p_rows: u64, p_cols: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_w)
-    free_ptr(p_x)
-    free_ptr(p_y)
-    free_ptr(p_rows)
-    free_ptr(p_cols)
-}
-
 pub fn launch_q4k_f32_matvec(s: Session, func: u64, d_w: u64, d_x: u64, d_y: u64, rows: u32, cols: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     let api = session_api(s)?
-    let p_w: u64 = 0
-    let p_x: u64 = 0
-    let p_y: u64 = 0
-    let p_rows: u64 = 0
-    let p_cols: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_w = slot_u64()?
-        p_x = slot_u64()?
-        p_y = slot_u64()?
-        p_rows = slot_i32()?
-        p_cols = slot_i32()?
-        write_u64(p_w, d_w)
-        write_u64(p_x, d_x)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
-        std.ffi.MutPtr.from_raw<u32>(p_cols).write(cols)
-        params = malloc_bytes(40)?
-        write_u64(params, p_w)
-        write_u64(params + 8, p_x)
-        write_u64(params + 16, p_y)
-        write_u64(params + 24, p_rows)
-        write_u64(params + 32, p_cols)
+        pack_launch_u64(scratch, 0, d_w)
+        pack_launch_u64(scratch, 1, d_x)
+        pack_launch_u64(scratch, 2, d_y)
+        pack_launch_u32(scratch, 3, rows)
+        pack_launch_u32(scratch, 4, cols)
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = (rows + warps_per_block - 1) / warps_per_block
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_launch_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_launch_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_quantize_slots(p_x: u64, p_q: u64, p_blocks: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_x)
-    free_ptr(p_q)
-    free_ptr(p_blocks)
 }
 
 pub fn launch_q8_1_quantize(s: Session, func: u64, d_x: u64, d_q8: u64, blocks: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -808,35 +825,25 @@ pub fn launch_q8_1_quantize(s: Session, func: u64, d_x: u64, d_q8: u64, blocks: 
         return
     }
     let api = session_api(s)?
-    let p_x: u64 = 0
-    let p_q: u64 = 0
-    let p_blocks: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_x = slot_u64()?
-        p_q = slot_u64()?
-        p_blocks = slot_i32()?
-        write_u64(p_x, d_x)
-        write_u64(p_q, d_q8)
-        std.ffi.MutPtr.from_raw<u32>(p_blocks).write(blocks)
-        params = malloc_bytes(24)?
-        write_u64(params, p_x)
-        write_u64(params + 8, p_q)
-        write_u64(params + 16, p_blocks)
+        pack_launch_u64(scratch, 0, d_x)
+        pack_launch_u64(scratch, 1, d_q8)
+        pack_launch_u32(scratch, 2, blocks)
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = ((blocks - 1) / warps_per_block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_quantize_slots(p_x, p_q, p_blocks, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_quantize_slots(p_x, p_q, p_blocks, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
 }
 
@@ -845,43 +852,27 @@ pub fn launch_q4k_q8_1_dp4a_matvec(s: Session, func: u64, d_w: u64, d_q8: u64, d
         return
     }
     let api = session_api(s)?
-    let p_w: u64 = 0
-    let p_x: u64 = 0
-    let p_y: u64 = 0
-    let p_rows: u64 = 0
-    let p_cols: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_w = slot_u64()?
-        p_x = slot_u64()?
-        p_y = slot_u64()?
-        p_rows = slot_i32()?
-        p_cols = slot_i32()?
-        write_u64(p_w, d_w)
-        write_u64(p_x, d_q8)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
-        std.ffi.MutPtr.from_raw<u32>(p_cols).write(cols)
-        params = malloc_bytes(40)?
-        write_u64(params, p_w)
-        write_u64(params + 8, p_x)
-        write_u64(params + 16, p_y)
-        write_u64(params + 24, p_rows)
-        write_u64(params + 32, p_cols)
+        pack_launch_u64(scratch, 0, d_w)
+        pack_launch_u64(scratch, 1, d_q8)
+        pack_launch_u64(scratch, 2, d_y)
+        pack_launch_u32(scratch, 3, rows)
+        pack_launch_u32(scratch, 4, cols)
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_launch_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_launch_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
 }
 
@@ -890,54 +881,28 @@ pub fn launch_q4k_q8_1_dp4a_vec4_matvec(s: Session, func: u64, d_w: u64, d_q8: u
         return
     }
     let api = session_api(s)?
-    let p_w: u64 = 0
-    let p_x: u64 = 0
-    let p_y: u64 = 0
-    let p_rows: u64 = 0
-    let p_cols: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_w = slot_u64()?
-        p_x = slot_u64()?
-        p_y = slot_u64()?
-        p_rows = slot_i32()?
-        p_cols = slot_i32()?
-        write_u64(p_w, d_w)
-        write_u64(p_x, d_q8)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
-        std.ffi.MutPtr.from_raw<u32>(p_cols).write(cols)
-        params = malloc_bytes(40)?
-        write_u64(params, p_w)
-        write_u64(params + 8, p_x)
-        write_u64(params + 16, p_y)
-        write_u64(params + 24, p_rows)
-        write_u64(params + 32, p_cols)
+        pack_launch_u64(scratch, 0, d_w)
+        pack_launch_u64(scratch, 1, d_q8)
+        pack_launch_u64(scratch, 2, d_y)
+        pack_launch_u32(scratch, 3, rows)
+        pack_launch_u32(scratch, 4, cols)
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_launch_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_launch_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_rms_norm_slots(p_x: u64, p_w: u64, p_y: u64, p_rows: u64, p_n: u64, p_eps: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_x)
-    free_ptr(p_w)
-    free_ptr(p_y)
-    free_ptr(p_rows)
-    free_ptr(p_n)
-    free_ptr(p_eps)
 }
 
 pub fn launch_rms_norm_f32(s: Session, func: u64, d_x: u64, d_w: u64, d_y: u64, rows: u32, n: u32, eps: f32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -951,59 +916,29 @@ pub fn launch_rms_norm_f32(s: Session, func: u64, d_x: u64, d_w: u64, d_y: u64, 
         return
     }
     let api = session_api(s)?
-    let p_x: u64 = 0
-    let p_w: u64 = 0
-    let p_y: u64 = 0
-    let p_rows: u64 = 0
-    let p_n: u64 = 0
-    let p_eps: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_x = slot_u64()?
-        p_w = slot_u64()?
-        p_y = slot_u64()?
-        p_rows = slot_i32()?
-        p_n = slot_i32()?
-        p_eps = slot_f32()?
-        write_u64(p_x, d_x)
-        write_u64(p_w, d_w)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
-        std.ffi.MutPtr.from_raw<u32>(p_n).write(n)
-        std.ffi.MutPtr.from_raw<f32>(p_eps).write(eps)
-        params = malloc_bytes(48)?
-        write_u64(params, p_x)
-        write_u64(params + 8, p_w)
-        write_u64(params + 16, p_y)
-        write_u64(params + 24, p_rows)
-        write_u64(params + 32, p_n)
-        write_u64(params + 40, p_eps)
+        pack_launch_u64(scratch, 0, d_x)
+        pack_launch_u64(scratch, 1, d_w)
+        pack_launch_u64(scratch, 2, d_y)
+        pack_launch_u32(scratch, 3, rows)
+        pack_launch_u32(scratch, 4, n)
+        pack_launch_f32(scratch, 5, eps)
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_rms_norm_slots(p_x, p_w, p_y, p_rows, p_n, p_eps, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_rms_norm_slots(p_x, p_w, p_y, p_rows, p_n, p_eps, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_rms_norm_bcast_slots(p_x: u64, p_w: u64, p_y: u64, p_rows: u64, p_n: u64, p_w_rows: u64, p_eps: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_x)
-    free_ptr(p_w)
-    free_ptr(p_y)
-    free_ptr(p_rows)
-    free_ptr(p_n)
-    free_ptr(p_w_rows)
-    free_ptr(p_eps)
 }
 
 pub fn launch_rms_norm_bcast_f32(s: Session, func: u64, d_x: u64, d_w: u64, d_y: u64, rows: u32, n: u32, w_rows: u32, eps: f32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -1037,61 +972,30 @@ pub fn launch_rms_norm_bcast_f32(s: Session, func: u64, d_x: u64, d_w: u64, d_y:
         return
     }
     let api = session_api(s)?
-    let p_x: u64 = 0
-    let p_w: u64 = 0
-    let p_y: u64 = 0
-    let p_rows: u64 = 0
-    let p_n: u64 = 0
-    let p_w_rows: u64 = 0
-    let p_eps: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_x = slot_u64()?
-        p_w = slot_u64()?
-        p_y = slot_u64()?
-        p_rows = slot_i32()?
-        p_n = slot_i32()?
-        p_w_rows = slot_i32()?
-        p_eps = slot_f32()?
-        write_u64(p_x, d_x)
-        write_u64(p_w, d_w)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
-        std.ffi.MutPtr.from_raw<u32>(p_n).write(n)
-        std.ffi.MutPtr.from_raw<u32>(p_w_rows).write(w_rows)
-        std.ffi.MutPtr.from_raw<f32>(p_eps).write(eps)
-        params = malloc_bytes(56)?
-        write_u64(params, p_x)
-        write_u64(params + 8, p_w)
-        write_u64(params + 16, p_y)
-        write_u64(params + 24, p_rows)
-        write_u64(params + 32, p_n)
-        write_u64(params + 40, p_w_rows)
-        write_u64(params + 48, p_eps)
+        pack_launch_u64(scratch, 0, d_x)
+        pack_launch_u64(scratch, 1, d_w)
+        pack_launch_u64(scratch, 2, d_y)
+        pack_launch_u32(scratch, 3, rows)
+        pack_launch_u32(scratch, 4, n)
+        pack_launch_u32(scratch, 5, w_rows)
+        pack_launch_f32(scratch, 6, eps)
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_rms_norm_bcast_slots(p_x, p_w, p_y, p_rows, p_n, p_w_rows, p_eps, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_rms_norm_bcast_slots(p_x, p_w, p_y, p_rows, p_n, p_w_rows, p_eps, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_bf16_matvec_slots(p_w: u64, p_x: u64, p_y: u64, p_rows: u64, p_cols: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_w)
-    free_ptr(p_x)
-    free_ptr(p_y)
-    free_ptr(p_rows)
-    free_ptr(p_cols)
 }
 
 pub fn launch_bf16_f32_matvec(s: Session, func: u64, d_w: u64, d_x: u64, d_y: u64, rows: u32, cols: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -1108,51 +1012,28 @@ pub fn launch_bf16_f32_matvec(s: Session, func: u64, d_w: u64, d_x: u64, d_y: u6
         return
     }
     let api = session_api(s)?
-    let p_w: u64 = 0
-    let p_x: u64 = 0
-    let p_y: u64 = 0
-    let p_rows: u64 = 0
-    let p_cols: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_w = slot_u64()?
-        p_x = slot_u64()?
-        p_y = slot_u64()?
-        p_rows = slot_i32()?
-        p_cols = slot_i32()?
-        write_u64(p_w, d_w)
-        write_u64(p_x, d_x)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
-        std.ffi.MutPtr.from_raw<u32>(p_cols).write(cols)
-        params = malloc_bytes(40)?
-        write_u64(params, p_w)
-        write_u64(params + 8, p_x)
-        write_u64(params + 16, p_y)
-        write_u64(params + 24, p_rows)
-        write_u64(params + 32, p_cols)
+        pack_launch_u64(scratch, 0, d_w)
+        pack_launch_u64(scratch, 1, d_x)
+        pack_launch_u64(scratch, 2, d_y)
+        pack_launch_u32(scratch, 3, rows)
+        pack_launch_u32(scratch, 4, cols)
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_bf16_matvec_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_bf16_matvec_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_silu_slots(p_x: u64, p_y: u64, p_n: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_x)
-    free_ptr(p_y)
-    free_ptr(p_n)
 }
 
 pub fn launch_silu_f32(s: Session, func: u64, d_x: u64, d_y: u64, n: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -1160,42 +1041,25 @@ pub fn launch_silu_f32(s: Session, func: u64, d_x: u64, d_y: u64, n: u32) needs 
         return
     }
     let api = session_api(s)?
-    let p_x: u64 = 0
-    let p_y: u64 = 0
-    let p_n: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_x = slot_u64()?
-        p_y = slot_u64()?
-        p_n = slot_i32()?
-        write_u64(p_x, d_x)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_n).write(n)
-        params = malloc_bytes(24)?
-        write_u64(params, p_x)
-        write_u64(params + 8, p_y)
-        write_u64(params + 16, p_n)
+        pack_launch_u64(scratch, 0, d_x)
+        pack_launch_u64(scratch, 1, d_y)
+        pack_launch_u32(scratch, 2, n)
         let block: u32 = 256
         let grid = ((n - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_silu_slots(p_x, p_y, p_n, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_silu_slots(p_x, p_y, p_n, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_sigmoid_slots(p_x: u64, p_y: u64, p_n: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_x)
-    free_ptr(p_y)
-    free_ptr(p_n)
 }
 
 pub fn launch_sigmoid_f32(s: Session, func: u64, d_x: u64, d_y: u64, n: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -1203,44 +1067,25 @@ pub fn launch_sigmoid_f32(s: Session, func: u64, d_x: u64, d_y: u64, n: u32) nee
         return
     }
     let api = session_api(s)?
-    let p_x: u64 = 0
-    let p_y: u64 = 0
-    let p_n: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_x = slot_u64()?
-        p_y = slot_u64()?
-        p_n = slot_i32()?
-        write_u64(p_x, d_x)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_n).write(n)
-        params = malloc_bytes(24)?
-        write_u64(params, p_x)
-        write_u64(params + 8, p_y)
-        write_u64(params + 16, p_n)
+        pack_launch_u64(scratch, 0, d_x)
+        pack_launch_u64(scratch, 1, d_y)
+        pack_launch_u32(scratch, 2, n)
         let block: u32 = 256
         let grid = ((n - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_sigmoid_slots(p_x, p_y, p_n, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_sigmoid_slots(p_x, p_y, p_n, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_hc_mix_slots(p_xn: u64, p_sig: u64, p_mixed: u64, p_n: u64, p_n_embd: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_xn)
-    free_ptr(p_sig)
-    free_ptr(p_mixed)
-    free_ptr(p_n)
-    free_ptr(p_n_embd)
 }
 
 pub fn launch_hc_mix_f32(s: Session, func: u64, d_xn: u64, d_sig: u64, d_mixed: u64, n: u32, n_embd: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -1254,53 +1099,27 @@ pub fn launch_hc_mix_f32(s: Session, func: u64, d_xn: u64, d_sig: u64, d_mixed: 
         return
     }
     let api = session_api(s)?
-    let p_xn: u64 = 0
-    let p_sig: u64 = 0
-    let p_mixed: u64 = 0
-    let p_n: u64 = 0
-    let p_n_embd: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_xn = slot_u64()?
-        p_sig = slot_u64()?
-        p_mixed = slot_u64()?
-        p_n = slot_i32()?
-        p_n_embd = slot_i32()?
-        write_u64(p_xn, d_xn)
-        write_u64(p_sig, d_sig)
-        write_u64(p_mixed, d_mixed)
-        std.ffi.MutPtr.from_raw<u32>(p_n).write(n)
-        std.ffi.MutPtr.from_raw<u32>(p_n_embd).write(n_embd)
-        params = malloc_bytes(40)?
-        write_u64(params, p_xn)
-        write_u64(params + 8, p_sig)
-        write_u64(params + 16, p_mixed)
-        write_u64(params + 24, p_n)
-        write_u64(params + 32, p_n_embd)
+        pack_launch_u64(scratch, 0, d_xn)
+        pack_launch_u64(scratch, 1, d_sig)
+        pack_launch_u64(scratch, 2, d_mixed)
+        pack_launch_u32(scratch, 3, n)
+        pack_launch_u32(scratch, 4, n_embd)
         let block: u32 = 256
         let grid = ((n - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_hc_mix_slots(p_xn, p_sig, p_mixed, p_n, p_n_embd, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_hc_mix_slots(p_xn, p_sig, p_mixed, p_n, p_n_embd, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_hc_combine_slots(p_residual: u64, p_block_out: u64, p_sig: u64, p_out: u64, p_n: u64, p_n_embd: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_residual)
-    free_ptr(p_block_out)
-    free_ptr(p_sig)
-    free_ptr(p_out)
-    free_ptr(p_n)
-    free_ptr(p_n_embd)
 }
 
 pub fn launch_hc_combine_f32(s: Session, func: u64, d_residual: u64, d_block_out: u64, d_sig: u64, d_out: u64, n: u32, n_embd: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -1318,54 +1137,28 @@ pub fn launch_hc_combine_f32(s: Session, func: u64, d_residual: u64, d_block_out
         return
     }
     let api = session_api(s)?
-    let p_residual: u64 = 0
-    let p_block_out: u64 = 0
-    let p_sig: u64 = 0
-    let p_out: u64 = 0
-    let p_n: u64 = 0
-    let p_n_embd: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_residual = slot_u64()?
-        p_block_out = slot_u64()?
-        p_sig = slot_u64()?
-        p_out = slot_u64()?
-        p_n = slot_i32()?
-        p_n_embd = slot_i32()?
-        write_u64(p_residual, d_residual)
-        write_u64(p_block_out, d_block_out)
-        write_u64(p_sig, d_sig)
-        write_u64(p_out, d_out)
-        std.ffi.MutPtr.from_raw<u32>(p_n).write(n)
-        std.ffi.MutPtr.from_raw<u32>(p_n_embd).write(n_embd)
-        params = malloc_bytes(48)?
-        write_u64(params, p_residual)
-        write_u64(params + 8, p_block_out)
-        write_u64(params + 16, p_sig)
-        write_u64(params + 24, p_out)
-        write_u64(params + 32, p_n)
-        write_u64(params + 40, p_n_embd)
+        pack_launch_u64(scratch, 0, d_residual)
+        pack_launch_u64(scratch, 1, d_block_out)
+        pack_launch_u64(scratch, 2, d_sig)
+        pack_launch_u64(scratch, 3, d_out)
+        pack_launch_u32(scratch, 4, n)
+        pack_launch_u32(scratch, 5, n_embd)
         let block: u32 = 256
         let grid = ((n - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_hc_combine_slots(p_residual, p_block_out, p_sig, p_out, p_n, p_n_embd, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_hc_combine_slots(p_residual, p_block_out, p_sig, p_out, p_n, p_n_embd, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_q6k_dequant_row_slots(p_w: u64, p_y: u64, p_n: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_w)
-    free_ptr(p_y)
-    free_ptr(p_n)
 }
 
 pub fn launch_q6k_dequant_row_f32(s: Session, func: u64, d_w: u64, d_y: u64, n: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -1376,44 +1169,25 @@ pub fn launch_q6k_dequant_row_f32(s: Session, func: u64, d_w: u64, d_y: u64, n: 
         return
     }
     let api = session_api(s)?
-    let p_w: u64 = 0
-    let p_y: u64 = 0
-    let p_n: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_w = slot_u64()?
-        p_y = slot_u64()?
-        p_n = slot_i32()?
-        write_u64(p_w, d_w)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_n).write(n)
-        params = malloc_bytes(24)?
-        write_u64(params, p_w)
-        write_u64(params + 8, p_y)
-        write_u64(params + 16, p_n)
+        pack_launch_u64(scratch, 0, d_w)
+        pack_launch_u64(scratch, 1, d_y)
+        pack_launch_u32(scratch, 2, n)
         let block: u32 = 256
         let grid = ((n - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_q6k_dequant_row_slots(p_w, p_y, p_n, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_q6k_dequant_row_slots(p_w, p_y, p_n, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_q6k_f32_matvec_slots(p_w: u64, p_x: u64, p_y: u64, p_rows: u64, p_cols: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_w)
-    free_ptr(p_x)
-    free_ptr(p_y)
-    free_ptr(p_rows)
-    free_ptr(p_cols)
 }
 
 pub fn launch_q6k_f32_matvec(s: Session, func: u64, d_w: u64, d_x: u64, d_y: u64, rows: u32, cols: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -1427,53 +1201,28 @@ pub fn launch_q6k_f32_matvec(s: Session, func: u64, d_w: u64, d_x: u64, d_y: u64
         return
     }
     let api = session_api(s)?
-    let p_w: u64 = 0
-    let p_x: u64 = 0
-    let p_y: u64 = 0
-    let p_rows: u64 = 0
-    let p_cols: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_w = slot_u64()?
-        p_x = slot_u64()?
-        p_y = slot_u64()?
-        p_rows = slot_i32()?
-        p_cols = slot_i32()?
-        write_u64(p_w, d_w)
-        write_u64(p_x, d_x)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
-        std.ffi.MutPtr.from_raw<u32>(p_cols).write(cols)
-        params = malloc_bytes(40)?
-        write_u64(params, p_w)
-        write_u64(params + 8, p_x)
-        write_u64(params + 16, p_y)
-        write_u64(params + 24, p_rows)
-        write_u64(params + 32, p_cols)
+        pack_launch_u64(scratch, 0, d_w)
+        pack_launch_u64(scratch, 1, d_x)
+        pack_launch_u64(scratch, 2, d_y)
+        pack_launch_u32(scratch, 3, rows)
+        pack_launch_u32(scratch, 4, cols)
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_q6k_f32_matvec_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_q6k_f32_matvec_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_q6k_q8_1_dp4a_matvec_slots(p_w: u64, p_x: u64, p_y: u64, p_rows: u64, p_cols: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_w)
-    free_ptr(p_x)
-    free_ptr(p_y)
-    free_ptr(p_rows)
-    free_ptr(p_cols)
 }
 
 pub fn launch_q6k_q8_1_dp4a_matvec(s: Session, func: u64, d_w: u64, d_q8: u64, d_y: u64, rows: u32, cols: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -1487,53 +1236,28 @@ pub fn launch_q6k_q8_1_dp4a_matvec(s: Session, func: u64, d_w: u64, d_q8: u64, d
         return
     }
     let api = session_api(s)?
-    let p_w: u64 = 0
-    let p_x: u64 = 0
-    let p_y: u64 = 0
-    let p_rows: u64 = 0
-    let p_cols: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_w = slot_u64()?
-        p_x = slot_u64()?
-        p_y = slot_u64()?
-        p_rows = slot_i32()?
-        p_cols = slot_i32()?
-        write_u64(p_w, d_w)
-        write_u64(p_x, d_q8)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
-        std.ffi.MutPtr.from_raw<u32>(p_cols).write(cols)
-        params = malloc_bytes(40)?
-        write_u64(params, p_w)
-        write_u64(params + 8, p_x)
-        write_u64(params + 16, p_y)
-        write_u64(params + 24, p_rows)
-        write_u64(params + 32, p_cols)
+        pack_launch_u64(scratch, 0, d_w)
+        pack_launch_u64(scratch, 1, d_q8)
+        pack_launch_u64(scratch, 2, d_y)
+        pack_launch_u32(scratch, 3, rows)
+        pack_launch_u32(scratch, 4, cols)
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_q6k_q8_1_dp4a_matvec_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_q6k_q8_1_dp4a_matvec_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_ssm_conv1d_f32_slots(p_sx: u64, p_c: u64, p_y: u64, p_conv_dim: u64, p_n_tokens: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_sx)
-    free_ptr(p_c)
-    free_ptr(p_y)
-    free_ptr(p_conv_dim)
-    free_ptr(p_n_tokens)
 }
 
 pub fn launch_ssm_conv1d_f32(s: Session, func: u64, d_sx: u64, d_c: u64, d_y: u64, conv_dim: u32, d_conv: u32, n_tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -1557,56 +1281,28 @@ pub fn launch_ssm_conv1d_f32(s: Session, func: u64, d_sx: u64, d_c: u64, d_y: u6
         return
     }
     let api = session_api(s)?
-    let p_sx: u64 = 0
-    let p_c: u64 = 0
-    let p_y: u64 = 0
-    let p_conv_dim: u64 = 0
-    let p_n_tokens: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_sx = slot_u64()?
-        p_c = slot_u64()?
-        p_y = slot_u64()?
-        p_conv_dim = slot_i32()?
-        p_n_tokens = slot_i32()?
-        write_u64(p_sx, d_sx)
-        write_u64(p_c, d_c)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_conv_dim).write(conv_dim)
-        std.ffi.MutPtr.from_raw<u32>(p_n_tokens).write(n_tokens)
-        params = malloc_bytes(40)?
-        write_u64(params, p_sx)
-        write_u64(params + 8, p_c)
-        write_u64(params + 16, p_y)
-        write_u64(params + 24, p_conv_dim)
-        write_u64(params + 32, p_n_tokens)
+        pack_launch_u64(scratch, 0, d_sx)
+        pack_launch_u64(scratch, 1, d_c)
+        pack_launch_u64(scratch, 2, d_y)
+        pack_launch_u32(scratch, 3, conv_dim)
+        pack_launch_u32(scratch, 4, n_tokens)
         let count: u32 = conv_dim * n_tokens
         let block: u32 = 256
         let grid = ((count - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_ssm_conv1d_f32_slots(p_sx, p_c, p_y, p_conv_dim, p_n_tokens, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_ssm_conv1d_f32_slots(p_sx, p_c, p_y, p_conv_dim, p_n_tokens, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_l2_norm_f32_slots(p_x: u64, p_y: u64, p_n: u64, p_n_heads: u64, p_n_tokens: u64, p_stride_head: u64, p_stride_token: u64, p_eps: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_x)
-    free_ptr(p_y)
-    free_ptr(p_n)
-    free_ptr(p_n_heads)
-    free_ptr(p_n_tokens)
-    free_ptr(p_stride_head)
-    free_ptr(p_stride_token)
-    free_ptr(p_eps)
 }
 
 pub fn launch_l2_norm_f32(s: Session, func: u64, d_x: u64, d_y: u64, n: u32, n_heads: u32, n_tokens: u32, stride_head: u32, stride_token: u32, eps: f32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -1671,80 +1367,32 @@ pub fn launch_l2_norm_f32(s: Session, func: u64, d_x: u64, d_y: u64, n: u32, n_h
         return
     }
     let api = session_api(s)?
-    let p_x: u64 = 0
-    let p_y: u64 = 0
-    let p_n: u64 = 0
-    let p_n_heads: u64 = 0
-    let p_n_tokens: u64 = 0
-    let p_stride_head: u64 = 0
-    let p_stride_token: u64 = 0
-    let p_eps: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_x = slot_u64()?
-        p_y = slot_u64()?
-        p_n = slot_i32()?
-        p_n_heads = slot_i32()?
-        p_n_tokens = slot_i32()?
-        p_stride_head = slot_i32()?
-        p_stride_token = slot_i32()?
-        p_eps = slot_f32()?
-        write_u64(p_x, d_x)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_n).write(n)
-        std.ffi.MutPtr.from_raw<u32>(p_n_heads).write(n_heads)
-        std.ffi.MutPtr.from_raw<u32>(p_n_tokens).write(n_tokens)
-        std.ffi.MutPtr.from_raw<u32>(p_stride_head).write(stride_head)
-        std.ffi.MutPtr.from_raw<u32>(p_stride_token).write(stride_token)
-        std.ffi.MutPtr.from_raw<f32>(p_eps).write(eps)
-        params = malloc_bytes(64)?
-        write_u64(params, p_x)
-        write_u64(params + 8, p_y)
-        write_u64(params + 16, p_n)
-        write_u64(params + 24, p_n_heads)
-        write_u64(params + 32, p_n_tokens)
-        write_u64(params + 40, p_stride_head)
-        write_u64(params + 48, p_stride_token)
-        write_u64(params + 56, p_eps)
+        pack_launch_u64(scratch, 0, d_x)
+        pack_launch_u64(scratch, 1, d_y)
+        pack_launch_u32(scratch, 2, n)
+        pack_launch_u32(scratch, 3, n_heads)
+        pack_launch_u32(scratch, 4, n_tokens)
+        pack_launch_u32(scratch, 5, stride_head)
+        pack_launch_u32(scratch, 6, stride_token)
+        pack_launch_f32(scratch, 7, eps)
         let rows: u32 = rows64.to_u32()
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_l2_norm_f32_slots(p_x, p_y, p_n, p_n_heads, p_n_tokens, p_stride_head, p_stride_token, p_eps, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_l2_norm_f32_slots(p_x, p_y, p_n, p_n_heads, p_n_tokens, p_stride_head, p_stride_token, p_eps, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_gated_delta_net_f32_slots(p_q: u64, p_k: u64, p_v: u64, p_g: u64, p_beta: u64, p_state_in: u64, p_out: u64, p_state_out: u64, p_s: u64, p_h_k: u64, p_h_v: u64, p_n_tokens: u64, p_n_seqs: u64, p_stride_v_head: u64, p_stride_v_token: u64, p_stride_v_seq: u64, p_stride_beta_head: u64, p_stride_beta_token: u64, p_stride_beta_seq: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_q)
-    free_ptr(p_k)
-    free_ptr(p_v)
-    free_ptr(p_g)
-    free_ptr(p_beta)
-    free_ptr(p_state_in)
-    free_ptr(p_out)
-    free_ptr(p_state_out)
-    free_ptr(p_s)
-    free_ptr(p_h_k)
-    free_ptr(p_h_v)
-    free_ptr(p_n_tokens)
-    free_ptr(p_n_seqs)
-    free_ptr(p_stride_v_head)
-    free_ptr(p_stride_v_token)
-    free_ptr(p_stride_v_seq)
-    free_ptr(p_stride_beta_head)
-    free_ptr(p_stride_beta_token)
-    free_ptr(p_stride_beta_seq)
 }
 
 pub fn launch_gated_delta_net_f32(s: Session, func: u64, d_q: u64, d_k: u64, d_v: u64, d_g: u64, d_beta: u64, d_state_in: u64, d_out: u64, d_state_out: u64, s_dim: u32, h_k: u32, h_v: u32, n_tokens: u32, n_seqs: u32, stride_v_head: u32, stride_v_token: u32, stride_v_seq: u32, stride_beta_head: u32, stride_beta_token: u32, stride_beta_seq: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -1848,109 +1496,42 @@ pub fn launch_gated_delta_net_f32(s: Session, func: u64, d_q: u64, d_k: u64, d_v
         return
     }
     let api = session_api(s)?
-    let p_q: u64 = 0
-    let p_k: u64 = 0
-    let p_v: u64 = 0
-    let p_g: u64 = 0
-    let p_beta: u64 = 0
-    let p_state_in: u64 = 0
-    let p_out: u64 = 0
-    let p_state_out: u64 = 0
-    let p_s: u64 = 0
-    let p_h_k: u64 = 0
-    let p_h_v: u64 = 0
-    let p_n_tokens: u64 = 0
-    let p_n_seqs: u64 = 0
-    let p_stride_v_head: u64 = 0
-    let p_stride_v_token: u64 = 0
-    let p_stride_v_seq: u64 = 0
-    let p_stride_beta_head: u64 = 0
-    let p_stride_beta_token: u64 = 0
-    let p_stride_beta_seq: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_q = slot_u64()?
-        p_k = slot_u64()?
-        p_v = slot_u64()?
-        p_g = slot_u64()?
-        p_beta = slot_u64()?
-        p_state_in = slot_u64()?
-        p_out = slot_u64()?
-        p_state_out = slot_u64()?
-        p_s = slot_i32()?
-        p_h_k = slot_i32()?
-        p_h_v = slot_i32()?
-        p_n_tokens = slot_i32()?
-        p_n_seqs = slot_i32()?
-        p_stride_v_head = slot_i32()?
-        p_stride_v_token = slot_i32()?
-        p_stride_v_seq = slot_i32()?
-        p_stride_beta_head = slot_i32()?
-        p_stride_beta_token = slot_i32()?
-        p_stride_beta_seq = slot_i32()?
-        write_u64(p_q, d_q)
-        write_u64(p_k, d_k)
-        write_u64(p_v, d_v)
-        write_u64(p_g, d_g)
-        write_u64(p_beta, d_beta)
-        write_u64(p_state_in, d_state_in)
-        write_u64(p_out, d_out)
-        write_u64(p_state_out, d_state_out)
-        std.ffi.MutPtr.from_raw<u32>(p_s).write(s_dim)
-        std.ffi.MutPtr.from_raw<u32>(p_h_k).write(h_k)
-        std.ffi.MutPtr.from_raw<u32>(p_h_v).write(h_v)
-        std.ffi.MutPtr.from_raw<u32>(p_n_tokens).write(n_tokens)
-        std.ffi.MutPtr.from_raw<u32>(p_n_seqs).write(n_seqs)
-        std.ffi.MutPtr.from_raw<u32>(p_stride_v_head).write(stride_v_head)
-        std.ffi.MutPtr.from_raw<u32>(p_stride_v_token).write(stride_v_token)
-        std.ffi.MutPtr.from_raw<u32>(p_stride_v_seq).write(stride_v_seq)
-        std.ffi.MutPtr.from_raw<u32>(p_stride_beta_head).write(stride_beta_head)
-        std.ffi.MutPtr.from_raw<u32>(p_stride_beta_token).write(stride_beta_token)
-        std.ffi.MutPtr.from_raw<u32>(p_stride_beta_seq).write(stride_beta_seq)
-        params = malloc_bytes(152)?
-        write_u64(params, p_q)
-        write_u64(params + 8, p_k)
-        write_u64(params + 16, p_v)
-        write_u64(params + 24, p_g)
-        write_u64(params + 32, p_beta)
-        write_u64(params + 40, p_state_in)
-        write_u64(params + 48, p_out)
-        write_u64(params + 56, p_state_out)
-        write_u64(params + 64, p_s)
-        write_u64(params + 72, p_h_k)
-        write_u64(params + 80, p_h_v)
-        write_u64(params + 88, p_n_tokens)
-        write_u64(params + 96, p_n_seqs)
-        write_u64(params + 104, p_stride_v_head)
-        write_u64(params + 112, p_stride_v_token)
-        write_u64(params + 120, p_stride_v_seq)
-        write_u64(params + 128, p_stride_beta_head)
-        write_u64(params + 136, p_stride_beta_token)
-        write_u64(params + 144, p_stride_beta_seq)
+        pack_launch_u64(scratch, 0, d_q)
+        pack_launch_u64(scratch, 1, d_k)
+        pack_launch_u64(scratch, 2, d_v)
+        pack_launch_u64(scratch, 3, d_g)
+        pack_launch_u64(scratch, 4, d_beta)
+        pack_launch_u64(scratch, 5, d_state_in)
+        pack_launch_u64(scratch, 6, d_out)
+        pack_launch_u64(scratch, 7, d_state_out)
+        pack_launch_u32(scratch, 8, s_dim)
+        pack_launch_u32(scratch, 9, h_k)
+        pack_launch_u32(scratch, 10, h_v)
+        pack_launch_u32(scratch, 11, n_tokens)
+        pack_launch_u32(scratch, 12, n_seqs)
+        pack_launch_u32(scratch, 13, stride_v_head)
+        pack_launch_u32(scratch, 14, stride_v_token)
+        pack_launch_u32(scratch, 15, stride_v_seq)
+        pack_launch_u32(scratch, 16, stride_beta_head)
+        pack_launch_u32(scratch, 17, stride_beta_token)
+        pack_launch_u32(scratch, 18, stride_beta_seq)
         let total: u32 = total64.to_u32()
         let block: u32 = 128
         let grid = ((total - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_gated_delta_net_f32_slots(p_q, p_k, p_v, p_g, p_beta, p_state_in, p_out, p_state_out, p_s, p_h_k, p_h_v, p_n_tokens, p_n_seqs, p_stride_v_head, p_stride_v_token, p_stride_v_seq, p_stride_beta_head, p_stride_beta_token, p_stride_beta_seq, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_gated_delta_net_f32_slots(p_q, p_k, p_v, p_g, p_beta, p_state_in, p_out, p_state_out, p_s, p_h_k, p_h_v, p_n_tokens, p_n_seqs, p_stride_v_head, p_stride_v_token, p_stride_v_seq, p_stride_beta_head, p_stride_beta_token, p_stride_beta_seq, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_mul_row_f32_slots(p_x: u64, p_w: u64, p_y: u64, p_rows: u64, p_n: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_x)
-    free_ptr(p_w)
-    free_ptr(p_y)
-    free_ptr(p_rows)
-    free_ptr(p_n)
 }
 
 pub fn launch_mul_row_f32(s: Session, func: u64, d_x: u64, d_w: u64, d_y: u64, rows: u32, n: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -1965,56 +1546,28 @@ pub fn launch_mul_row_f32(s: Session, func: u64, d_x: u64, d_w: u64, d_y: u64, r
         return
     }
     let api = session_api(s)?
-    let p_x: u64 = 0
-    let p_w: u64 = 0
-    let p_y: u64 = 0
-    let p_rows: u64 = 0
-    let p_n: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_x = slot_u64()?
-        p_w = slot_u64()?
-        p_y = slot_u64()?
-        p_rows = slot_i32()?
-        p_n = slot_i32()?
-        write_u64(p_x, d_x)
-        write_u64(p_w, d_w)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
-        std.ffi.MutPtr.from_raw<u32>(p_n).write(n)
-        params = malloc_bytes(40)?
-        write_u64(params, p_x)
-        write_u64(params + 8, p_w)
-        write_u64(params + 16, p_y)
-        write_u64(params + 24, p_rows)
-        write_u64(params + 32, p_n)
+        pack_launch_u64(scratch, 0, d_x)
+        pack_launch_u64(scratch, 1, d_w)
+        pack_launch_u64(scratch, 2, d_y)
+        pack_launch_u32(scratch, 3, rows)
+        pack_launch_u32(scratch, 4, n)
         let total: u32 = total64.to_u32()
         let block: u32 = 256
         let grid = ((total - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_mul_row_f32_slots(p_x, p_w, p_y, p_rows, p_n, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_mul_row_f32_slots(p_x, p_w, p_y, p_rows, p_n, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_copy_strided_f32_slots(p_src: u64, p_dst: u64, p_d0: u64, p_d1: u64, p_d2: u64, p_s1: u64, p_s2: u64, p_src_offset: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_src)
-    free_ptr(p_dst)
-    free_ptr(p_d0)
-    free_ptr(p_d1)
-    free_ptr(p_d2)
-    free_ptr(p_s1)
-    free_ptr(p_s2)
-    free_ptr(p_src_offset)
 }
 
 pub fn launch_copy_strided_f32(s: Session, func: u64, d_src: u64, d_dst: u64, d0: u32, d1: u32, d2: u32, s1: u32, s2: u32, src_offset: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -2075,65 +1628,31 @@ pub fn launch_copy_strided_f32(s: Session, func: u64, d_src: u64, d_dst: u64, d0
         return
     }
     let api = session_api(s)?
-    let p_src: u64 = 0
-    let p_dst: u64 = 0
-    let p_d0: u64 = 0
-    let p_d1: u64 = 0
-    let p_d2: u64 = 0
-    let p_s1: u64 = 0
-    let p_s2: u64 = 0
-    let p_src_offset: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_src = slot_u64()?
-        p_dst = slot_u64()?
-        p_d0 = slot_i32()?
-        p_d1 = slot_i32()?
-        p_d2 = slot_i32()?
-        p_s1 = slot_i32()?
-        p_s2 = slot_i32()?
-        p_src_offset = slot_i32()?
-        write_u64(p_src, d_src)
-        write_u64(p_dst, d_dst)
-        std.ffi.MutPtr.from_raw<u32>(p_d0).write(d0)
-        std.ffi.MutPtr.from_raw<u32>(p_d1).write(d1)
-        std.ffi.MutPtr.from_raw<u32>(p_d2).write(d2)
-        std.ffi.MutPtr.from_raw<u32>(p_s1).write(s1)
-        std.ffi.MutPtr.from_raw<u32>(p_s2).write(s2)
-        std.ffi.MutPtr.from_raw<u32>(p_src_offset).write(src_offset)
-        params = malloc_bytes(64)?
-        write_u64(params, p_src)
-        write_u64(params + 8, p_dst)
-        write_u64(params + 16, p_d0)
-        write_u64(params + 24, p_d1)
-        write_u64(params + 32, p_d2)
-        write_u64(params + 40, p_s1)
-        write_u64(params + 48, p_s2)
-        write_u64(params + 56, p_src_offset)
+        pack_launch_u64(scratch, 0, d_src)
+        pack_launch_u64(scratch, 1, d_dst)
+        pack_launch_u32(scratch, 2, d0)
+        pack_launch_u32(scratch, 3, d1)
+        pack_launch_u32(scratch, 4, d2)
+        pack_launch_u32(scratch, 5, s1)
+        pack_launch_u32(scratch, 6, s2)
+        pack_launch_u32(scratch, 7, src_offset)
         let total: u32 = total64.to_u32()
         let block: u32 = 256
         let grid = ((total - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_copy_strided_f32_slots(p_src, p_dst, p_d0, p_d1, p_d2, p_s1, p_s2, p_src_offset, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_copy_strided_f32_slots(p_src, p_dst, p_d0, p_d1, p_d2, p_s1, p_s2, p_src_offset, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_f32_f32_matvec_slots(p_w: u64, p_x: u64, p_y: u64, p_rows: u64, p_cols: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_w)
-    free_ptr(p_x)
-    free_ptr(p_y)
-    free_ptr(p_rows)
-    free_ptr(p_cols)
 }
 
 pub fn launch_f32_f32_matvec(s: Session, func: u64, d_w: u64, d_x: u64, d_y: u64, rows: u32, cols: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -2149,52 +1668,28 @@ pub fn launch_f32_f32_matvec(s: Session, func: u64, d_w: u64, d_x: u64, d_y: u64
         return
     }
     let api = session_api(s)?
-    let p_w: u64 = 0
-    let p_x: u64 = 0
-    let p_y: u64 = 0
-    let p_rows: u64 = 0
-    let p_cols: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_w = slot_u64()?
-        p_x = slot_u64()?
-        p_y = slot_u64()?
-        p_rows = slot_i32()?
-        p_cols = slot_i32()?
-        write_u64(p_w, d_w)
-        write_u64(p_x, d_x)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
-        std.ffi.MutPtr.from_raw<u32>(p_cols).write(cols)
-        params = malloc_bytes(40)?
-        write_u64(params, p_w)
-        write_u64(params + 8, p_x)
-        write_u64(params + 16, p_y)
-        write_u64(params + 24, p_rows)
-        write_u64(params + 32, p_cols)
+        pack_launch_u64(scratch, 0, d_w)
+        pack_launch_u64(scratch, 1, d_x)
+        pack_launch_u64(scratch, 2, d_y)
+        pack_launch_u32(scratch, 3, rows)
+        pack_launch_u32(scratch, 4, cols)
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_f32_f32_matvec_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_f32_f32_matvec_slots(p_w, p_x, p_y, p_rows, p_cols, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_softmax_f32_slots(p_x: u64, p_y: u64, p_rows: u64, p_cols: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_x)
-    free_ptr(p_y)
-    free_ptr(p_rows)
-    free_ptr(p_cols)
 }
 
 pub fn launch_softmax_f32(s: Session, func: u64, d_x: u64, d_y: u64, rows: u32, cols: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -2210,52 +1705,27 @@ pub fn launch_softmax_f32(s: Session, func: u64, d_x: u64, d_y: u64, rows: u32, 
         return
     }
     let api = session_api(s)?
-    let p_x: u64 = 0
-    let p_y: u64 = 0
-    let p_rows: u64 = 0
-    let p_cols: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_x = slot_u64()?
-        p_y = slot_u64()?
-        p_rows = slot_i32()?
-        p_cols = slot_i32()?
-        write_u64(p_x, d_x)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
-        std.ffi.MutPtr.from_raw<u32>(p_cols).write(cols)
-        params = malloc_bytes(32)?
-        write_u64(params, p_x)
-        write_u64(params + 8, p_y)
-        write_u64(params + 16, p_rows)
-        write_u64(params + 24, p_cols)
+        pack_launch_u64(scratch, 0, d_x)
+        pack_launch_u64(scratch, 1, d_y)
+        pack_launch_u32(scratch, 2, rows)
+        pack_launch_u32(scratch, 3, cols)
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_softmax_f32_slots(p_x, p_y, p_rows, p_cols, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_softmax_f32_slots(p_x, p_y, p_rows, p_cols, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_topk_norm_f32_slots(p_probs: u64, p_out_indices: u64, p_out_weights: u64, p_rows: u64, p_cols: u64, p_k: u64, p_norm_floor: u64, p_scale: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_probs)
-    free_ptr(p_out_indices)
-    free_ptr(p_out_weights)
-    free_ptr(p_rows)
-    free_ptr(p_cols)
-    free_ptr(p_k)
-    free_ptr(p_norm_floor)
-    free_ptr(p_scale)
 }
 
 pub fn launch_topk_norm_f32(s: Session, func: u64, d_probs: u64, d_out_indices: u64, d_out_weights: u64, rows: u32, cols: u32, k: u32, norm_floor: f32, scale: f32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -2281,64 +1751,31 @@ pub fn launch_topk_norm_f32(s: Session, func: u64, d_probs: u64, d_out_indices: 
         return
     }
     let api = session_api(s)?
-    let p_probs: u64 = 0
-    let p_out_indices: u64 = 0
-    let p_out_weights: u64 = 0
-    let p_rows: u64 = 0
-    let p_cols: u64 = 0
-    let p_k: u64 = 0
-    let p_norm_floor: u64 = 0
-    let p_scale: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_probs = slot_u64()?
-        p_out_indices = slot_u64()?
-        p_out_weights = slot_u64()?
-        p_rows = slot_i32()?
-        p_cols = slot_i32()?
-        p_k = slot_i32()?
-        p_norm_floor = slot_f32()?
-        p_scale = slot_f32()?
-        write_u64(p_probs, d_probs)
-        write_u64(p_out_indices, d_out_indices)
-        write_u64(p_out_weights, d_out_weights)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
-        std.ffi.MutPtr.from_raw<u32>(p_cols).write(cols)
-        std.ffi.MutPtr.from_raw<u32>(p_k).write(k)
-        std.ffi.MutPtr.from_raw<f32>(p_norm_floor).write(norm_floor)
-        std.ffi.MutPtr.from_raw<f32>(p_scale).write(scale)
-        params = malloc_bytes(64)?
-        write_u64(params, p_probs)
-        write_u64(params + 8, p_out_indices)
-        write_u64(params + 16, p_out_weights)
-        write_u64(params + 24, p_rows)
-        write_u64(params + 32, p_cols)
-        write_u64(params + 40, p_k)
-        write_u64(params + 48, p_norm_floor)
-        write_u64(params + 56, p_scale)
+        pack_launch_u64(scratch, 0, d_probs)
+        pack_launch_u64(scratch, 1, d_out_indices)
+        pack_launch_u64(scratch, 2, d_out_weights)
+        pack_launch_u32(scratch, 3, rows)
+        pack_launch_u32(scratch, 4, cols)
+        pack_launch_u32(scratch, 5, k)
+        pack_launch_f32(scratch, 6, norm_floor)
+        pack_launch_f32(scratch, 7, scale)
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_topk_norm_f32_slots(p_probs, p_out_indices, p_out_weights, p_rows, p_cols, p_k, p_norm_floor, p_scale, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_topk_norm_f32_slots(p_probs, p_out_indices, p_out_weights, p_rows, p_cols, p_k, p_norm_floor, p_scale, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_swiglu_f32_slots(p_gate: u64, p_up: u64, p_y: u64, p_n: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_gate)
-    free_ptr(p_up)
-    free_ptr(p_y)
-    free_ptr(p_n)
 }
 
 pub fn launch_swiglu_f32(s: Session, func: u64, d_gate: u64, d_up: u64, d_y: u64, n: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -2351,49 +1788,26 @@ pub fn launch_swiglu_f32(s: Session, func: u64, d_gate: u64, d_up: u64, d_y: u64
         return
     }
     let api = session_api(s)?
-    let p_gate: u64 = 0
-    let p_up: u64 = 0
-    let p_y: u64 = 0
-    let p_n: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_gate = slot_u64()?
-        p_up = slot_u64()?
-        p_y = slot_u64()?
-        p_n = slot_i32()?
-        write_u64(p_gate, d_gate)
-        write_u64(p_up, d_up)
-        write_u64(p_y, d_y)
-        std.ffi.MutPtr.from_raw<u32>(p_n).write(n)
-        params = malloc_bytes(32)?
-        write_u64(params, p_gate)
-        write_u64(params + 8, p_up)
-        write_u64(params + 16, p_y)
-        write_u64(params + 24, p_n)
+        pack_launch_u64(scratch, 0, d_gate)
+        pack_launch_u64(scratch, 1, d_up)
+        pack_launch_u64(scratch, 2, d_y)
+        pack_launch_u32(scratch, 3, n)
         let block: u32 = 256
         let grid = ((n - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_swiglu_f32_slots(p_gate, p_up, p_y, p_n, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_swiglu_f32_slots(p_gate, p_up, p_y, p_n, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_moe_weighted_sum_f32_slots(p_experts: u64, p_weights: u64, p_out: u64, p_rows: u64, p_k: u64, p_dim: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_experts)
-    free_ptr(p_weights)
-    free_ptr(p_out)
-    free_ptr(p_rows)
-    free_ptr(p_k)
-    free_ptr(p_dim)
 }
 
 pub fn launch_moe_weighted_sum_f32(s: Session, func: u64, d_experts: u64, d_weights: u64, d_out: u64, rows: u32, k: u32, dim: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -2419,58 +1833,29 @@ pub fn launch_moe_weighted_sum_f32(s: Session, func: u64, d_experts: u64, d_weig
         return
     }
     let api = session_api(s)?
-    let p_experts: u64 = 0
-    let p_weights: u64 = 0
-    let p_out: u64 = 0
-    let p_rows: u64 = 0
-    let p_k: u64 = 0
-    let p_dim: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_experts = slot_u64()?
-        p_weights = slot_u64()?
-        p_out = slot_u64()?
-        p_rows = slot_i32()?
-        p_k = slot_i32()?
-        p_dim = slot_i32()?
-        write_u64(p_experts, d_experts)
-        write_u64(p_weights, d_weights)
-        write_u64(p_out, d_out)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
-        std.ffi.MutPtr.from_raw<u32>(p_k).write(k)
-        std.ffi.MutPtr.from_raw<u32>(p_dim).write(dim)
-        params = malloc_bytes(48)?
-        write_u64(params, p_experts)
-        write_u64(params + 8, p_weights)
-        write_u64(params + 16, p_out)
-        write_u64(params + 24, p_rows)
-        write_u64(params + 32, p_k)
-        write_u64(params + 40, p_dim)
+        pack_launch_u64(scratch, 0, d_experts)
+        pack_launch_u64(scratch, 1, d_weights)
+        pack_launch_u64(scratch, 2, d_out)
+        pack_launch_u32(scratch, 3, rows)
+        pack_launch_u32(scratch, 4, k)
+        pack_launch_u32(scratch, 5, dim)
         let total: u32 = out_elems.to_u32()
         let block: u32 = 256
         let grid = ((total - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_moe_weighted_sum_f32_slots(p_experts, p_weights, p_out, p_rows, p_k, p_dim, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_moe_weighted_sum_f32_slots(p_experts, p_weights, p_out, p_rows, p_k, p_dim, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_shared_gate_add_f32_slots(p_moe: u64, p_shared: u64, p_gate: u64, p_out: u64, p_rows: u64, p_dim: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_moe)
-    free_ptr(p_shared)
-    free_ptr(p_gate)
-    free_ptr(p_out)
-    free_ptr(p_rows)
-    free_ptr(p_dim)
 }
 
 pub fn launch_shared_gate_add_f32(s: Session, func: u64, d_moe: u64, d_shared: u64, d_gate: u64, d_out: u64, rows: u32, dim: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -2488,64 +1873,29 @@ pub fn launch_shared_gate_add_f32(s: Session, func: u64, d_moe: u64, d_shared: u
         return
     }
     let api = session_api(s)?
-    let p_moe: u64 = 0
-    let p_shared: u64 = 0
-    let p_gate: u64 = 0
-    let p_out: u64 = 0
-    let p_rows: u64 = 0
-    let p_dim: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_moe = slot_u64()?
-        p_shared = slot_u64()?
-        p_gate = slot_u64()?
-        p_out = slot_u64()?
-        p_rows = slot_i32()?
-        p_dim = slot_i32()?
-        write_u64(p_moe, d_moe)
-        write_u64(p_shared, d_shared)
-        write_u64(p_gate, d_gate)
-        write_u64(p_out, d_out)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
-        std.ffi.MutPtr.from_raw<u32>(p_dim).write(dim)
-        params = malloc_bytes(48)?
-        write_u64(params, p_moe)
-        write_u64(params + 8, p_shared)
-        write_u64(params + 16, p_gate)
-        write_u64(params + 24, p_out)
-        write_u64(params + 32, p_rows)
-        write_u64(params + 40, p_dim)
+        pack_launch_u64(scratch, 0, d_moe)
+        pack_launch_u64(scratch, 1, d_shared)
+        pack_launch_u64(scratch, 2, d_gate)
+        pack_launch_u64(scratch, 3, d_out)
+        pack_launch_u32(scratch, 4, rows)
+        pack_launch_u32(scratch, 5, dim)
         let total: u32 = total64.to_u32()
         let block: u32 = 256
         let grid = ((total - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_shared_gate_add_f32_slots(p_moe, p_shared, p_gate, p_out, p_rows, p_dim, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_shared_gate_add_f32_slots(p_moe, p_shared, p_gate, p_out, p_rows, p_dim, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_imrope_f32_slots(p_x: u64, p_pos: u64, p_out: u64, p_tokens: u64, p_heads: u64, p_head_dim: u64, p_n_rot: u64, p_theta_scale: u64, p_sec0: u64, p_sec1: u64, p_sec2: u64, p_sec3: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_x)
-    free_ptr(p_pos)
-    free_ptr(p_out)
-    free_ptr(p_tokens)
-    free_ptr(p_heads)
-    free_ptr(p_head_dim)
-    free_ptr(p_n_rot)
-    free_ptr(p_theta_scale)
-    free_ptr(p_sec0)
-    free_ptr(p_sec1)
-    free_ptr(p_sec2)
-    free_ptr(p_sec3)
 }
 
 pub fn launch_imrope_f32(s: Session, func: u64, d_x: u64, d_pos: u64, d_out: u64, tokens: u32, heads: u32, head_dim: u32, n_rot: u32, theta_scale: f32, sec0: u32, sec1: u32, sec2: u32, sec3: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -2601,88 +1951,36 @@ pub fn launch_imrope_f32(s: Session, func: u64, d_x: u64, d_pos: u64, d_out: u64
         return
     }
     let api = session_api(s)?
-    let p_x: u64 = 0
-    let p_pos: u64 = 0
-    let p_out: u64 = 0
-    let p_tokens: u64 = 0
-    let p_heads: u64 = 0
-    let p_head_dim: u64 = 0
-    let p_n_rot: u64 = 0
-    let p_theta_scale: u64 = 0
-    let p_sec0: u64 = 0
-    let p_sec1: u64 = 0
-    let p_sec2: u64 = 0
-    let p_sec3: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_x = slot_u64()?
-        p_pos = slot_u64()?
-        p_out = slot_u64()?
-        p_tokens = slot_i32()?
-        p_heads = slot_i32()?
-        p_head_dim = slot_i32()?
-        p_n_rot = slot_i32()?
-        p_theta_scale = slot_f32()?
-        p_sec0 = slot_i32()?
-        p_sec1 = slot_i32()?
-        p_sec2 = slot_i32()?
-        p_sec3 = slot_i32()?
-        write_u64(p_x, d_x)
-        write_u64(p_pos, d_pos)
-        write_u64(p_out, d_out)
-        std.ffi.MutPtr.from_raw<u32>(p_tokens).write(tokens)
-        std.ffi.MutPtr.from_raw<u32>(p_heads).write(heads)
-        std.ffi.MutPtr.from_raw<u32>(p_head_dim).write(head_dim)
-        std.ffi.MutPtr.from_raw<u32>(p_n_rot).write(n_rot)
-        std.ffi.MutPtr.from_raw<f32>(p_theta_scale).write(theta_scale)
-        std.ffi.MutPtr.from_raw<u32>(p_sec0).write(sec0)
-        std.ffi.MutPtr.from_raw<u32>(p_sec1).write(sec1)
-        std.ffi.MutPtr.from_raw<u32>(p_sec2).write(sec2)
-        std.ffi.MutPtr.from_raw<u32>(p_sec3).write(sec3)
-        params = malloc_bytes(96)?
-        write_u64(params, p_x)
-        write_u64(params + 8, p_pos)
-        write_u64(params + 16, p_out)
-        write_u64(params + 24, p_tokens)
-        write_u64(params + 32, p_heads)
-        write_u64(params + 40, p_head_dim)
-        write_u64(params + 48, p_n_rot)
-        write_u64(params + 56, p_theta_scale)
-        write_u64(params + 64, p_sec0)
-        write_u64(params + 72, p_sec1)
-        write_u64(params + 80, p_sec2)
-        write_u64(params + 88, p_sec3)
+        pack_launch_u64(scratch, 0, d_x)
+        pack_launch_u64(scratch, 1, d_pos)
+        pack_launch_u64(scratch, 2, d_out)
+        pack_launch_u32(scratch, 3, tokens)
+        pack_launch_u32(scratch, 4, heads)
+        pack_launch_u32(scratch, 5, head_dim)
+        pack_launch_u32(scratch, 6, n_rot)
+        pack_launch_f32(scratch, 7, theta_scale)
+        pack_launch_u32(scratch, 8, sec0)
+        pack_launch_u32(scratch, 9, sec1)
+        pack_launch_u32(scratch, 10, sec2)
+        pack_launch_u32(scratch, 11, sec3)
         let total_pairs = elems / 2
         let total: u32 = total_pairs.to_u32()
         let block: u32 = 256
         let grid = ((total - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_imrope_f32_slots(p_x, p_pos, p_out, p_tokens, p_heads, p_head_dim, p_n_rot, p_theta_scale, p_sec0, p_sec1, p_sec2, p_sec3, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_imrope_f32_slots(p_x, p_pos, p_out, p_tokens, p_heads, p_head_dim, p_n_rot, p_theta_scale, p_sec0, p_sec1, p_sec2, p_sec3, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_gqa_attn_f32_slots(p_q: u64, p_k: u64, p_v: u64, p_out: u64, p_nq: u64, p_nkv: u64, p_nh: u64, p_nhkv: u64, p_hd: u64, p_pos0: u64, p_scale: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_q)
-    free_ptr(p_k)
-    free_ptr(p_v)
-    free_ptr(p_out)
-    free_ptr(p_nq)
-    free_ptr(p_nkv)
-    free_ptr(p_nh)
-    free_ptr(p_nhkv)
-    free_ptr(p_hd)
-    free_ptr(p_pos0)
-    free_ptr(p_scale)
 }
 
 pub fn launch_gqa_attn_f32(s: Session, func: u64, d_q: u64, d_k: u64, d_v: u64, d_out: u64, n_q: u32, n_kv: u32, n_head: u32, n_head_kv: u32, head_dim: u32, pos0: u32, scale: f32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -2733,77 +2031,33 @@ pub fn launch_gqa_attn_f32(s: Session, func: u64, d_q: u64, d_k: u64, d_v: u64, 
         return
     }
     let api = session_api(s)?
-    let p_q: u64 = 0
-    let p_k: u64 = 0
-    let p_v: u64 = 0
-    let p_out: u64 = 0
-    let p_nq: u64 = 0
-    let p_nkv: u64 = 0
-    let p_nh: u64 = 0
-    let p_nhkv: u64 = 0
-    let p_hd: u64 = 0
-    let p_pos0: u64 = 0
-    let p_scale: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_q = slot_u64()?
-        p_k = slot_u64()?
-        p_v = slot_u64()?
-        p_out = slot_u64()?
-        p_nq = slot_i32()?
-        p_nkv = slot_i32()?
-        p_nh = slot_i32()?
-        p_nhkv = slot_i32()?
-        p_hd = slot_i32()?
-        p_pos0 = slot_i32()?
-        p_scale = slot_f32()?
-        write_u64(p_q, d_q)
-        write_u64(p_k, d_k)
-        write_u64(p_v, d_v)
-        write_u64(p_out, d_out)
-        std.ffi.MutPtr.from_raw<u32>(p_nq).write(n_q)
-        std.ffi.MutPtr.from_raw<u32>(p_nkv).write(n_kv)
-        std.ffi.MutPtr.from_raw<u32>(p_nh).write(n_head)
-        std.ffi.MutPtr.from_raw<u32>(p_nhkv).write(n_head_kv)
-        std.ffi.MutPtr.from_raw<u32>(p_hd).write(head_dim)
-        std.ffi.MutPtr.from_raw<u32>(p_pos0).write(pos0)
-        std.ffi.MutPtr.from_raw<f32>(p_scale).write(scale)
-        params = malloc_bytes(88)?
-        write_u64(params, p_q)
-        write_u64(params + 8, p_k)
-        write_u64(params + 16, p_v)
-        write_u64(params + 24, p_out)
-        write_u64(params + 32, p_nq)
-        write_u64(params + 40, p_nkv)
-        write_u64(params + 48, p_nh)
-        write_u64(params + 56, p_nhkv)
-        write_u64(params + 64, p_hd)
-        write_u64(params + 72, p_pos0)
-        write_u64(params + 80, p_scale)
+        pack_launch_u64(scratch, 0, d_q)
+        pack_launch_u64(scratch, 1, d_k)
+        pack_launch_u64(scratch, 2, d_v)
+        pack_launch_u64(scratch, 3, d_out)
+        pack_launch_u32(scratch, 4, n_q)
+        pack_launch_u32(scratch, 5, n_kv)
+        pack_launch_u32(scratch, 6, n_head)
+        pack_launch_u32(scratch, 7, n_head_kv)
+        pack_launch_u32(scratch, 8, head_dim)
+        pack_launch_u32(scratch, 9, pos0)
+        pack_launch_f32(scratch, 10, scale)
         let grid: u32 = rows.to_u32()
         let block: u32 = 32
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_gqa_attn_f32_slots(p_q, p_k, p_v, p_out, p_nq, p_nkv, p_nh, p_nhkv, p_hd, p_pos0, p_scale, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_gqa_attn_f32_slots(p_q, p_k, p_v, p_out, p_nq, p_nkv, p_nh, p_nhkv, p_hd, p_pos0, p_scale, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_attn_gate_f32_slots(p_x: u64, p_qg: u64, p_out: u64, p_nt: u64, p_nh: u64, p_hd: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_x)
-    free_ptr(p_qg)
-    free_ptr(p_out)
-    free_ptr(p_nt)
-    free_ptr(p_nh)
-    free_ptr(p_hd)
 }
 
 pub fn launch_attn_gate_f32(s: Session, func: u64, d_x: u64, d_qg: u64, d_out: u64, n_tokens: u32, n_head: u32, head_dim: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -2829,57 +2083,29 @@ pub fn launch_attn_gate_f32(s: Session, func: u64, d_x: u64, d_qg: u64, d_out: u
         return
     }
     let api = session_api(s)?
-    let p_x: u64 = 0
-    let p_qg: u64 = 0
-    let p_out: u64 = 0
-    let p_nt: u64 = 0
-    let p_nh: u64 = 0
-    let p_hd: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_x = slot_u64()?
-        p_qg = slot_u64()?
-        p_out = slot_u64()?
-        p_nt = slot_i32()?
-        p_nh = slot_i32()?
-        p_hd = slot_i32()?
-        write_u64(p_x, d_x)
-        write_u64(p_qg, d_qg)
-        write_u64(p_out, d_out)
-        std.ffi.MutPtr.from_raw<u32>(p_nt).write(n_tokens)
-        std.ffi.MutPtr.from_raw<u32>(p_nh).write(n_head)
-        std.ffi.MutPtr.from_raw<u32>(p_hd).write(head_dim)
-        params = malloc_bytes(48)?
-        write_u64(params, p_x)
-        write_u64(params + 8, p_qg)
-        write_u64(params + 16, p_out)
-        write_u64(params + 24, p_nt)
-        write_u64(params + 32, p_nh)
-        write_u64(params + 40, p_hd)
+        pack_launch_u64(scratch, 0, d_x)
+        pack_launch_u64(scratch, 1, d_qg)
+        pack_launch_u64(scratch, 2, d_out)
+        pack_launch_u32(scratch, 3, n_tokens)
+        pack_launch_u32(scratch, 4, n_head)
+        pack_launch_u32(scratch, 5, head_dim)
         let total: u32 = elems.to_u32()
         let block: u32 = 256
         let grid = ((total - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_attn_gate_f32_slots(p_x, p_qg, p_out, p_nt, p_nh, p_hd, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_attn_gate_f32_slots(p_x, p_qg, p_out, p_nt, p_nh, p_hd, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_qsa_pool_mean_f32_slots(p_rows: u64, p_out: u64, p_nb: u64, p_kp: u64, p_dim: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_rows)
-    free_ptr(p_out)
-    free_ptr(p_nb)
-    free_ptr(p_kp)
-    free_ptr(p_dim)
 }
 
 pub fn launch_qsa_pool_mean_f32(s: Session, func: u64, d_rows: u64, d_out: u64, n_blocks: u32, kpool: u32, idx_dim: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -2904,57 +2130,28 @@ pub fn launch_qsa_pool_mean_f32(s: Session, func: u64, d_rows: u64, d_out: u64, 
         return
     }
     let api = session_api(s)?
-    let p_rows: u64 = 0
-    let p_out: u64 = 0
-    let p_nb: u64 = 0
-    let p_kp: u64 = 0
-    let p_dim: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_rows = slot_u64()?
-        p_out = slot_u64()?
-        p_nb = slot_i32()?
-        p_kp = slot_i32()?
-        p_dim = slot_i32()?
-        write_u64(p_rows, d_rows)
-        write_u64(p_out, d_out)
-        std.ffi.MutPtr.from_raw<u32>(p_nb).write(n_blocks)
-        std.ffi.MutPtr.from_raw<u32>(p_kp).write(kpool)
-        std.ffi.MutPtr.from_raw<u32>(p_dim).write(idx_dim)
-        params = malloc_bytes(40)?
-        write_u64(params, p_rows)
-        write_u64(params + 8, p_out)
-        write_u64(params + 16, p_nb)
-        write_u64(params + 24, p_kp)
-        write_u64(params + 32, p_dim)
+        pack_launch_u64(scratch, 0, d_rows)
+        pack_launch_u64(scratch, 1, d_out)
+        pack_launch_u32(scratch, 2, n_blocks)
+        pack_launch_u32(scratch, 3, kpool)
+        pack_launch_u32(scratch, 4, idx_dim)
         let total: u32 = out_elems.to_u32()
         let block: u32 = 256
         let grid = ((total - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_qsa_pool_mean_f32_slots(p_rows, p_out, p_nb, p_kp, p_dim, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_qsa_pool_mean_f32_slots(p_rows, p_out, p_nb, p_kp, p_dim, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_lightning_indexer_f32_slots(p_q: u64, p_k: u64, p_w: u64, p_mask: u64, p_out: u64, p_nq: u64, p_np: u64, p_nh: u64, p_dim: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_q)
-    free_ptr(p_k)
-    free_ptr(p_w)
-    free_ptr(p_mask)
-    free_ptr(p_out)
-    free_ptr(p_nq)
-    free_ptr(p_np)
-    free_ptr(p_nh)
-    free_ptr(p_dim)
 }
 
 pub fn launch_lightning_indexer_f32(s: Session, func: u64, d_q: u64, d_k: u64, d_w: u64, d_mask: u64, d_out: u64, n_q: u32, n_pool: u32, n_head: u32, idx_dim: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -3000,69 +2197,32 @@ pub fn launch_lightning_indexer_f32(s: Session, func: u64, d_q: u64, d_k: u64, d
         return
     }
     let api = session_api(s)?
-    let p_q: u64 = 0
-    let p_k: u64 = 0
-    let p_w: u64 = 0
-    let p_mask: u64 = 0
-    let p_out: u64 = 0
-    let p_nq: u64 = 0
-    let p_np: u64 = 0
-    let p_nh: u64 = 0
-    let p_dim: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_q = slot_u64()?
-        p_k = slot_u64()?
-        p_w = slot_u64()?
-        p_mask = slot_u64()?
-        p_out = slot_u64()?
-        p_nq = slot_i32()?
-        p_np = slot_i32()?
-        p_nh = slot_i32()?
-        p_dim = slot_i32()?
-        write_u64(p_q, d_q)
-        write_u64(p_k, d_k)
-        write_u64(p_w, d_w)
-        write_u64(p_mask, d_mask)
-        write_u64(p_out, d_out)
-        std.ffi.MutPtr.from_raw<u32>(p_nq).write(n_q)
-        std.ffi.MutPtr.from_raw<u32>(p_np).write(n_pool)
-        std.ffi.MutPtr.from_raw<u32>(p_nh).write(n_head)
-        std.ffi.MutPtr.from_raw<u32>(p_dim).write(idx_dim)
-        params = malloc_bytes(72)?
-        write_u64(params, p_q)
-        write_u64(params + 8, p_k)
-        write_u64(params + 16, p_w)
-        write_u64(params + 24, p_mask)
-        write_u64(params + 32, p_out)
-        write_u64(params + 40, p_nq)
-        write_u64(params + 48, p_np)
-        write_u64(params + 56, p_nh)
-        write_u64(params + 64, p_dim)
+        pack_launch_u64(scratch, 0, d_q)
+        pack_launch_u64(scratch, 1, d_k)
+        pack_launch_u64(scratch, 2, d_w)
+        pack_launch_u64(scratch, 3, d_mask)
+        pack_launch_u64(scratch, 4, d_out)
+        pack_launch_u32(scratch, 5, n_q)
+        pack_launch_u32(scratch, 6, n_pool)
+        pack_launch_u32(scratch, 7, n_head)
+        pack_launch_u32(scratch, 8, idx_dim)
         let warps: u32 = out_elems.to_u32()
         let block: u32 = 128
         let grid = ((warps - 1) / 4) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_lightning_indexer_f32_slots(p_q, p_k, p_w, p_mask, p_out, p_nq, p_np, p_nh, p_dim, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_lightning_indexer_f32_slots(p_q, p_k, p_w, p_mask, p_out, p_nq, p_np, p_nh, p_dim, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_top_k_f32_slots(p_scores: u64, p_out: u64, p_rows: u64, p_cols: u64, p_k: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_scores)
-    free_ptr(p_out)
-    free_ptr(p_rows)
-    free_ptr(p_cols)
-    free_ptr(p_k)
 }
 
 pub fn launch_top_k_f32(s: Session, func: u64, d_scores: u64, d_out: u64, n_rows: u32, n_cols: u32, k: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -3089,58 +2249,27 @@ pub fn launch_top_k_f32(s: Session, func: u64, d_scores: u64, d_out: u64, n_rows
         return
     }
     let api = session_api(s)?
-    let p_scores: u64 = 0
-    let p_out: u64 = 0
-    let p_rows: u64 = 0
-    let p_cols: u64 = 0
-    let p_k: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_scores = slot_u64()?
-        p_out = slot_u64()?
-        p_rows = slot_i32()?
-        p_cols = slot_i32()?
-        p_k = slot_i32()?
-        write_u64(p_scores, d_scores)
-        write_u64(p_out, d_out)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(n_rows)
-        std.ffi.MutPtr.from_raw<u32>(p_cols).write(n_cols)
-        std.ffi.MutPtr.from_raw<u32>(p_k).write(k)
-        params = malloc_bytes(40)?
-        write_u64(params, p_scores)
-        write_u64(params + 8, p_out)
-        write_u64(params + 16, p_rows)
-        write_u64(params + 24, p_cols)
-        write_u64(params + 32, p_k)
+        pack_launch_u64(scratch, 0, d_scores)
+        pack_launch_u64(scratch, 1, d_out)
+        pack_launch_u32(scratch, 2, n_rows)
+        pack_launch_u32(scratch, 3, n_cols)
+        pack_launch_u32(scratch, 4, k)
         let block: u32 = 256
         let grid = n_rows
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_top_k_f32_slots(p_scores, p_out, p_rows, p_cols, p_k, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_top_k_f32_slots(p_scores, p_out, p_rows, p_cols, p_k, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_qsa_select_f32_slots(p_top_k: u64, p_score: u64, p_pool_idxs: u64, p_tail_idxs: u64, p_out: u64, p_rows: u64, p_pool: u64, p_top: u64, p_kpool: u64, p_extra: u64, p_nkv: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_top_k)
-    free_ptr(p_score)
-    free_ptr(p_pool_idxs)
-    free_ptr(p_tail_idxs)
-    free_ptr(p_out)
-    free_ptr(p_rows)
-    free_ptr(p_pool)
-    free_ptr(p_top)
-    free_ptr(p_kpool)
-    free_ptr(p_extra)
-    free_ptr(p_nkv)
 }
 
 pub fn launch_qsa_select_f32(s: Session, func: u64, d_top_k: u64, d_score: u64, d_pool_idxs: u64, d_tail_idxs: u64, d_out: u64, n_rows: u32, n_pool: u32, n_top: u32, kpool: u32, n_extra: u32, n_kv: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -3180,83 +2309,33 @@ pub fn launch_qsa_select_f32(s: Session, func: u64, d_top_k: u64, d_score: u64, 
         return
     }
     let api = session_api(s)?
-    let p_top_k: u64 = 0
-    let p_score: u64 = 0
-    let p_pool_idxs: u64 = 0
-    let p_tail_idxs: u64 = 0
-    let p_out: u64 = 0
-    let p_rows: u64 = 0
-    let p_pool: u64 = 0
-    let p_top: u64 = 0
-    let p_kpool: u64 = 0
-    let p_extra: u64 = 0
-    let p_nkv: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_top_k = slot_u64()?
-        p_score = slot_u64()?
-        p_pool_idxs = slot_u64()?
-        p_tail_idxs = slot_u64()?
-        p_out = slot_u64()?
-        p_rows = slot_i32()?
-        p_pool = slot_i32()?
-        p_top = slot_i32()?
-        p_kpool = slot_i32()?
-        p_extra = slot_i32()?
-        p_nkv = slot_i32()?
-        write_u64(p_top_k, d_top_k)
-        write_u64(p_score, d_score)
-        write_u64(p_pool_idxs, d_pool_idxs)
-        write_u64(p_tail_idxs, d_tail_idxs)
-        write_u64(p_out, d_out)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(n_rows)
-        std.ffi.MutPtr.from_raw<u32>(p_pool).write(n_pool)
-        std.ffi.MutPtr.from_raw<u32>(p_top).write(n_top)
-        std.ffi.MutPtr.from_raw<u32>(p_kpool).write(kpool)
-        std.ffi.MutPtr.from_raw<u32>(p_extra).write(n_extra)
-        std.ffi.MutPtr.from_raw<u32>(p_nkv).write(n_kv)
-        params = malloc_bytes(88)?
-        write_u64(params, p_top_k)
-        write_u64(params + 8, p_score)
-        write_u64(params + 16, p_pool_idxs)
-        write_u64(params + 24, p_tail_idxs)
-        write_u64(params + 32, p_out)
-        write_u64(params + 40, p_rows)
-        write_u64(params + 48, p_pool)
-        write_u64(params + 56, p_top)
-        write_u64(params + 64, p_kpool)
-        write_u64(params + 72, p_extra)
-        write_u64(params + 80, p_nkv)
+        pack_launch_u64(scratch, 0, d_top_k)
+        pack_launch_u64(scratch, 1, d_score)
+        pack_launch_u64(scratch, 2, d_pool_idxs)
+        pack_launch_u64(scratch, 3, d_tail_idxs)
+        pack_launch_u64(scratch, 4, d_out)
+        pack_launch_u32(scratch, 5, n_rows)
+        pack_launch_u32(scratch, 6, n_pool)
+        pack_launch_u32(scratch, 7, n_top)
+        pack_launch_u32(scratch, 8, kpool)
+        pack_launch_u32(scratch, 9, n_extra)
+        pack_launch_u32(scratch, 10, n_kv)
         let block: u32 = 256
         let grid = n_rows
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_qsa_select_f32_slots(p_top_k, p_score, p_pool_idxs, p_tail_idxs, p_out, p_rows, p_pool, p_top, p_kpool, p_extra, p_nkv, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_qsa_select_f32_slots(p_top_k, p_score, p_pool_idxs, p_tail_idxs, p_out, p_rows, p_pool, p_top, p_kpool, p_extra, p_nkv, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_qsa_attn_f32_slots(p_q: u64, p_k: u64, p_v: u64, p_sel: u64, p_out: u64, p_nq: u64, p_nkv: u64, p_nsel: u64, p_nh: u64, p_nhkv: u64, p_hd: u64, p_scale: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_q)
-    free_ptr(p_k)
-    free_ptr(p_v)
-    free_ptr(p_sel)
-    free_ptr(p_out)
-    free_ptr(p_nq)
-    free_ptr(p_nkv)
-    free_ptr(p_nsel)
-    free_ptr(p_nh)
-    free_ptr(p_nhkv)
-    free_ptr(p_hd)
-    free_ptr(p_scale)
 }
 
 pub fn launch_qsa_attn_f32(s: Session, func: u64, d_q: u64, d_k: u64, d_v: u64, d_sel: u64, d_out: u64, n_q: u32, n_kv: u32, n_sel: u32, n_head: u32, n_head_kv: u32, head_dim: u32, scale: f32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -3317,81 +2396,34 @@ pub fn launch_qsa_attn_f32(s: Session, func: u64, d_q: u64, d_k: u64, d_v: u64, 
         return
     }
     let api = session_api(s)?
-    let p_q: u64 = 0
-    let p_k: u64 = 0
-    let p_v: u64 = 0
-    let p_sel: u64 = 0
-    let p_out: u64 = 0
-    let p_nq: u64 = 0
-    let p_nkv: u64 = 0
-    let p_nsel: u64 = 0
-    let p_nh: u64 = 0
-    let p_nhkv: u64 = 0
-    let p_hd: u64 = 0
-    let p_scale: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_q = slot_u64()?
-        p_k = slot_u64()?
-        p_v = slot_u64()?
-        p_sel = slot_u64()?
-        p_out = slot_u64()?
-        p_nq = slot_i32()?
-        p_nkv = slot_i32()?
-        p_nsel = slot_i32()?
-        p_nh = slot_i32()?
-        p_nhkv = slot_i32()?
-        p_hd = slot_i32()?
-        p_scale = slot_f32()?
-        write_u64(p_q, d_q)
-        write_u64(p_k, d_k)
-        write_u64(p_v, d_v)
-        write_u64(p_sel, d_sel)
-        write_u64(p_out, d_out)
-        std.ffi.MutPtr.from_raw<u32>(p_nq).write(n_q)
-        std.ffi.MutPtr.from_raw<u32>(p_nkv).write(n_kv)
-        std.ffi.MutPtr.from_raw<u32>(p_nsel).write(n_sel)
-        std.ffi.MutPtr.from_raw<u32>(p_nh).write(n_head)
-        std.ffi.MutPtr.from_raw<u32>(p_nhkv).write(n_head_kv)
-        std.ffi.MutPtr.from_raw<u32>(p_hd).write(head_dim)
-        std.ffi.MutPtr.from_raw<f32>(p_scale).write(scale)
-        params = malloc_bytes(96)?
-        write_u64(params, p_q)
-        write_u64(params + 8, p_k)
-        write_u64(params + 16, p_v)
-        write_u64(params + 24, p_sel)
-        write_u64(params + 32, p_out)
-        write_u64(params + 40, p_nq)
-        write_u64(params + 48, p_nkv)
-        write_u64(params + 56, p_nsel)
-        write_u64(params + 64, p_nh)
-        write_u64(params + 72, p_nhkv)
-        write_u64(params + 80, p_hd)
-        write_u64(params + 88, p_scale)
+        pack_launch_u64(scratch, 0, d_q)
+        pack_launch_u64(scratch, 1, d_k)
+        pack_launch_u64(scratch, 2, d_v)
+        pack_launch_u64(scratch, 3, d_sel)
+        pack_launch_u64(scratch, 4, d_out)
+        pack_launch_u32(scratch, 5, n_q)
+        pack_launch_u32(scratch, 6, n_kv)
+        pack_launch_u32(scratch, 7, n_sel)
+        pack_launch_u32(scratch, 8, n_head)
+        pack_launch_u32(scratch, 9, n_head_kv)
+        pack_launch_u32(scratch, 10, head_dim)
+        pack_launch_f32(scratch, 11, scale)
         let grid: u32 = q_rows.to_u32()
         let block: u32 = 32
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_qsa_attn_f32_slots(p_q, p_k, p_v, p_sel, p_out, p_nq, p_nkv, p_nsel, p_nh, p_nhkv, p_hd, p_scale, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_qsa_attn_f32_slots(p_q, p_k, p_v, p_sel, p_out, p_nq, p_nkv, p_nsel, p_nh, p_nhkv, p_hd, p_scale, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_ssm_alpha_gate_f32_slots(p_alpha: u64, p_dt: u64, p_a: u64, p_out: u64, p_rows: u64, p_n_heads: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_alpha)
-    free_ptr(p_dt)
-    free_ptr(p_a)
-    free_ptr(p_out)
-    free_ptr(p_rows)
-    free_ptr(p_n_heads)
 }
 
 pub fn launch_ssm_alpha_gate_f32(s: Session, func: u64, d_alpha: u64, d_dt: u64, d_a: u64, d_out: u64, rows: u32, n_heads: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -3406,56 +2438,29 @@ pub fn launch_ssm_alpha_gate_f32(s: Session, func: u64, d_alpha: u64, d_dt: u64,
         return
     }
     let api = session_api(s)?
-    let p_alpha: u64 = 0
-    let p_dt: u64 = 0
-    let p_a: u64 = 0
-    let p_out: u64 = 0
-    let p_rows: u64 = 0
-    let p_n_heads: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_alpha = slot_u64()?
-        p_dt = slot_u64()?
-        p_a = slot_u64()?
-        p_out = slot_u64()?
-        p_rows = slot_i32()?
-        p_n_heads = slot_i32()?
-        write_u64(p_alpha, d_alpha)
-        write_u64(p_dt, d_dt)
-        write_u64(p_a, d_a)
-        write_u64(p_out, d_out)
-        std.ffi.MutPtr.from_raw<u32>(p_rows).write(rows)
-        std.ffi.MutPtr.from_raw<u32>(p_n_heads).write(n_heads)
-        params = malloc_bytes(48)?
-        write_u64(params, p_alpha)
-        write_u64(params + 8, p_dt)
-        write_u64(params + 16, p_a)
-        write_u64(params + 24, p_out)
-        write_u64(params + 32, p_rows)
-        write_u64(params + 40, p_n_heads)
+        pack_launch_u64(scratch, 0, d_alpha)
+        pack_launch_u64(scratch, 1, d_dt)
+        pack_launch_u64(scratch, 2, d_a)
+        pack_launch_u64(scratch, 3, d_out)
+        pack_launch_u32(scratch, 4, rows)
+        pack_launch_u32(scratch, 5, n_heads)
         let total: u32 = total64.to_u32()
         let block: u32 = 256
         let grid = ((total - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_ssm_alpha_gate_f32_slots(p_alpha, p_dt, p_a, p_out, p_rows, p_n_heads, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_ssm_alpha_gate_f32_slots(p_alpha, p_dt, p_a, p_out, p_rows, p_n_heads, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_scale_f32_slots(p_x: u64, p_out: u64, p_n: u64, p_scale: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_x)
-    free_ptr(p_out)
-    free_ptr(p_n)
-    free_ptr(p_scale)
 }
 
 pub fn launch_scale_f32(s: Session, func: u64, d_x: u64, d_out: u64, n: u32, scale: f32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -3463,47 +2468,26 @@ pub fn launch_scale_f32(s: Session, func: u64, d_x: u64, d_out: u64, n: u32, sca
         return
     }
     let api = session_api(s)?
-    let p_x: u64 = 0
-    let p_out: u64 = 0
-    let p_n: u64 = 0
-    let p_scale: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_x = slot_u64()?
-        p_out = slot_u64()?
-        p_n = slot_i32()?
-        p_scale = slot_f32()?
-        write_u64(p_x, d_x)
-        write_u64(p_out, d_out)
-        std.ffi.MutPtr.from_raw<u32>(p_n).write(n)
-        std.ffi.MutPtr.from_raw<f32>(p_scale).write(scale)
-        params = malloc_bytes(32)?
-        write_u64(params, p_x)
-        write_u64(params + 8, p_out)
-        write_u64(params + 16, p_n)
-        write_u64(params + 24, p_scale)
+        pack_launch_u64(scratch, 0, d_x)
+        pack_launch_u64(scratch, 1, d_out)
+        pack_launch_u32(scratch, 2, n)
+        pack_launch_f32(scratch, 3, scale)
         let block: u32 = 256
         let grid = ((n - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_scale_f32_slots(p_x, p_out, p_n, p_scale, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_scale_f32_slots(p_x, p_out, p_n, p_scale, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_add_f32_slots(p_a: u64, p_b: u64, p_out: u64, p_n: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_a)
-    free_ptr(p_b)
-    free_ptr(p_out)
-    free_ptr(p_n)
 }
 
 pub fn launch_add_f32(s: Session, func: u64, d_a: u64, d_b: u64, d_out: u64, n: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -3511,50 +2495,26 @@ pub fn launch_add_f32(s: Session, func: u64, d_a: u64, d_b: u64, d_out: u64, n: 
         return
     }
     let api = session_api(s)?
-    let p_a: u64 = 0
-    let p_b: u64 = 0
-    let p_out: u64 = 0
-    let p_n: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_a = slot_u64()?
-        p_b = slot_u64()?
-        p_out = slot_u64()?
-        p_n = slot_i32()?
-        write_u64(p_a, d_a)
-        write_u64(p_b, d_b)
-        write_u64(p_out, d_out)
-        std.ffi.MutPtr.from_raw<u32>(p_n).write(n)
-        params = malloc_bytes(32)?
-        write_u64(params, p_a)
-        write_u64(params + 8, p_b)
-        write_u64(params + 16, p_out)
-        write_u64(params + 24, p_n)
+        pack_launch_u64(scratch, 0, d_a)
+        pack_launch_u64(scratch, 1, d_b)
+        pack_launch_u64(scratch, 2, d_out)
+        pack_launch_u32(scratch, 3, n)
         let block: u32 = 256
         let grid = ((n - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_add_f32_slots(p_a, p_b, p_out, p_n, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_add_f32_slots(p_a, p_b, p_out, p_n, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_ple_gate_f32_slots(p_key: u64, p_query: u64, p_value: u64, p_out: u64, p_tokens: u64, p_hc: u64, p_n_embd: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_key)
-    free_ptr(p_query)
-    free_ptr(p_value)
-    free_ptr(p_out)
-    free_ptr(p_tokens)
-    free_ptr(p_hc)
-    free_ptr(p_n_embd)
 }
 
 pub fn launch_ple_gate_f32(s: Session, func: u64, d_key: u64, d_query: u64, d_value: u64, d_out: u64, tokens: u32, hc: u32, n_embd: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -3575,66 +2535,30 @@ pub fn launch_ple_gate_f32(s: Session, func: u64, d_key: u64, d_query: u64, d_va
         return
     }
     let api = session_api(s)?
-    let p_key: u64 = 0
-    let p_query: u64 = 0
-    let p_value: u64 = 0
-    let p_out: u64 = 0
-    let p_tokens: u64 = 0
-    let p_hc: u64 = 0
-    let p_n_embd: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_key = slot_u64()?
-        p_query = slot_u64()?
-        p_value = slot_u64()?
-        p_out = slot_u64()?
-        p_tokens = slot_i32()?
-        p_hc = slot_i32()?
-        p_n_embd = slot_i32()?
-        write_u64(p_key, d_key)
-        write_u64(p_query, d_query)
-        write_u64(p_value, d_value)
-        write_u64(p_out, d_out)
-        std.ffi.MutPtr.from_raw<u32>(p_tokens).write(tokens)
-        std.ffi.MutPtr.from_raw<u32>(p_hc).write(hc)
-        std.ffi.MutPtr.from_raw<u32>(p_n_embd).write(n_embd)
-        params = malloc_bytes(56)?
-        write_u64(params, p_key)
-        write_u64(params + 8, p_query)
-        write_u64(params + 16, p_value)
-        write_u64(params + 24, p_out)
-        write_u64(params + 32, p_tokens)
-        write_u64(params + 40, p_hc)
-        write_u64(params + 48, p_n_embd)
+        pack_launch_u64(scratch, 0, d_key)
+        pack_launch_u64(scratch, 1, d_query)
+        pack_launch_u64(scratch, 2, d_value)
+        pack_launch_u64(scratch, 3, d_out)
+        pack_launch_u32(scratch, 4, tokens)
+        pack_launch_u32(scratch, 5, hc)
+        pack_launch_u32(scratch, 6, n_embd)
         let rows: u32 = rows64.to_u32()
         let block: u32 = 128
         let grid = ((rows - 1) / 4) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_ple_gate_f32_slots(p_key, p_query, p_value, p_out, p_tokens, p_hc, p_n_embd, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_ple_gate_f32_slots(p_key, p_query, p_value, p_out, p_tokens, p_hc, p_n_embd, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_ple_conv1d_bf16_f32_slots(p_x: u64, p_w: u64, p_out: u64, p_channels: u64, p_seq_tokens: u64, p_seqs: u64, p_kern: u64, p_dil: u64, p_hist: u64, p_len: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_x)
-    free_ptr(p_w)
-    free_ptr(p_out)
-    free_ptr(p_channels)
-    free_ptr(p_seq_tokens)
-    free_ptr(p_seqs)
-    free_ptr(p_kern)
-    free_ptr(p_dil)
-    free_ptr(p_hist)
-    free_ptr(p_len)
 }
 
 pub fn launch_ple_conv1d_bf16_f32(s: Session, func: u64, d_x: u64, d_w: u64, d_out: u64, channels: u32, seq_tokens: u32, seqs: u32, kern: u32, dil: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -3682,74 +2606,33 @@ pub fn launch_ple_conv1d_bf16_f32(s: Session, func: u64, d_x: u64, d_w: u64, d_o
     let hist: u32 = hist64.to_u32()
     let len: u32 = len64.to_u32()
     let api = session_api(s)?
-    let p_x: u64 = 0
-    let p_w: u64 = 0
-    let p_out: u64 = 0
-    let p_channels: u64 = 0
-    let p_seq_tokens: u64 = 0
-    let p_seqs: u64 = 0
-    let p_kern: u64 = 0
-    let p_dil: u64 = 0
-    let p_hist: u64 = 0
-    let p_len: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_x = slot_u64()?
-        p_w = slot_u64()?
-        p_out = slot_u64()?
-        p_channels = slot_i32()?
-        p_seq_tokens = slot_i32()?
-        p_seqs = slot_i32()?
-        p_kern = slot_i32()?
-        p_dil = slot_i32()?
-        p_hist = slot_i32()?
-        p_len = slot_i32()?
-        write_u64(p_x, d_x)
-        write_u64(p_w, d_w)
-        write_u64(p_out, d_out)
-        std.ffi.MutPtr.from_raw<u32>(p_channels).write(channels)
-        std.ffi.MutPtr.from_raw<u32>(p_seq_tokens).write(seq_tokens)
-        std.ffi.MutPtr.from_raw<u32>(p_seqs).write(seqs)
-        std.ffi.MutPtr.from_raw<u32>(p_kern).write(kern)
-        std.ffi.MutPtr.from_raw<u32>(p_dil).write(dil)
-        std.ffi.MutPtr.from_raw<u32>(p_hist).write(hist)
-        std.ffi.MutPtr.from_raw<u32>(p_len).write(len)
-        params = malloc_bytes(80)?
-        write_u64(params, p_x)
-        write_u64(params + 8, p_w)
-        write_u64(params + 16, p_out)
-        write_u64(params + 24, p_channels)
-        write_u64(params + 32, p_seq_tokens)
-        write_u64(params + 40, p_seqs)
-        write_u64(params + 48, p_kern)
-        write_u64(params + 56, p_dil)
-        write_u64(params + 64, p_hist)
-        write_u64(params + 72, p_len)
+        pack_launch_u64(scratch, 0, d_x)
+        pack_launch_u64(scratch, 1, d_w)
+        pack_launch_u64(scratch, 2, d_out)
+        pack_launch_u32(scratch, 3, channels)
+        pack_launch_u32(scratch, 4, seq_tokens)
+        pack_launch_u32(scratch, 5, seqs)
+        pack_launch_u32(scratch, 6, kern)
+        pack_launch_u32(scratch, 7, dil)
+        pack_launch_u32(scratch, 8, hist)
+        pack_launch_u32(scratch, 9, len)
         let count: u32 = count64.to_u32()
         let block: u32 = 256
         let grid = ((count - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_ple_conv1d_bf16_f32_slots(p_x, p_w, p_out, p_channels, p_seq_tokens, p_seqs, p_kern, p_dil, p_hist, p_len, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_ple_conv1d_bf16_f32_slots(p_x, p_w, p_out, p_channels, p_seq_tokens, p_seqs, p_kern, p_dil, p_hist, p_len, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_conv_history_assemble_f32_slots(p_dst: u64, p_hist: u64, p_src: u64, p_channels: u64, p_hist_len: u64, p_n_tokens: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_dst)
-    free_ptr(p_hist)
-    free_ptr(p_src)
-    free_ptr(p_channels)
-    free_ptr(p_hist_len)
-    free_ptr(p_n_tokens)
 }
 
 pub fn launch_conv_history_assemble_f32(s: Session, func: u64, d_dst: u64, d_hist: u64, d_src: u64, channels: u32, hist_len: u32, n_tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -3768,56 +2651,28 @@ pub fn launch_conv_history_assemble_f32(s: Session, func: u64, d_dst: u64, d_his
     }
     let count: u32 = channels * cols
     let api = session_api(s)?
-    let p_dst: u64 = 0
-    let p_hist: u64 = 0
-    let p_src: u64 = 0
-    let p_channels: u64 = 0
-    let p_hist_len: u64 = 0
-    let p_n_tokens: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_dst = slot_u64()?
-        p_hist = slot_u64()?
-        p_src = slot_u64()?
-        p_channels = slot_i32()?
-        p_hist_len = slot_i32()?
-        p_n_tokens = slot_i32()?
-        write_u64(p_dst, d_dst)
-        write_u64(p_hist, d_hist)
-        write_u64(p_src, d_src)
-        std.ffi.MutPtr.from_raw<u32>(p_channels).write(channels)
-        std.ffi.MutPtr.from_raw<u32>(p_hist_len).write(hist_len)
-        std.ffi.MutPtr.from_raw<u32>(p_n_tokens).write(n_tokens)
-        params = malloc_bytes(48)?
-        write_u64(params, p_dst)
-        write_u64(params + 8, p_hist)
-        write_u64(params + 16, p_src)
-        write_u64(params + 24, p_channels)
-        write_u64(params + 32, p_hist_len)
-        write_u64(params + 40, p_n_tokens)
+        pack_launch_u64(scratch, 0, d_dst)
+        pack_launch_u64(scratch, 1, d_hist)
+        pack_launch_u64(scratch, 2, d_src)
+        pack_launch_u32(scratch, 3, channels)
+        pack_launch_u32(scratch, 4, hist_len)
+        pack_launch_u32(scratch, 5, n_tokens)
         let block: u32 = 256
         let grid = ((count - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_conv_history_assemble_f32_slots(p_dst, p_hist, p_src, p_channels, p_hist_len, p_n_tokens, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_conv_history_assemble_f32_slots(p_dst, p_hist, p_src, p_channels, p_hist_len, p_n_tokens, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
-}
-
-priv fn free_conv_history_store_f32_slots(p_dst: u64, p_src: u64, p_channels: u64, p_hist_len: u64, p_n_tokens: u64, params: u64) needs { Dyn } {
-    free_ptr(params)
-    free_ptr(p_dst)
-    free_ptr(p_src)
-    free_ptr(p_channels)
-    free_ptr(p_hist_len)
-    free_ptr(p_n_tokens)
 }
 
 pub fn launch_conv_history_store_f32(s: Session, func: u64, d_dst: u64, d_src: u64, channels: u32, hist_len: u32, n_tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
@@ -3839,42 +2694,26 @@ pub fn launch_conv_history_store_f32(s: Session, func: u64, d_dst: u64, d_src: u
     }
     let count: u32 = channels * hist_len
     let api = session_api(s)?
-    let p_dst: u64 = 0
-    let p_src: u64 = 0
-    let p_channels: u64 = 0
-    let p_hist_len: u64 = 0
-    let p_n_tokens: u64 = 0
-    let params: u64 = 0
+    let scratch = acquire_launch_scratch(s)?
     let launched = try {
-        p_dst = slot_u64()?
-        p_src = slot_u64()?
-        p_channels = slot_i32()?
-        p_hist_len = slot_i32()?
-        p_n_tokens = slot_i32()?
-        write_u64(p_dst, d_dst)
-        write_u64(p_src, d_src)
-        std.ffi.MutPtr.from_raw<u32>(p_channels).write(channels)
-        std.ffi.MutPtr.from_raw<u32>(p_hist_len).write(hist_len)
-        std.ffi.MutPtr.from_raw<u32>(p_n_tokens).write(n_tokens)
-        params = malloc_bytes(40)?
-        write_u64(params, p_dst)
-        write_u64(params + 8, p_src)
-        write_u64(params + 16, p_channels)
-        write_u64(params + 24, p_hist_len)
-        write_u64(params + 32, p_n_tokens)
+        pack_launch_u64(scratch, 0, d_dst)
+        pack_launch_u64(scratch, 1, d_src)
+        pack_launch_u32(scratch, 2, channels)
+        pack_launch_u32(scratch, 3, hist_len)
+        pack_launch_u32(scratch, 4, n_tokens)
         let block: u32 = 256
         let grid = ((count - 1) / block) + 1
-        let code = Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, params, 0)
+        let code = launch_kernel_code(api, func, grid, block, scratch)
         check(code)?
         true
     } catch {
         e => {
-            free_conv_history_store_f32_slots(p_dst, p_src, p_channels, p_hist_len, p_n_tokens, params)
+            release_launch_scratch(s, scratch)
             rethrow(e)?
             false
         }
     }
-    free_conv_history_store_f32_slots(p_dst, p_src, p_channels, p_hist_len, p_n_tokens, params)
+    release_launch_scratch(s, scratch)
     let _ = launched
 }
 
