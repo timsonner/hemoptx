@@ -2230,14 +2230,14 @@ priv fn run_moe_ffn(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, mut 
         e => fail map_cuda_fwd(e)
     }
     let ids = decode_expert_ids(raw, cfg.expert_count)?
-    stage_layer_experts(session, mut weights, fd, layer, ids) catch {
+    let ptrs = resolve_layer_experts(session, mut weights, fd, layer, ids) catch {
         e => fail map_weights_fwd(e)
     }
     let down_kind = expert_kind(weights.layers[layer.to_u64()].down_exps, "ffn_down_exps.weight")?
     for slot in 0..8 {
-        let gp = weights.stage.dptr + expert_slot_offset(weights.stage, 0, slot.to_u32())
-        let up = weights.stage.dptr + expert_slot_offset(weights.stage, 1, slot.to_u32())
-        let dn = weights.stage.dptr + expert_slot_offset(weights.stage, 2, slot.to_u32())
+        let gp = ptrs[slot].gate_dptr
+        let up = ptrs[slot].up_dptr
+        let dn = ptrs[slot].down_dptr
         launch_q4k_f32_matvec(session, k.q4k_matvec, gp, scratch_ptr(state, .HcMixed), scratch_ptr(state, .MoeExpGate), 512, 2048) catch {
             e => fail map_cuda_fwd(e)
         }
@@ -3779,13 +3779,13 @@ priv fn run_layer1_moe(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, m
             e => fail map_cuda_fwd(e)
         }
         let ids = decode_expert_ids(raw, cfg.expert_count)?
-        stage_layer_experts(session, mut weights, fd, layer, ids) catch {
+        let ptrs = resolve_layer_experts(session, mut weights, fd, layer, ids) catch {
             e => fail map_weights_fwd(e)
         }
         for slot in 0..8 {
-            let gp = weights.stage.dptr + expert_slot_offset(weights.stage, 0, slot.to_u32())
-            let up = weights.stage.dptr + expert_slot_offset(weights.stage, 1, slot.to_u32())
-            let dn = weights.stage.dptr + expert_slot_offset(weights.stage, 2, slot.to_u32())
+            let gp = ptrs[slot].gate_dptr
+            let up = ptrs[slot].up_dptr
+            let dn = ptrs[slot].down_dptr
             launch_q4k_f32_matvec(session, k.q4k_matvec, gp, scratch_ptr(state, .HcMixed) + t * 2048 * FWD_F32_BYTES, scratch_ptr(state, .MoeExpGate), 512, 2048) catch {
                 e => fail map_cuda_fwd(e)
             }
@@ -5621,13 +5621,13 @@ priv fn run_moe_ffn_any(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, 
             e => fail map_cuda_fwd(e)
         }
         let ids = decode_expert_ids(raw, cfg.expert_count)?
-        stage_layer_experts(session, mut weights, fd, layer, ids) catch {
+        let ptrs = resolve_layer_experts(session, mut weights, fd, layer, ids) catch {
             e => fail map_weights_fwd(e)
         }
         for slot in 0..8 {
-            let gp = weights.stage.dptr + expert_slot_offset(weights.stage, 0, slot.to_u32())
-            let up = weights.stage.dptr + expert_slot_offset(weights.stage, 1, slot.to_u32())
-            let dn = weights.stage.dptr + expert_slot_offset(weights.stage, 2, slot.to_u32())
+            let gp = ptrs[slot].gate_dptr
+            let up = ptrs[slot].up_dptr
+            let dn = ptrs[slot].down_dptr
             launch_q4k_f32_matvec(session, k.q4k_matvec, gp, scratch_ptr(state, .HcMixed) + t * 2048 * FWD_F32_BYTES, scratch_ptr(state, .MoeExpGate), 512, 2048) catch {
                 e => fail map_cuda_fwd(e)
             }
