@@ -261,6 +261,10 @@ priv struct LayerKernels {
     swiglu_q8_1: u64
     q4k_dp4a_vec4_matvec: u64
     q6k_dp4a_matvec: u64
+    swiglu_q8_1_batched: u64
+    q4k_gate_up_batched: u64
+    q4k_down_batched: u64
+    q6k_down_batched: u64
     bf16_matvec: u64
     f32_matvec: u64
     rms_norm: u64
@@ -1396,6 +1400,18 @@ priv fn load_layer_kernels(session: Session) -> LayerKernels needs { std.mem.Are
         q6k_dp4a_matvec: module_function(session, module, KERNEL_Q6K_Q8_1_DP4A_MATVEC) catch {
             e => fail map_cuda_fwd(e)
         },
+        swiglu_q8_1_batched: module_function(session, module, KERNEL_SWIGLU_Q8_1_BATCHED) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        q4k_gate_up_batched: module_function(session, module, KERNEL_Q4K_GATE_UP_BATCHED) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        q4k_down_batched: module_function(session, module, KERNEL_Q4K_DOWN_BATCHED) catch {
+            e => fail map_cuda_fwd(e)
+        },
+        q6k_down_batched: module_function(session, module, KERNEL_Q6K_DOWN_BATCHED) catch {
+            e => fail map_cuda_fwd(e)
+        },
         bf16_matvec: module_function(session, module, KERNEL_BF16_F32_MATVEC) catch {
             e => fail map_cuda_fwd(e)
         },
@@ -2017,6 +2033,50 @@ priv fn launch_moe_down_fused(session: Session, k: LayerKernels, state: Qwen4Sta
 
 priv fn moe_hc_q8_ready(state: Qwen4State, cols: u32) -> bool {
     dp4a_matvec_ready(cols, q8_act_ptr(state), q8_act_bytes(state))
+}
+
+priv fn moe_experts_batched_ready(state: Qwen4State, n_embd: u32, n_ff: u32, gate_kind: MatvecKind, up_kind: MatvecKind, down_kind: MatvecKind) -> bool {
+    if !(down_kind is .Q4K || down_kind is .Q6K) {
+        return false
+    }
+    if !(gate_kind is .Q4K) || !(up_kind is .Q4K) {
+        return false
+    }
+    if n_embd == 0 || n_ff == 0 {
+        return false
+    }
+    if n_embd % FWD_DP4A_ALIGN != 0 || n_ff % FWD_DP4A_ALIGN != 0 {
+        return false
+    }
+    if !moe_hc_q8_ready(state, n_embd) {
+        return false
+    }
+    let q8_slot = q8_bytes_for_cols(n_ff)
+    let hold_bytes = scratch_bytes_of(state, .Q8Scratch)
+    if q8_slot == 0 || q8_slot > hold_bytes / 8 {
+        return false
+    }
+    if n_ff > n_embd / 2 {
+        return false
+    }
+    let slots_bytes = scratch_bytes_of(state, .MoeSlots)
+    let temp_bytes = n_ff.to_u64() * 64
+    if slots_bytes < temp_bytes {
+        return false
+    }
+    slots_bytes >= n_embd.to_u64() * 32
+}
+
+priv fn moe_ptrs_ready(ptrs: Vec<ResolvedExpertPtrs>) -> bool {
+    if ptrs.len() != 8 {
+        return false
+    }
+    for p in ptrs {
+        if p.gate_dptr == 0 || p.up_dptr == 0 || p.down_dptr == 0 {
+            return false
+        }
+    }
+    true
 }
 
 priv fn maybe_quantize_moe_hc(session: Session, k: LayerKernels, state: Qwen4State, d_x: u64, cols: u32) -> bool needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
@@ -5452,6 +5512,11 @@ priv fn run_moe_ffn_any(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, 
         e => fail map_cuda_fwd(e)
     }
     let down_kind = expert_kind(weights.layers[layer.to_u64()].down_exps, "ffn_down_exps.weight")?
+    let gate_kind = expert_kind(weights.layers[layer.to_u64()].gate_exps, "ffn_gate_exps.weight")?
+    let up_kind = expert_kind(weights.layers[layer.to_u64()].up_exps, "ffn_up_exps.weight")?
+    let n_embd = cfg.embedding_length
+    let n_ff = cfg.expert_feed_forward_length[layer.to_u64()]
+    let batched_ok = tokens == 1 && moe_experts_batched_ready(state, n_embd, n_ff, gate_kind, up_kind, down_kind)
     for t in 0..tokens.to_u64() {
         let raw = memcpy_dtoh(session, 32, scratch_ptr(state, .MoeIds) + t * 32) catch {
             e => fail map_cuda_fwd(e)
@@ -5462,13 +5527,65 @@ priv fn run_moe_ffn_any(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, 
         }
         let hc_t = scratch_ptr(state, .HcMixed) + t * 2048 * FWD_F32_BYTES
         let hc_ready = maybe_quantize_moe_hc(session, k, state, hc_t, 2048)?
-        for slot in 0..8 {
-            let gp = ptrs[slot].gate_dptr
-            let up = ptrs[slot].up_dptr
-            let dn = ptrs[slot].down_dptr
-            launch_q4k_maybe_prequant(session, k, gp, hc_t, q8_act_ptr(state), scratch_ptr(state, .MoeExpGate), 512, 2048, q8_act_bytes(state), hc_ready)?
-            launch_q4k_maybe_prequant(session, k, up, hc_t, q8_act_ptr(state), scratch_ptr(state, .MoeExpUp), 512, 2048, q8_act_bytes(state), hc_ready)?
-            launch_moe_down_fused(session, k, state, down_kind, scratch_ptr(state, .MoeExpGate), scratch_ptr(state, .MoeExpUp), dn, scratch_ptr(state, .MoeSlots) + (t * 8 + slot) * 8192, 2048, 512)?
+        if batched_ok && hc_ready && moe_ptrs_ready(ptrs) {
+            let slots_base = scratch_ptr(state, .MoeSlots)
+            let up_base = slots_base + 8 * n_ff.to_u64() * 4
+            let g_ptrs: [u64; 8] = [
+                ptrs[0].gate_dptr,
+                ptrs[1].gate_dptr,
+                ptrs[2].gate_dptr,
+                ptrs[3].gate_dptr,
+                ptrs[4].gate_dptr,
+                ptrs[5].gate_dptr,
+                ptrs[6].gate_dptr,
+                ptrs[7].gate_dptr,
+            ]
+            let u_ptrs: [u64; 8] = [
+                ptrs[0].up_dptr,
+                ptrs[1].up_dptr,
+                ptrs[2].up_dptr,
+                ptrs[3].up_dptr,
+                ptrs[4].up_dptr,
+                ptrs[5].up_dptr,
+                ptrs[6].up_dptr,
+                ptrs[7].up_dptr,
+            ]
+            let d_ptrs: [u64; 8] = [
+                ptrs[0].down_dptr,
+                ptrs[1].down_dptr,
+                ptrs[2].down_dptr,
+                ptrs[3].down_dptr,
+                ptrs[4].down_dptr,
+                ptrs[5].down_dptr,
+                ptrs[6].down_dptr,
+                ptrs[7].down_dptr,
+            ]
+            let q8_hold = scratch_ptr(state, .Q8Scratch)
+            let q8_slot = q8_bytes_for_cols(n_ff).to_u32()
+            launch_q4k_gate_up_batched(session, k.q4k_gate_up_batched, g_ptrs, u_ptrs, q8_act_ptr(state), slots_base, up_base, n_ff, n_embd, 8) catch {
+                e => fail map_cuda_fwd(e)
+            }
+            launch_swiglu_q8_1_batched(session, k.swiglu_q8_1_batched, slots_base, up_base, q8_hold, n_ff / FWD_Q8_BLOCK, 8) catch {
+                e => fail map_cuda_fwd(e)
+            }
+            if down_kind is .Q4K {
+                launch_q4k_down_batched(session, k.q4k_down_batched, d_ptrs, q8_hold, slots_base, n_embd, n_ff, q8_slot, n_embd * 4, 8) catch {
+                    e => fail map_cuda_fwd(e)
+                }
+            } else {
+                launch_q6k_down_batched(session, k.q6k_down_batched, d_ptrs, q8_hold, slots_base, n_embd, n_ff, q8_slot, n_embd * 4, 8) catch {
+                    e => fail map_cuda_fwd(e)
+                }
+            }
+        } else {
+            for slot in 0..8 {
+                let gp = ptrs[slot].gate_dptr
+                let up = ptrs[slot].up_dptr
+                let dn = ptrs[slot].down_dptr
+                launch_q4k_maybe_prequant(session, k, gp, hc_t, q8_act_ptr(state), scratch_ptr(state, .MoeExpGate), 512, 2048, q8_act_bytes(state), hc_ready)?
+                launch_q4k_maybe_prequant(session, k, up, hc_t, q8_act_ptr(state), scratch_ptr(state, .MoeExpUp), 512, 2048, q8_act_bytes(state), hc_ready)?
+                launch_moe_down_fused(session, k, state, down_kind, scratch_ptr(state, .MoeExpGate), scratch_ptr(state, .MoeExpUp), dn, scratch_ptr(state, .MoeSlots) + (t * 8 + slot) * 8192, 2048, 512)?
+            }
         }
     }
     launch_moe_weighted_sum_f32(session, k.moe_weighted_sum, scratch_ptr(state, .MoeSlots), scratch_ptr(state, .MoeW), scratch_ptr(state, .MoeOut), tokens, 8, 2048) catch {
