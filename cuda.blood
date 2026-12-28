@@ -6,6 +6,7 @@ extern service Dyn {
     fn dlclose(handle: u64) -> i32 = "dlclose"
     fn malloc(n: u64) -> u64 = "malloc"
     fn free(p: u64) = "free"
+    fn pread(fd: i32, buf: u64, count: u64, offset: i64) -> i64 = "pread"
 }
 
 extern service Driver {
@@ -21,6 +22,7 @@ extern service Driver {
     @indirect fn cu_mem_alloc(fp: u64, dptr: u64, bytesize: u64) -> i32
     @indirect fn cu_mem_free(fp: u64, dptr: u64) -> i32
     @indirect fn cu_memcpy_htod(fp: u64, dst: u64, src: u64, byte_count: u64) -> i32
+    @indirect fn cu_memcpy_htod_async(fp: u64, dst: u64, src: u64, byte_count: u64, stream: u64) -> i32
     @indirect fn cu_memcpy_dtoh(fp: u64, dst: u64, src: u64, byte_count: u64) -> i32
     @indirect fn cu_memcpy_dtod(fp: u64, dst: u64, src: u64, byte_count: u64) -> i32
     @indirect fn cu_memset_d8(fp: u64, dst: u64, uc: u8, n: u64) -> i32
@@ -28,6 +30,12 @@ extern service Driver {
     @indirect fn cu_launch_kernel(fp: u64, f: u64, grid_x: u32, grid_y: u32, grid_z: u32, block_x: u32, block_y: u32, block_z: u32, shared_mem: u32, stream: u64, kernel_params: u64, extra: u64) -> i32
     @indirect fn cu_mem_alloc_host(fp: u64, pptr: u64, bytesize: u64) -> i32
     @indirect fn cu_mem_free_host(fp: u64, p: u64) -> i32
+    @indirect fn cu_stream_create(fp: u64, phStream: u64, flags: u32) -> i32
+    @indirect fn cu_stream_destroy(fp: u64, stream: u64) -> i32
+    @indirect fn cu_stream_synchronize(fp: u64, stream: u64) -> i32
+    @indirect fn cu_stream_wait_event(fp: u64, stream: u64, event: u64) -> i32
+    @indirect fn cu_event_create(fp: u64, phEvent: u64, flags: u32) -> i32
+    @indirect fn cu_event_record(fp: u64, event: u64, stream: u64) -> i32
     @indirect fn host_memcpy_from_slice(fp: u64, dst: u64, @ptr src: [u8], n: u64) -> u64
     @indirect fn host_memcpy_to_slice(fp: u64, @ptr mut dst: [u8], src: u64, n: u64) -> u64
     @indirect fn host_memcpy_raw(fp: u64, dst: u64, src: u64, n: u64) -> u64
@@ -80,6 +88,7 @@ priv struct Api {
     cu_mem_alloc: u64
     cu_mem_free: u64
     cu_memcpy_htod: u64
+    cu_memcpy_htod_async: u64
     cu_memcpy_dtoh: u64
     cu_memcpy_dtod: u64
     cu_memset_d8: u64
@@ -87,6 +96,12 @@ priv struct Api {
     cu_launch_kernel: u64
     cu_mem_alloc_host: u64
     cu_mem_free_host: u64
+    cu_stream_create: u64
+    cu_stream_destroy: u64
+    cu_stream_synchronize: u64
+    cu_stream_wait_event: u64
+    cu_event_create: u64
+    cu_event_record: u64
 }
 
 pub fn Probe.message(p: Probe) -> str {
@@ -186,6 +201,7 @@ priv fn load_api(lib: u64) -> Api needs { std.mem.Arena, Dyn } fails { CudaError
         cu_mem_alloc: must_sym(lib, "cuMemAlloc_v2")?,
         cu_mem_free: must_sym(lib, "cuMemFree_v2")?,
         cu_memcpy_htod: must_sym(lib, "cuMemcpyHtoD_v2")?,
+        cu_memcpy_htod_async: optional_sym(lib, "cuMemcpyHtoDAsync_v2")?,
         cu_memcpy_dtoh: must_sym(lib, "cuMemcpyDtoH_v2")?,
         cu_memcpy_dtod: must_sym(lib, "cuMemcpyDtoD_v2")?,
         cu_memset_d8: must_sym(lib, "cuMemsetD8_v2")?,
@@ -193,6 +209,12 @@ priv fn load_api(lib: u64) -> Api needs { std.mem.Arena, Dyn } fails { CudaError
         cu_launch_kernel: must_sym(lib, "cuLaunchKernel")?,
         cu_mem_alloc_host: optional_sym(lib, "cuMemAllocHost_v2")?,
         cu_mem_free_host: optional_sym(lib, "cuMemFreeHost")?,
+        cu_stream_create: optional_sym(lib, "cuStreamCreate_v2")?,
+        cu_stream_destroy: optional_sym(lib, "cuStreamDestroy_v2")?,
+        cu_stream_synchronize: optional_sym(lib, "cuStreamSynchronize")?,
+        cu_stream_wait_event: optional_sym(lib, "cuStreamWaitEvent_v2")?,
+        cu_event_create: optional_sym(lib, "cuEventCreate_v2")?,
+        cu_event_record: optional_sym(lib, "cuEventRecord_v2")?,
     }
 }
 
@@ -210,6 +232,7 @@ priv fn empty_api() -> Api {
         cu_mem_alloc: 0,
         cu_mem_free: 0,
         cu_memcpy_htod: 0,
+        cu_memcpy_htod_async: 0,
         cu_memcpy_dtoh: 0,
         cu_memcpy_dtod: 0,
         cu_memset_d8: 0,
@@ -217,6 +240,12 @@ priv fn empty_api() -> Api {
         cu_launch_kernel: 0,
         cu_mem_alloc_host: 0,
         cu_mem_free_host: 0,
+        cu_stream_create: 0,
+        cu_stream_destroy: 0,
+        cu_stream_synchronize: 0,
+        cu_stream_wait_event: 0,
+        cu_event_create: 0,
+        cu_event_record: 0,
     }
 }
 
