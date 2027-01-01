@@ -19,6 +19,10 @@ test "emitted PTX targets sm_86 and names the reference kernels" {
     assert ptx.contains(".visible .entry q6k_dequant_row_f32")
     assert ptx.contains(".visible .entry q6k_f32_matvec")
     assert ptx.contains(".visible .entry q6k_q8_1_dp4a_matvec")
+    assert ptx.contains(".visible .entry swiglu_q8_1_batched")
+    assert ptx.contains(".visible .entry q4k_gate_up_batched")
+    assert ptx.contains(".visible .entry q4k_down_batched")
+    assert ptx.contains(".visible .entry q6k_down_batched")
     assert ptx.contains(".visible .entry ssm_conv1d_f32")
     assert ptx.contains(".visible .entry l2_norm_f32")
     assert ptx.contains(".visible .entry gated_delta_net_f32")
@@ -49,6 +53,10 @@ test "emitted PTX golden header and entries" {
     assert KERNEL_Q6K_DEQUANT_ROW_F32 == "q6k_dequant_row_f32"
     assert KERNEL_Q6K_F32_MATVEC == "q6k_f32_matvec"
     assert KERNEL_Q6K_Q8_1_DP4A_MATVEC == "q6k_q8_1_dp4a_matvec"
+    assert KERNEL_SWIGLU_Q8_1_BATCHED == "swiglu_q8_1_batched"
+    assert KERNEL_Q4K_GATE_UP_BATCHED == "q4k_gate_up_batched"
+    assert KERNEL_Q4K_DOWN_BATCHED == "q4k_down_batched"
+    assert KERNEL_Q6K_DOWN_BATCHED == "q6k_down_batched"
     assert KERNEL_SSM_CONV1D_F32 == "ssm_conv1d_f32"
     assert KERNEL_L2_NORM_F32 == "l2_norm_f32"
     assert KERNEL_GATED_DELTA_NET_F32 == "gated_delta_net_f32"
@@ -130,7 +138,7 @@ test "emitted q4k_f32_matvec PTX is warp-per-row" {
         }
     }
     assert opens == closes
-    assert opens == 42
+    assert opens == 46
 }
 
 test "emitted q8_1_quantize PTX is warp-per-block" {
@@ -1083,6 +1091,10 @@ test "emitted q6k_f32_matvec PTX is warp-per-row" {
 test "emitted q6k_q8_1_dp4a_matvec PTX uses signed bias dp4a" {
     let ptx = emit_module()
     assert ptx.contains(".visible .entry q6k_q8_1_dp4a_matvec")
+    assert ptx.contains(".visible .entry swiglu_q8_1_batched")
+    assert ptx.contains(".visible .entry q4k_gate_up_batched")
+    assert ptx.contains(".visible .entry q4k_down_batched")
+    assert ptx.contains(".visible .entry q6k_down_batched")
     assert ptx.contains(".visible .entry q6k_f32_matvec")
     assert ptx.contains(".visible .entry q6k_dequant_row_f32")
     assert ptx.contains(".visible .entry q4k_q8_1_dp4a_matvec")
@@ -1231,6 +1243,10 @@ test "emitted ssm_conv1d_f32 PTX is causal depthwise conv kernel 4" {
     assert ptx.contains(".visible .entry ssm_conv1d_f32")
     assert ptx.contains(".visible .entry silu_f32")
     assert ptx.contains(".visible .entry q6k_q8_1_dp4a_matvec")
+    assert ptx.contains(".visible .entry swiglu_q8_1_batched")
+    assert ptx.contains(".visible .entry q4k_gate_up_batched")
+    assert ptx.contains(".visible .entry q4k_down_batched")
+    assert ptx.contains(".visible .entry q6k_down_batched")
     assert !ptx_has_comment_line(ptx)
     assert !ptx.contains("//")
     assert !ptx_has_mixed_add_u64(ptx)
