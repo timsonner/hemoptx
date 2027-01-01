@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "hemoptx.main"
     ffi: Ffi {
-        symbols: ["dlopen", "dlsym", "dlclose", "malloc", "free", "@indirect"]
+        symbols: ["dlopen", "dlsym", "dlclose", "malloc", "free", "pread", "@indirect"]
     }
     deps: [
         Dep {
