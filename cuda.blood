@@ -33,7 +33,7 @@ extern service Driver {
     @indirect fn cu_stream_create(fp: u64, phStream: u64, flags: u32) -> i32
     @indirect fn cu_stream_destroy(fp: u64, stream: u64) -> i32
     @indirect fn cu_stream_synchronize(fp: u64, stream: u64) -> i32
-    @indirect fn cu_stream_wait_event(fp: u64, stream: u64, event: u64) -> i32
+    @indirect fn cu_stream_wait_event(fp: u64, stream: u64, event: u64, flags: u32) -> i32
     @indirect fn cu_event_create(fp: u64, phEvent: u64, flags: u32) -> i32
     @indirect fn cu_event_record(fp: u64, event: u64, stream: u64) -> i32
     @indirect fn cu_event_query(fp: u64, event: u64) -> i32
@@ -217,12 +217,12 @@ priv fn load_api(lib: u64) -> Api needs { std.mem.Arena, Dyn } fails { CudaError
         cu_launch_kernel: must_sym(lib, "cuLaunchKernel")?,
         cu_mem_alloc_host: optional_sym(lib, "cuMemAllocHost_v2")?,
         cu_mem_free_host: optional_sym(lib, "cuMemFreeHost")?,
-        cu_stream_create: optional_sym(lib, "cuStreamCreate_v2")?,
+        cu_stream_create: optional_sym(lib, "cuStreamCreate")?,
         cu_stream_destroy: optional_sym(lib, "cuStreamDestroy_v2")?,
         cu_stream_synchronize: optional_sym(lib, "cuStreamSynchronize")?,
-        cu_stream_wait_event: optional_sym(lib, "cuStreamWaitEvent_v2")?,
-        cu_event_create: optional_sym(lib, "cuEventCreate_v2")?,
-        cu_event_record: optional_sym(lib, "cuEventRecord_v2")?,
+        cu_stream_wait_event: optional_sym(lib, "cuStreamWaitEvent")?,
+        cu_event_create: optional_sym(lib, "cuEventCreate")?,
+        cu_event_record: optional_sym(lib, "cuEventRecord")?,
         cu_event_query: optional_sym(lib, "cuEventQuery")?,
         cu_event_destroy: optional_sym(lib, "cuEventDestroy_v2")?,
     }
@@ -541,7 +541,7 @@ priv fn async_copy_ok(s: Session) -> bool {
 }
 
 pub fn async_miss_ready(s: Session) -> bool {
-    async_copy_ok(s) && s.api.cu_event_record != 0 && !host_fake(s.api.cu_event_record) && s.api.cu_event_query != 0 && !host_fake(s.api.cu_event_query) && s.miss_staging != 0
+    async_copy_ok(s) && s.api.cu_event_record != 0 && !host_fake(s.api.cu_event_record) && s.api.cu_event_query != 0 && !host_fake(s.api.cu_event_query) && s.miss_staging != 0 && s.events != 0 && s.api.cu_stream_wait_event != 0 && !host_fake(s.api.cu_stream_wait_event)
 }
 
 pub fn memcpy_htod_async(s: Session, dst: u64, src: u64, n: u64) fails { CudaError } {
@@ -555,6 +555,18 @@ pub fn memcpy_htod_async(s: Session, dst: u64, src: u64, n: u64) fails { CudaErr
 priv const EVENT_POOL_SIZE: u64 = 8
 
 priv const MISS_STAGING_POOL_BYTES: u64 = 16777216
+
+pub fn miss_staging_ptr(s: Session) -> u64 {
+    s.miss_staging
+}
+
+pub fn miss_staging_bytes() -> u64 {
+    MISS_STAGING_POOL_BYTES
+}
+
+pub fn pread_raw(fd: i32, buf: u64, count: u64, offset: i64) -> i64 needs { Dyn } {
+    Dyn.pread(fd, buf, count, offset)
+}
 
 priv fn alloc_event_pool(api: Api) -> u64 needs { Dyn, std.Unsafe, Driver } fails { CudaError } {
     if api.cu_event_create == 0 || host_fake(api.cu_event_create) {
@@ -662,7 +674,7 @@ pub fn wait_event_stream0(s: Session, ev: u64) fails { CudaError } {
     if api.cu_stream_wait_event == 0 || host_fake(api.cu_stream_wait_event) {
         fail .MissingSymbol
     }
-    check(Driver.cu_stream_wait_event(api.cu_stream_wait_event, 0, ev))
+    check(Driver.cu_stream_wait_event(api.cu_stream_wait_event, 0, ev, 0))
 }
 
 pub fn synchronize_copy_stream(s: Session) fails { CudaError } {
