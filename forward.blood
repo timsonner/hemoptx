@@ -5562,18 +5562,18 @@ priv fn run_moe_ffn_any(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, 
             ]
             let q8_hold = scratch_ptr(state, .Q8Scratch)
             let q8_slot = q8_bytes_for_cols(n_ff).to_u32()
-            launch_q4k_gate_up_batched(session, k.q4k_gate_up_batched, g_ptrs, u_ptrs, q8_act_ptr(state), slots_base, up_base, n_ff, n_embd, 8) catch {
+            launch_q4k_gate_up_batched(session, k.q4k_gate_up_batched, g_ptrs, u_ptrs, q8_act_ptr(state), slots_base, up_base, n_ff, n_embd, 8, 255) catch {
                 e => fail map_cuda_fwd(e)
             }
-            launch_swiglu_q8_1_batched(session, k.swiglu_q8_1_batched, slots_base, up_base, q8_hold, n_ff / FWD_Q8_BLOCK, 8) catch {
+            launch_swiglu_q8_1_batched(session, k.swiglu_q8_1_batched, slots_base, up_base, q8_hold, n_ff / FWD_Q8_BLOCK, 8, 255) catch {
                 e => fail map_cuda_fwd(e)
             }
             if down_kind is .Q4K {
-                launch_q4k_down_batched(session, k.q4k_down_batched, d_ptrs, q8_hold, slots_base, n_embd, n_ff, q8_slot, n_embd * 4, 8) catch {
+                launch_q4k_down_batched(session, k.q4k_down_batched, d_ptrs, q8_hold, slots_base, n_embd, n_ff, q8_slot, n_embd * 4, 8, 255) catch {
                     e => fail map_cuda_fwd(e)
                 }
             } else {
-                launch_q6k_down_batched(session, k.q6k_down_batched, d_ptrs, q8_hold, slots_base, n_embd, n_ff, q8_slot, n_embd * 4, 8) catch {
+                launch_q6k_down_batched(session, k.q6k_down_batched, d_ptrs, q8_hold, slots_base, n_embd, n_ff, q8_slot, n_embd * 4, 8, 255) catch {
                     e => fail map_cuda_fwd(e)
                 }
             }
