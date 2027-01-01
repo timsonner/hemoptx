@@ -37,6 +37,7 @@ extern service Driver {
     @indirect fn cu_event_create(fp: u64, phEvent: u64, flags: u32) -> i32
     @indirect fn cu_event_record(fp: u64, event: u64, stream: u64) -> i32
     @indirect fn cu_event_query(fp: u64, event: u64) -> i32
+    @indirect fn cu_event_destroy(fp: u64, event: u64) -> i32
     @indirect fn host_memcpy_from_slice(fp: u64, dst: u64, @ptr src: [u8], n: u64) -> u64
     @indirect fn host_memcpy_to_slice(fp: u64, @ptr mut dst: [u8], src: u64, n: u64) -> u64
     @indirect fn host_memcpy_raw(fp: u64, dst: u64, src: u64, n: u64) -> u64
@@ -66,6 +67,7 @@ pub struct Session {
     copy_stream: u64 = 0
     events: u64 = 0
     miss_staging: u64 = 0
+    miss_staging_pinned: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -107,6 +109,7 @@ priv struct Api {
     cu_event_create: u64
     cu_event_record: u64
     cu_event_query: u64
+    cu_event_destroy: u64
 }
 
 pub fn Probe.message(p: Probe) -> str {
@@ -221,6 +224,7 @@ priv fn load_api(lib: u64) -> Api needs { std.mem.Arena, Dyn } fails { CudaError
         cu_event_create: optional_sym(lib, "cuEventCreate_v2")?,
         cu_event_record: optional_sym(lib, "cuEventRecord_v2")?,
         cu_event_query: optional_sym(lib, "cuEventQuery")?,
+        cu_event_destroy: optional_sym(lib, "cuEventDestroy_v2")?,
     }
 }
 
@@ -253,6 +257,7 @@ priv fn empty_api() -> Api {
         cu_event_create: 0,
         cu_event_record: 0,
         cu_event_query: 0,
+        cu_event_destroy: 0,
     }
 }
 
@@ -379,6 +384,9 @@ priv fn free_staging_ptr(api: Api, ptr: u64, pinned: u64) needs { Dyn, Driver } 
 }
 
 priv fn free_session_host(s: Session) needs { Dyn, std.Unsafe, Driver } {
+    free_event_pool(s.api, s.events)
+    free_copy_stream(s.api, s.copy_stream)
+    free_staging_ptr(s.api, s.miss_staging, s.miss_staging_pinned)
     if s.host == 0 {
         return
     }
@@ -544,27 +552,94 @@ pub fn memcpy_htod_async(s: Session, dst: u64, src: u64, n: u64) fails { CudaErr
     check(Driver.cu_memcpy_htod_async(api.cu_memcpy_htod_async, dst, src, n, s.copy_stream))
 }
 
-pub fn record_copy_event(s: Session) -> u64 fails { CudaError } {
-    let api = session_api(s)?
-    if s.copy_stream == 0 || api.cu_event_record == 0 || host_fake(api.cu_event_record) {
-        fail .MissingSymbol
+priv const EVENT_POOL_SIZE: u64 = 8
+
+priv const MISS_STAGING_POOL_BYTES: u64 = 16777216
+
+priv fn alloc_event_pool(api: Api) -> u64 needs { Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if api.cu_event_create == 0 || host_fake(api.cu_event_create) {
+        return 0
     }
-    let ev_slot = slot_u64()?
-    let ev = try {
-        check(Driver.cu_event_record(api.cu_event_record, ev_slot, s.copy_stream))?
-        let e = read_u64(ev_slot)
-        if e == 0 {
-            fail .Driver { code: 0 }
+    let block = malloc_bytes(8 + EVENT_POOL_SIZE * 8)?
+    write_u64(block, 0)
+    let i: u64 = 0
+    while i < EVENT_POOL_SIZE {
+        let ev_slot = slot_u64()?
+        let ev = try {
+            check(Driver.cu_event_create(api.cu_event_create, ev_slot, 0))?
+            read_u64(ev_slot)
+        } catch {
+            e => {
+                free_ptr(ev_slot)
+                rethrow(e)?
+                0
+            }
         }
-        e
+        free_ptr(ev_slot)
+        write_u64(block + 8 + i * 8, ev)
+        i += 1
+    }
+    block
+}
+
+priv fn free_event_pool(api: Api, events: u64) needs { Dyn, std.Unsafe, Driver } {
+    if events == 0 {
+        return
+    }
+    if api.cu_event_destroy != 0 && !host_fake(api.cu_event_destroy) {
+        let i: u64 = 0
+        while i < EVENT_POOL_SIZE {
+            let ev = read_u64(events + 8 + i * 8)
+            if ev != 0 {
+                let _ = Driver.cu_event_destroy(api.cu_event_destroy, ev)
+            }
+            i += 1
+        }
+    }
+    Dyn.free(events)
+}
+
+priv fn free_copy_stream(api: Api, stream: u64) needs { Driver } {
+    if stream == 0 {
+        return
+    }
+    if api.cu_stream_destroy != 0 && !host_fake(api.cu_stream_destroy) {
+        let _ = Driver.cu_stream_destroy(api.cu_stream_destroy, stream)
+    }
+}
+
+priv fn alloc_copy_stream(api: Api) -> u64 needs { Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if api.cu_stream_create == 0 || host_fake(api.cu_stream_create) {
+        return 0
+    }
+    let st_slot = slot_u64()?
+    let st = try {
+        check(Driver.cu_stream_create(api.cu_stream_create, st_slot, 1))?
+        read_u64(st_slot)
     } catch {
         e => {
-            free_ptr(ev_slot)
+            free_ptr(st_slot)
             rethrow(e)?
             0
         }
     }
-    free_ptr(ev_slot)
+    free_ptr(st_slot)
+    st
+}
+
+pub fn record_copy_event(s: Session) -> u64 fails { CudaError } {
+    let api = session_api(s)?
+    if s.copy_stream == 0 || s.events == 0 || api.cu_event_record == 0 || host_fake(api.cu_event_record) {
+        fail .MissingSymbol
+    }
+    let counter = read_u64(s.events)
+    let idx = counter % EVENT_POOL_SIZE
+    let ev = read_u64(s.events + 8 + idx * 8)
+    if ev == 0 {
+        fail .MissingSymbol
+    }
+    check(Driver.cu_event_record(api.cu_event_record, ev, s.copy_stream))?
+    write_u64(s.events, counter + 1)
     ev
 }
 
@@ -633,11 +708,33 @@ priv fn open_session_on(lib: u64) -> Session needs { std.mem.Arena, Dyn, std.Uns
         let ctx_ready = try {
             check(Driver.cu_ctx_create(api.cu_ctx_create, ctx_slot, 0, dev))?
             let ctx = read_u64(ctx_slot)
+            let events: u64 = 0
+            let stream: u64 = 0
+            let staging: u64 = 0
+            let staging_pinned: u64 = 0
             let host_ready = try {
+                events = alloc_event_pool(api)?
+                stream = alloc_copy_stream(api)?
+                let pinned_slot = slot_u64()?
+                let staged = try {
+                    alloc_pinned_or_malloc(api, MISS_STAGING_POOL_BYTES, pinned_slot)?
+                } catch {
+                    e => {
+                        free_ptr(pinned_slot)
+                        rethrow(e)?
+                        0
+                    }
+                }
+                staging = staged
+                staging_pinned = read_u64(pinned_slot)
+                free_ptr(pinned_slot)
                 let host = alloc_staging_block()?
-                Session { lib, ctx, device: dev, api, host }
+                Session { lib, ctx, device: dev, api, host, copy_stream: stream, events, miss_staging: staging, miss_staging_pinned: staging_pinned }
             } catch {
                 e => {
+                    free_staging_ptr(api, staging, staging_pinned)
+                    free_event_pool(api, events)
+                    free_copy_stream(api, stream)
                     let _ = Driver.cu_ctx_destroy(api.cu_ctx_destroy, ctx)
                     rethrow(e)?
                     Session { lib: 0, ctx: 0, device: 0, api: empty_api() }
