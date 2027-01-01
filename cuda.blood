@@ -419,6 +419,13 @@ priv fn launch_kernel_code(api: Api, func: u64, grid: u32, block: u32, scratch: 
     Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid, 1, 1, block, 1, 1, 0, 0, scratch, 0)
 }
 
+priv fn launch_kernel_code_2d(api: Api, func: u64, grid_x: u32, grid_y: u32, block: u32, scratch: u64) -> i32 needs { Driver } {
+    if host_fake(api.cu_launch_kernel) {
+        return 0
+    }
+    Driver.cu_launch_kernel(api.cu_launch_kernel, func, grid_x, grid_y, 1, block, 1, 1, 0, 0, scratch, 0)
+}
+
 priv fn alloc_pinned_or_malloc(api: Api, n: u64, pinned_out: u64) -> u64 needs { Dyn, std.Unsafe, Driver } fails { CudaError } {
     write_u64(pinned_out, 0)
     if api.cu_mem_alloc_host != 0 {
@@ -875,6 +882,37 @@ pub fn launch_swiglu_q8_1(s: Session, func: u64, d_gate: u64, d_up: u64, d_q8: u
     let _ = launched
 }
 
+pub fn launch_swiglu_q8_1_batched(s: Session, func: u64, d_gate: u64, d_up: u64, d_q8: u64, blocks: u32, slots: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if blocks == 0 {
+        return
+    }
+    if slots == 0 {
+        return
+    }
+    let api = session_api(s)?
+    let scratch = acquire_launch_scratch(s)?
+    let launched = try {
+        pack_launch_u64(scratch, 0, d_gate)
+        pack_launch_u64(scratch, 1, d_up)
+        pack_launch_u64(scratch, 2, d_q8)
+        pack_launch_u32(scratch, 3, blocks)
+        let warps_per_block: u32 = 4
+        let block: u32 = 128
+        let grid = ((blocks - 1) / warps_per_block) + 1
+        let code = launch_kernel_code_2d(api, func, grid, slots, block, scratch)
+        check(code)?
+        true
+    } catch {
+        e => {
+            release_launch_scratch(s, scratch)
+            rethrow(e)?
+            false
+        }
+    }
+    release_launch_scratch(s, scratch)
+    let _ = launched
+}
+
 pub fn launch_q4k_q8_1_dp4a_matvec(s: Session, func: u64, d_w: u64, d_q8: u64, d_y: u64, rows: u32, cols: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     if rows == 0 {
         return
@@ -920,6 +958,113 @@ pub fn launch_q4k_q8_1_dp4a_vec4_matvec(s: Session, func: u64, d_w: u64, d_q8: u
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
         let code = launch_kernel_code(api, func, grid, block, scratch)
+        check(code)?
+        true
+    } catch {
+        e => {
+            release_launch_scratch(s, scratch)
+            rethrow(e)?
+            false
+        }
+    }
+    release_launch_scratch(s, scratch)
+    let _ = launched
+}
+
+pub fn launch_q4k_gate_up_batched(s: Session, func: u64, g_ptrs: [u64], u_ptrs: [u64], d_q8: u64, d_gate_y: u64, d_up_y: u64, rows: u32, cols: u32, slots: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if rows == 0 {
+        return
+    }
+    if cols == 0 {
+        return
+    }
+    if cols % 256 != 0 {
+        return
+    }
+    if slots == 0 || slots > 8 {
+        return
+    }
+    if g_ptrs.len() != 8 || u_ptrs.len() != 8 {
+        return
+    }
+    let api = session_api(s)?
+    let scratch = acquire_launch_scratch(s)?
+    let launched = try {
+        pack_launch_u64(scratch, 0, g_ptrs[0])
+        pack_launch_u64(scratch, 1, g_ptrs[1])
+        pack_launch_u64(scratch, 2, g_ptrs[2])
+        pack_launch_u64(scratch, 3, g_ptrs[3])
+        pack_launch_u64(scratch, 4, g_ptrs[4])
+        pack_launch_u64(scratch, 5, g_ptrs[5])
+        pack_launch_u64(scratch, 6, g_ptrs[6])
+        pack_launch_u64(scratch, 7, g_ptrs[7])
+        pack_launch_u64(scratch, 8, u_ptrs[0])
+        pack_launch_u64(scratch, 9, u_ptrs[1])
+        pack_launch_u64(scratch, 10, u_ptrs[2])
+        pack_launch_u64(scratch, 11, u_ptrs[3])
+        pack_launch_u64(scratch, 12, u_ptrs[4])
+        pack_launch_u64(scratch, 13, u_ptrs[5])
+        pack_launch_u64(scratch, 14, u_ptrs[6])
+        pack_launch_u64(scratch, 15, u_ptrs[7])
+        pack_launch_u64(scratch, 16, d_q8)
+        pack_launch_u64(scratch, 17, d_gate_y)
+        pack_launch_u64(scratch, 18, d_up_y)
+        pack_launch_u32(scratch, 19, rows)
+        pack_launch_u32(scratch, 20, cols)
+        let warps_per_block: u32 = 4
+        let block: u32 = 128
+        let grid = ((rows - 1) / warps_per_block) + 1
+        let code = launch_kernel_code_2d(api, func, grid, slots, block, scratch)
+        check(code)?
+        true
+    } catch {
+        e => {
+            release_launch_scratch(s, scratch)
+            rethrow(e)?
+            false
+        }
+    }
+    release_launch_scratch(s, scratch)
+    let _ = launched
+}
+
+pub fn launch_q4k_down_batched(s: Session, func: u64, d_ptrs: [u64], d_q8: u64, d_y: u64, rows: u32, cols: u32, q8_stride: u32, y_stride: u32, slots: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if rows == 0 {
+        return
+    }
+    if cols == 0 {
+        return
+    }
+    if cols % 256 != 0 {
+        return
+    }
+    if slots == 0 || slots > 8 {
+        return
+    }
+    if d_ptrs.len() != 8 {
+        return
+    }
+    let api = session_api(s)?
+    let scratch = acquire_launch_scratch(s)?
+    let launched = try {
+        pack_launch_u64(scratch, 0, d_ptrs[0])
+        pack_launch_u64(scratch, 1, d_ptrs[1])
+        pack_launch_u64(scratch, 2, d_ptrs[2])
+        pack_launch_u64(scratch, 3, d_ptrs[3])
+        pack_launch_u64(scratch, 4, d_ptrs[4])
+        pack_launch_u64(scratch, 5, d_ptrs[5])
+        pack_launch_u64(scratch, 6, d_ptrs[6])
+        pack_launch_u64(scratch, 7, d_ptrs[7])
+        pack_launch_u64(scratch, 8, d_q8)
+        pack_launch_u64(scratch, 9, d_y)
+        pack_launch_u32(scratch, 10, rows)
+        pack_launch_u32(scratch, 11, cols)
+        pack_launch_u32(scratch, 12, q8_stride)
+        pack_launch_u32(scratch, 13, y_stride)
+        let warps_per_block: u32 = 4
+        let block: u32 = 128
+        let grid = ((rows - 1) / warps_per_block) + 1
+        let code = launch_kernel_code_2d(api, func, grid, slots, block, scratch)
         check(code)?
         true
     } catch {
@@ -1275,6 +1420,56 @@ pub fn launch_q6k_q8_1_dp4a_matvec(s: Session, func: u64, d_w: u64, d_q8: u64, d
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
         let code = launch_kernel_code(api, func, grid, block, scratch)
+        check(code)?
+        true
+    } catch {
+        e => {
+            release_launch_scratch(s, scratch)
+            rethrow(e)?
+            false
+        }
+    }
+    release_launch_scratch(s, scratch)
+    let _ = launched
+}
+
+pub fn launch_q6k_down_batched(s: Session, func: u64, d_ptrs: [u64], d_q8: u64, d_y: u64, rows: u32, cols: u32, q8_stride: u32, y_stride: u32, slots: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if rows == 0 {
+        return
+    }
+    if cols == 0 {
+        return
+    }
+    if cols % 256 != 0 {
+        return
+    }
+    if slots == 0 || slots > 8 {
+        return
+    }
+    if d_ptrs.len() != 8 {
+        return
+    }
+    let api = session_api(s)?
+    let scratch = acquire_launch_scratch(s)?
+    let launched = try {
+        pack_launch_u64(scratch, 0, d_ptrs[0])
+        pack_launch_u64(scratch, 1, d_ptrs[1])
+        pack_launch_u64(scratch, 2, d_ptrs[2])
+        pack_launch_u64(scratch, 3, d_ptrs[3])
+        pack_launch_u64(scratch, 4, d_ptrs[4])
+        pack_launch_u64(scratch, 5, d_ptrs[5])
+        pack_launch_u64(scratch, 6, d_ptrs[6])
+        pack_launch_u64(scratch, 7, d_ptrs[7])
+        pack_launch_u64(scratch, 8, d_q8)
+        pack_launch_u64(scratch, 9, d_y)
+        pack_launch_u32(scratch, 10, rows)
+        pack_launch_u32(scratch, 11, cols)
+        pack_launch_u32(scratch, 12, q8_stride)
+        pack_launch_u32(scratch, 13, y_stride)
+        let warps_per_block: u32 = 4
+        let block: u32 = 128
+        let grid = ((rows - 1) / warps_per_block) + 1
+        let code = launch_kernel_code_2d(api, func, grid, slots, block, scratch)
         check(code)?
         true
     } catch {

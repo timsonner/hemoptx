@@ -257,7 +257,7 @@ test "cuda.blood resolves the driver Api only in probe and open_session_on" {
         assert src.len() > 0
         assert !src.contains("load_api(s.lib)")
         assert src.count("load_api(") == 3
-        assert src.count("session_api(s)?") == 53
+        assert src.count("session_api(s)?") == 57
     }
 }
 
@@ -465,14 +465,14 @@ priv fn launch_fns_skip_ctx_sync(src: str) -> bool {
         }
         pos = at + 1
     }
-    launch_count == 41
+    launch_count == 45
 }
 
 test "cuda.blood launch functions do not call cu_ctx_synchronize" {
     provide { std.sys.Host } {
         let src = std.sys.Fs.read_text("cuda.blood")?
         assert src.len() > 0
-        assert src.count("pub fn launch_") == 41
+        assert src.count("pub fn launch_") == 45
         assert src.count("Driver.cu_ctx_synchronize") == 1
         assert src.contains("pub fn sync(s: Session)")
         assert src.contains("pub fn unload_module(s: Session, module: u64)")
@@ -678,14 +678,14 @@ priv fn launch_fns_skip_slot_alloc(src: str) -> bool {
         }
         pos = at + 1
     }
-    launch_count == 41
+    launch_count == 45
 }
 
 test "cuda.blood launch functions do not call malloc_bytes or slot_u64" {
     provide { std.sys.Host } {
         let src = std.sys.Fs.read_text("cuda.blood")?
         assert src.len() > 0
-        assert src.count("pub fn launch_") == 41
+        assert src.count("pub fn launch_") == 45
         assert src.contains("malloc_bytes(536)")
         assert src.contains("acquire_launch_scratch(s)")
         assert launch_fns_skip_slot_alloc(src)
