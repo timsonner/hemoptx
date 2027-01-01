@@ -70,6 +70,14 @@ priv struct ResolvedExpertPtrs {
     down_dptr: u64
 }
 
+priv struct ExpertResolvePlan {
+    ptrs: Vec<ResolvedExpertPtrs>
+    cache_slots: Vec<u32>
+    miss_ids: Vec<u32>
+    hit_mask: u32
+    miss_mask: u32
+}
+
 priv struct ExpertCache {
     dptr: u64
     bytes: u64
@@ -80,6 +88,7 @@ priv struct ExpertCache {
     down_slot_bytes: u64
     index: ExpertCacheIndex
     host: Vec<u8>
+    staging_offset: u64 = 0
 }
 
 priv struct Qwen4Weights {
@@ -1448,6 +1457,77 @@ priv fn fill_cache_part_from_disk(session: Session, mut weights: Qwen4Weights, f
     }
 }
 
+priv fn fill_cache_part_async(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: LayerWeights, expert_id: u32, cache_slot: u32, part: u32) -> bool needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+    if !async_miss_ready(session) {
+        return false
+    }
+    let expert = expert_part_tensor(layer, part)
+    let nbytes = expert.expert_stride
+    let pool_bytes = miss_staging_bytes()
+    if nbytes == 0 || nbytes > pool_bytes {
+        return false
+    }
+    let byte_offset = checked_mul(expert_id.to_u64(), nbytes, expert.meta.name)?
+    if byte_offset > expert.meta.byte_len || nbytes > expert.meta.byte_len - byte_offset {
+        fail .BadShape { name: expert.meta.name }
+    }
+    let abs_off = tensor_file_offset(weights.header, expert.meta) catch {
+        e => fail map_load(e)
+    }
+    let slice_off = checked_add(abs_off, byte_offset, expert.meta.name)?
+    let dst = checked_add(weights.cache.dptr, cache_part_offset(weights.cache, cache_slot, part)?, "cache")?
+    let ok = try {
+        if weights.cache.staging_offset + nbytes > pool_bytes {
+            synchronize_copy_stream(session)?
+            weights.cache.staging_offset = 0
+        }
+        let base = miss_staging_ptr(session) + weights.cache.staging_offset
+        let raw = fd.borrow().raw_fd()
+        let have: u64 = 0
+        while have < nbytes {
+            let got = pread_raw(raw, base + have, nbytes - have, (slice_off + have).to_i64())
+            if got <= 0 {
+                fail .MissingSymbol
+            }
+            have += got.to_u64()
+        }
+        memcpy_htod_async(session, dst, base, nbytes)?
+        weights.cache.staging_offset += nbytes
+        true
+    } catch {
+        _ => false
+    }
+    ok
+}
+
+priv fn fill_cache_expert_from_disk(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer_w: LayerWeights, expert_id: u32, cache_slot: u32) -> bool needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+    let used_async = false
+    for part in 0..3 {
+        let p = part.to_u32()
+        if fill_cache_part_async(session, mut weights, fd, layer_w, expert_id, cache_slot, p)? {
+            used_async = true
+        } else {
+            fill_cache_part_from_disk(session, mut weights, fd, layer_w, expert_id, cache_slot, p)?
+        }
+    }
+    used_async
+}
+
+priv fn fence_async_expert_copies(session: Session) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+    let fenced = try {
+        let ev = record_copy_event(session)?
+        wait_event_stream0(session, ev)?
+        true
+    } catch {
+        _ => false
+    }
+    if !fenced {
+        synchronize_copy_stream(session) catch {
+            e => fail map_cuda(e)
+        }
+    }
+}
+
 priv fn stage_layer_experts_cached(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, expert_ids: [u32]) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
     let layer_w = weights.layers[layer.to_u64()].clone()
     for s in 0..expert_ids.len() {
@@ -1493,20 +1573,24 @@ priv fn resolve_layer_experts(session: Session, mut weights: Qwen4Weights, fd: s
     let out: Vec<ResolvedExpertPtrs> = []
     if cache_enabled(weights.cache) && weights.cache.index.capacity >= expert_ids.len().to_u32() && weights.cache.dptr != 0 {
         let layer_w = weights.layers[layer.to_u64()].clone()
+        let any_async = false
         for s in 0..expert_ids.len() {
             let id = expert_ids[s]
             let accessed = cache_access(mut weights.cache.index, layer, id)
             let slot = accessed.slot
             if !accessed.hit {
-                fill_cache_part_from_disk(session, mut weights, fd, layer_w, id, slot, 0)?
-                fill_cache_part_from_disk(session, mut weights, fd, layer_w, id, slot, 1)?
-                fill_cache_part_from_disk(session, mut weights, fd, layer_w, id, slot, 2)?
+                if fill_cache_expert_from_disk(session, mut weights, fd, layer_w, id, slot)? {
+                    any_async = true
+                }
             }
             out.push(ResolvedExpertPtrs {
                 gate_dptr: checked_add(weights.cache.dptr, cache_part_offset(weights.cache, slot, 0)?, "cache")?,
                 up_dptr: checked_add(weights.cache.dptr, cache_part_offset(weights.cache, slot, 1)?, "cache")?,
                 down_dptr: checked_add(weights.cache.dptr, cache_part_offset(weights.cache, slot, 2)?, "cache")?,
             })
+        }
+        if any_async {
+            fence_async_expert_copies(session)?
         }
         return out
     }
@@ -1520,4 +1604,61 @@ priv fn resolve_layer_experts(session: Session, mut weights: Qwen4Weights, fd: s
         })
     }
     out
+}
+
+priv fn begin_resolve_layer_experts(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, expert_ids: [u32]) -> ExpertResolvePlan needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+    check_stage_request(weights, layer, expert_ids)?
+    let ptrs: Vec<ResolvedExpertPtrs> = []
+    let cache_slots: Vec<u32> = []
+    let miss_ids: Vec<u32> = []
+    let hit_mask: u32 = 0
+    let miss_mask: u32 = 0
+    let one: u32 = 1
+    if cache_enabled(weights.cache) && weights.cache.index.capacity >= expert_ids.len().to_u32() && weights.cache.dptr != 0 {
+        for s in 0..expert_ids.len() {
+            let id = expert_ids[s]
+            let accessed = cache_access(mut weights.cache.index, layer, id)
+            let slot = accessed.slot
+            let bit = one << s.to_u32()
+            if accessed.hit {
+                hit_mask = hit_mask | bit
+            } else {
+                miss_mask = miss_mask | bit
+            }
+            cache_slots.push(slot)
+            miss_ids.push(id)
+            ptrs.push(ResolvedExpertPtrs {
+                gate_dptr: checked_add(weights.cache.dptr, cache_part_offset(weights.cache, slot, 0)?, "cache")?,
+                up_dptr: checked_add(weights.cache.dptr, cache_part_offset(weights.cache, slot, 1)?, "cache")?,
+                down_dptr: checked_add(weights.cache.dptr, cache_part_offset(weights.cache, slot, 2)?, "cache")?,
+            })
+        }
+        return ExpertResolvePlan { ptrs, cache_slots, miss_ids, hit_mask, miss_mask }
+    }
+    let resolved = resolve_layer_experts(session, mut weights, fd, layer, expert_ids)?
+    for s in 0..resolved.len() {
+        let bit = one << s.to_u32()
+        hit_mask = hit_mask | bit
+    }
+    ExpertResolvePlan { ptrs: resolved, cache_slots, miss_ids, hit_mask, miss_mask: 0 }
+}
+
+priv fn finish_resolve_layer_experts(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, plan: ExpertResolvePlan) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+    if plan.miss_mask == 0 {
+        return
+    }
+    let layer_w = weights.layers[layer.to_u64()].clone()
+    let any_async = false
+    let one: u32 = 1
+    for s in 0..plan.miss_ids.len() {
+        let bit = one << s.to_u32()
+        if (plan.miss_mask & bit) != 0 {
+            if fill_cache_expert_from_disk(session, mut weights, fd, layer_w, plan.miss_ids[s], plan.cache_slots[s])? {
+                any_async = true
+            }
+        }
+    }
+    if any_async {
+        fence_async_expert_copies(session)?
+    }
 }
