@@ -36,6 +36,7 @@ extern service Driver {
     @indirect fn cu_stream_wait_event(fp: u64, stream: u64, event: u64) -> i32
     @indirect fn cu_event_create(fp: u64, phEvent: u64, flags: u32) -> i32
     @indirect fn cu_event_record(fp: u64, event: u64, stream: u64) -> i32
+    @indirect fn cu_event_query(fp: u64, event: u64) -> i32
     @indirect fn host_memcpy_from_slice(fp: u64, dst: u64, @ptr src: [u8], n: u64) -> u64
     @indirect fn host_memcpy_to_slice(fp: u64, @ptr mut dst: [u8], src: u64, n: u64) -> u64
     @indirect fn host_memcpy_raw(fp: u64, dst: u64, src: u64, n: u64) -> u64
@@ -62,6 +63,9 @@ pub struct Session {
     pub device: i32
     api: Api
     host: u64 = 0
+    copy_stream: u64 = 0
+    events: u64 = 0
+    miss_staging: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -102,6 +106,7 @@ priv struct Api {
     cu_stream_wait_event: u64
     cu_event_create: u64
     cu_event_record: u64
+    cu_event_query: u64
 }
 
 pub fn Probe.message(p: Probe) -> str {
@@ -215,6 +220,7 @@ priv fn load_api(lib: u64) -> Api needs { std.mem.Arena, Dyn } fails { CudaError
         cu_stream_wait_event: optional_sym(lib, "cuStreamWaitEvent_v2")?,
         cu_event_create: optional_sym(lib, "cuEventCreate_v2")?,
         cu_event_record: optional_sym(lib, "cuEventRecord_v2")?,
+        cu_event_query: optional_sym(lib, "cuEventQuery")?,
     }
 }
 
@@ -246,6 +252,7 @@ priv fn empty_api() -> Api {
         cu_stream_wait_event: 0,
         cu_event_create: 0,
         cu_event_record: 0,
+        cu_event_query: 0,
     }
 }
 
@@ -519,6 +526,76 @@ priv fn release_temp_staging(s: Session, host: u64) needs { Dyn } {
     if s.host == 0 && host != 0 {
         Dyn.free(host)
     }
+}
+
+priv fn async_copy_ok(s: Session) -> bool {
+    s.copy_stream != 0 && s.api.cu_memcpy_htod_async != 0 && !host_fake(s.api.cu_memcpy_htod_async)
+}
+
+pub fn async_miss_ready(s: Session) -> bool {
+    async_copy_ok(s) && s.api.cu_event_record != 0 && !host_fake(s.api.cu_event_record) && s.api.cu_event_query != 0 && !host_fake(s.api.cu_event_query) && s.miss_staging != 0
+}
+
+pub fn memcpy_htod_async(s: Session, dst: u64, src: u64, n: u64) fails { CudaError } {
+    let api = session_api(s)?
+    if !async_copy_ok(s) {
+        fail .MissingSymbol
+    }
+    check(Driver.cu_memcpy_htod_async(api.cu_memcpy_htod_async, dst, src, n, s.copy_stream))
+}
+
+pub fn record_copy_event(s: Session) -> u64 fails { CudaError } {
+    let api = session_api(s)?
+    if s.copy_stream == 0 || api.cu_event_record == 0 || host_fake(api.cu_event_record) {
+        fail .MissingSymbol
+    }
+    let ev_slot = slot_u64()?
+    let ev = try {
+        check(Driver.cu_event_record(api.cu_event_record, ev_slot, s.copy_stream))?
+        let e = read_u64(ev_slot)
+        if e == 0 {
+            fail .Driver { code: 0 }
+        }
+        e
+    } catch {
+        e => {
+            free_ptr(ev_slot)
+            rethrow(e)?
+            0
+        }
+    }
+    free_ptr(ev_slot)
+    ev
+}
+
+pub fn event_done(s: Session, ev: u64) -> bool needs { std.Unsafe, Driver } {
+    if ev == 0 {
+        return true
+    }
+    if s.api.cu_event_query == 0 || host_fake(s.api.cu_event_query) {
+        return false
+    }
+    let code = Driver.cu_event_query(s.api.cu_event_query, ev)
+    code == 0 || code == 34
+}
+
+pub fn wait_event_stream0(s: Session, ev: u64) fails { CudaError } {
+    let api = session_api(s)?
+    if ev == 0 {
+        return
+    }
+    if api.cu_stream_wait_event == 0 || host_fake(api.cu_stream_wait_event) {
+        fail .MissingSymbol
+    }
+    check(Driver.cu_stream_wait_event(api.cu_stream_wait_event, 0, ev))
+}
+
+pub fn synchronize_copy_stream(s: Session) fails { CudaError } {
+    let api = session_api(s)?
+    if s.copy_stream == 0 || api.cu_stream_synchronize == 0 || host_fake(api.cu_stream_synchronize) {
+        fail .MissingSymbol
+    }
+    check(Driver.cu_stream_synchronize(api.cu_stream_synchronize, s.copy_stream))
 }
 
 pub fn probe() -> Probe needs { std.mem.Arena, Dyn, std.Unsafe, Driver } {

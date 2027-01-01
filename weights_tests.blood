@@ -886,6 +886,7 @@ priv fn resolve_fake_api(dtod: u64) -> Api {
         cu_stream_wait_event: 0,
         cu_event_create: 0,
         cu_event_record: 0,
+        cu_event_query: 0,
     }
 }
 
