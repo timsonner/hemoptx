@@ -1487,7 +1487,7 @@ priv fn fill_cache_part_async(session: Session, mut weights: Qwen4Weights, fd: s
         while have < nbytes {
             let got = pread_raw(raw, base + have, nbytes - have, (slice_off + have).to_i64())
             if got <= 0 {
-                fail .MissingSymbol
+                fail CudaError.MissingSymbol
             }
             have += got.to_u64()
         }

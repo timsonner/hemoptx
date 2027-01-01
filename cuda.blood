@@ -544,7 +544,7 @@ pub fn async_miss_ready(s: Session) -> bool {
     async_copy_ok(s) && s.api.cu_event_record != 0 && !host_fake(s.api.cu_event_record) && s.api.cu_event_query != 0 && !host_fake(s.api.cu_event_query) && s.miss_staging != 0 && s.events != 0 && s.api.cu_stream_wait_event != 0 && !host_fake(s.api.cu_stream_wait_event)
 }
 
-pub fn memcpy_htod_async(s: Session, dst: u64, src: u64, n: u64) fails { CudaError } {
+pub fn memcpy_htod_async(s: Session, dst: u64, src: u64, n: u64) needs { Driver } fails { CudaError } {
     let api = session_api(s)?
     if !async_copy_ok(s) {
         fail .MissingSymbol
@@ -639,7 +639,7 @@ priv fn alloc_copy_stream(api: Api) -> u64 needs { Dyn, std.Unsafe, Driver } fai
     st
 }
 
-pub fn record_copy_event(s: Session) -> u64 fails { CudaError } {
+pub fn record_copy_event(s: Session) -> u64 needs { std.Unsafe, Driver } fails { CudaError } {
     let api = session_api(s)?
     if s.copy_stream == 0 || s.events == 0 || api.cu_event_record == 0 || host_fake(api.cu_event_record) {
         fail .MissingSymbol
@@ -666,7 +666,7 @@ pub fn event_done(s: Session, ev: u64) -> bool needs { std.Unsafe, Driver } {
     code == 0 || code == 34
 }
 
-pub fn wait_event_stream0(s: Session, ev: u64) fails { CudaError } {
+pub fn wait_event_stream0(s: Session, ev: u64) needs { Driver } fails { CudaError } {
     let api = session_api(s)?
     if ev == 0 {
         return
@@ -677,7 +677,7 @@ pub fn wait_event_stream0(s: Session, ev: u64) fails { CudaError } {
     check(Driver.cu_stream_wait_event(api.cu_stream_wait_event, 0, ev, 0))
 }
 
-pub fn synchronize_copy_stream(s: Session) fails { CudaError } {
+pub fn synchronize_copy_stream(s: Session) needs { Driver } fails { CudaError } {
     let api = session_api(s)?
     if s.copy_stream == 0 || api.cu_stream_synchronize == 0 || host_fake(api.cu_stream_synchronize) {
         fail .MissingSymbol
