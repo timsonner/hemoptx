@@ -847,6 +847,34 @@ pub fn launch_q8_1_quantize(s: Session, func: u64, d_x: u64, d_q8: u64, blocks: 
     let _ = launched
 }
 
+pub fn launch_swiglu_q8_1(s: Session, func: u64, d_gate: u64, d_up: u64, d_q8: u64, blocks: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+    if blocks == 0 {
+        return
+    }
+    let api = session_api(s)?
+    let scratch = acquire_launch_scratch(s)?
+    let launched = try {
+        pack_launch_u64(scratch, 0, d_gate)
+        pack_launch_u64(scratch, 1, d_up)
+        pack_launch_u64(scratch, 2, d_q8)
+        pack_launch_u32(scratch, 3, blocks)
+        let warps_per_block: u32 = 4
+        let block: u32 = 128
+        let grid = ((blocks - 1) / warps_per_block) + 1
+        let code = launch_kernel_code(api, func, grid, block, scratch)
+        check(code)?
+        true
+    } catch {
+        e => {
+            release_launch_scratch(s, scratch)
+            rethrow(e)?
+            false
+        }
+    }
+    release_launch_scratch(s, scratch)
+    let _ = launched
+}
+
 pub fn launch_q4k_q8_1_dp4a_matvec(s: Session, func: u64, d_w: u64, d_q8: u64, d_y: u64, rows: u32, cols: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     if rows == 0 {
         return
