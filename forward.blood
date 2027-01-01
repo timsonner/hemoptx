@@ -5550,23 +5550,18 @@ priv fn run_qsa_indexer(session: Session, k: LayerKernels, ak: AttnKernels, cfg:
     }
     let ik = layer_weight(weights, layer, "indexer.k_proj.weight")?
     require_ptr(ik.dptr)?
-    for t in 0..tokens.to_u64() {
-        launch_bf16_f32_matvec(session, k.bf16_matvec, ik.dptr, scratch_ptr(state, .HcMixed) + t * n_embd.to_u64() * FWD_F32_BYTES, scratch_ptr(state, .QsaIk) + t * idx_dim.to_u64() * FWD_F32_BYTES, idx_dim, n_embd) catch {
-            e => fail map_cuda_fwd(e)
-        }
-    }
     let raw_ptr = state_region_ptr(state, 0, layer, 5) catch {
         e => fail map_state_fwd(e)
     }
-    memcpy_dtod(session, raw_ptr + pos0.to_u64() * idx_dim.to_u64() * FWD_F32_BYTES, scratch_ptr(state, .QsaIk), tokens.to_u64() * idx_dim.to_u64() * FWD_F32_BYTES) catch {
-        e => fail map_cuda_fwd(e)
+    for t in 0..tokens.to_u64() {
+        launch_bf16_f32_matvec(session, k.bf16_matvec, ik.dptr, scratch_ptr(state, .HcMixed) + t * n_embd.to_u64() * FWD_F32_BYTES, raw_ptr + (pos0.to_u64() + t) * idx_dim.to_u64() * FWD_F32_BYTES, idx_dim, n_embd) catch {
+            e => fail map_cuda_fwd(e)
+        }
     }
     if n_new > 0 {
         let b0 = pos0 / ratio
-        for i in 0..n_new.to_u64() {
-            memcpy_dtod(session, scratch_ptr(state, .QsaPoolRows) + i * ratio.to_u64() * idx_dim.to_u64() * FWD_F32_BYTES, raw_ptr + (b0.to_u64() + i) * ratio.to_u64() * idx_dim.to_u64() * FWD_F32_BYTES, ratio.to_u64() * idx_dim.to_u64() * FWD_F32_BYTES) catch {
-                e => fail map_cuda_fwd(e)
-            }
+        memcpy_dtod(session, scratch_ptr(state, .QsaPoolRows), raw_ptr + b0.to_u64() * ratio.to_u64() * idx_dim.to_u64() * FWD_F32_BYTES, n_new.to_u64() * ratio.to_u64() * idx_dim.to_u64() * FWD_F32_BYTES) catch {
+            e => fail map_cuda_fwd(e)
         }
         let pooled_ptr = state_region_ptr(state, 0, layer, 6) catch {
             e => fail map_state_fwd(e)
@@ -5671,12 +5666,18 @@ priv fn run_attn_block(session: Session, k: LayerKernels, ak: AttnKernels, cfg: 
     let q_kind = weight_kind(qw, "attn_q.weight")?
     let k_kind = weight_kind(kw, "attn_k.weight")?
     let v_kind = weight_kind(vw, "attn_v.weight")?
+    let k_ptr = state_region_ptr(state, 0, layer, 3) catch {
+        e => fail map_state_fwd(e)
+    }
+    let v_ptr = state_region_ptr(state, 0, layer, 4) catch {
+        e => fail map_state_fwd(e)
+    }
     for t in 0..tokens.to_u64() {
         let hc_t = scratch_ptr(state, .HcMixed) + t * n_embd.to_u64() * FWD_F32_BYTES
         let qkv_ready = maybe_quantize_moe_hc(session, k, state, hc_t, n_embd)?
         launch_prequant_matvec_kind(session, k, state, q_kind, qw.dptr, hc_t, scratch_ptr(state, .AttnQg) + t * n_head.to_u64() * 2 * head_dim.to_u64() * FWD_F32_BYTES, n_head * 2 * head_dim, n_embd, qkv_ready)?
-        launch_prequant_matvec_kind(session, k, state, k_kind, kw.dptr, hc_t, scratch_ptr(state, .AttnK) + t * n_kv_head.to_u64() * head_dim.to_u64() * FWD_F32_BYTES, n_kv_head * head_dim, n_embd, qkv_ready)?
-        launch_prequant_matvec_kind(session, k, state, v_kind, vw.dptr, hc_t, scratch_ptr(state, .AttnV) + t * n_kv_head.to_u64() * cfg.value_length.to_u64() * FWD_F32_BYTES, n_kv_head * cfg.value_length, n_embd, qkv_ready)?
+        launch_prequant_matvec_kind(session, k, state, k_kind, kw.dptr, hc_t, k_ptr + (pos0.to_u64() + t) * n_kv_head.to_u64() * head_dim.to_u64() * FWD_F32_BYTES, n_kv_head * head_dim, n_embd, qkv_ready)?
+        launch_prequant_matvec_kind(session, k, state, v_kind, vw.dptr, hc_t, v_ptr + (pos0.to_u64() + t) * n_kv_head.to_u64() * cfg.value_length.to_u64() * FWD_F32_BYTES, n_kv_head * cfg.value_length, n_embd, qkv_ready)?
     }
     launch_copy_strided_f32(session, k.copy_strided, scratch_ptr(state, .AttnQg), scratch_ptr(state, .AttnQ), head_dim, n_head, tokens, 2 * head_dim, n_head * 2 * head_dim, 0) catch {
         e => fail map_cuda_fwd(e)
@@ -5688,7 +5689,8 @@ priv fn run_attn_block(session: Session, k: LayerKernels, ak: AttnKernels, cfg: 
     launch_rms_norm_bcast_f32(session, k.rms_norm_bcast, scratch_ptr(state, .AttnQ), qn.dptr, scratch_ptr(state, .AttnQ), tokens * n_head, head_dim, 1, cfg.rms_epsilon) catch {
         e => fail map_cuda_fwd(e)
     }
-    launch_rms_norm_bcast_f32(session, k.rms_norm_bcast, scratch_ptr(state, .AttnK), knw.dptr, scratch_ptr(state, .AttnK), tokens * n_kv_head, head_dim, 1, cfg.rms_epsilon) catch {
+    let k_off = pos0.to_u64() * n_kv_head.to_u64() * head_dim.to_u64() * FWD_F32_BYTES
+    launch_rms_norm_bcast_f32(session, k.rms_norm_bcast, k_ptr + k_off, knw.dptr, k_ptr + k_off, tokens * n_kv_head, head_dim, 1, cfg.rms_epsilon) catch {
         e => fail map_cuda_fwd(e)
     }
     let qpos = imrope_text_pos(pos0, tokens, 1)
@@ -5698,19 +5700,7 @@ priv fn run_attn_block(session: Session, k: LayerKernels, ak: AttnKernels, cfg: 
     launch_imrope_f32(session, ak.imrope, scratch_ptr(state, .AttnQ), scratch_ptr(state, .Pos), scratch_ptr(state, .AttnQ), tokens, n_head, head_dim, cfg.rope_dimension_count, theta, cfg.rope_sections[0], cfg.rope_sections[1], cfg.rope_sections[2], cfg.rope_sections[3]) catch {
         e => fail map_cuda_fwd(e)
     }
-    launch_imrope_f32(session, ak.imrope, scratch_ptr(state, .AttnK), scratch_ptr(state, .Pos), scratch_ptr(state, .AttnK), tokens, n_kv_head, head_dim, cfg.rope_dimension_count, theta, cfg.rope_sections[0], cfg.rope_sections[1], cfg.rope_sections[2], cfg.rope_sections[3]) catch {
-        e => fail map_cuda_fwd(e)
-    }
-    let k_ptr = state_region_ptr(state, 0, layer, 3) catch {
-        e => fail map_state_fwd(e)
-    }
-    let v_ptr = state_region_ptr(state, 0, layer, 4) catch {
-        e => fail map_state_fwd(e)
-    }
-    memcpy_dtod(session, k_ptr + pos0.to_u64() * n_kv_head.to_u64() * head_dim.to_u64() * FWD_F32_BYTES, scratch_ptr(state, .AttnK), tokens.to_u64() * n_kv_head.to_u64() * head_dim.to_u64() * FWD_F32_BYTES) catch {
-        e => fail map_cuda_fwd(e)
-    }
-    memcpy_dtod(session, v_ptr + pos0.to_u64() * n_kv_head.to_u64() * cfg.value_length.to_u64() * FWD_F32_BYTES, scratch_ptr(state, .AttnV), tokens.to_u64() * n_kv_head.to_u64() * cfg.value_length.to_u64() * FWD_F32_BYTES) catch {
+    launch_imrope_f32(session, ak.imrope, k_ptr + k_off, scratch_ptr(state, .Pos), k_ptr + k_off, tokens, n_kv_head, head_dim, cfg.rope_dimension_count, theta, cfg.rope_sections[0], cfg.rope_sections[1], cfg.rope_sections[2], cfg.rope_sections[3]) catch {
         e => fail map_cuda_fwd(e)
     }
     if ratio > 0 {
