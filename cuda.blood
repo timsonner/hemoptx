@@ -549,7 +549,7 @@ pub fn memcpy_htod_async(s: Session, dst: u64, src: u64, n: u64) needs { Driver 
     if !async_copy_ok(s) {
         fail .MissingSymbol
     }
-    check(Driver.cu_memcpy_htod_async(api.cu_memcpy_htod_async, dst, src, n, s.copy_stream))
+    check(Driver.cu_memcpy_htod_async(api.cu_memcpy_htod_async, dst, src, n, s.copy_stream))?
 }
 
 priv const EVENT_POOL_SIZE: u64 = 8
@@ -674,7 +674,7 @@ pub fn wait_event_stream0(s: Session, ev: u64) needs { Driver } fails { CudaErro
     if api.cu_stream_wait_event == 0 || host_fake(api.cu_stream_wait_event) {
         fail .MissingSymbol
     }
-    check(Driver.cu_stream_wait_event(api.cu_stream_wait_event, 0, ev, 0))
+    check(Driver.cu_stream_wait_event(api.cu_stream_wait_event, 0, ev, 0))?
 }
 
 pub fn synchronize_copy_stream(s: Session) needs { Driver } fails { CudaError } {
@@ -682,7 +682,7 @@ pub fn synchronize_copy_stream(s: Session) needs { Driver } fails { CudaError } 
     if s.copy_stream == 0 || api.cu_stream_synchronize == 0 || host_fake(api.cu_stream_synchronize) {
         fail .MissingSymbol
     }
-    check(Driver.cu_stream_synchronize(api.cu_stream_synchronize, s.copy_stream))
+    check(Driver.cu_stream_synchronize(api.cu_stream_synchronize, s.copy_stream))?
 }
 
 pub fn probe() -> Probe needs { std.mem.Arena, Dyn, std.Unsafe, Driver } {
