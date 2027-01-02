@@ -1449,7 +1449,7 @@ priv fn fill_cache_part_from_disk(session: Session, mut weights: Qwen4Weights, f
     }
 }
 
-priv fn fill_cache_part_async(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: LayerWeights, expert_id: u32, cache_slot: u32, part: u32) -> bool needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+priv fn fill_cache_part_async(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: LayerWeights, expert_id: u32, cache_slot: u32, part: u32) -> bool needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
     if !async_miss_ready(session) {
         return false
     }
@@ -1487,7 +1487,10 @@ priv fn fill_cache_part_async(session: Session, mut weights: Qwen4Weights, fd: s
         weights.cache.staging_offset += nbytes
         true
     } catch {
-        _ => false
+        CudaError.NoDriver => false,
+        CudaError.MissingSymbol => false,
+        CudaError.Driver { code: _ } => false,
+        CudaError.Alloc => false,
     }
     ok
 }
@@ -1511,7 +1514,10 @@ priv fn fence_async_expert_copies(session: Session) needs { std.mem.Arena, Dyn, 
         wait_event_stream0(session, ev)?
         true
     } catch {
-        _ => false
+        CudaError.NoDriver => false,
+        CudaError.MissingSymbol => false,
+        CudaError.Driver { code: _ } => false,
+        CudaError.Alloc => false,
     }
     if !fenced {
         synchronize_copy_stream(session) catch {
