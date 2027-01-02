@@ -1319,3 +1319,175 @@ test "loader keeps Qwen normal shapes unchanged" {
     assert bad_expert_rank
 }
 
+test "cache accessors report hits misses and evictions" {
+    let weights = plan_fixture(default_opts())?
+    assert expert_cache_hits(weights) == 0
+    assert expert_cache_misses(weights) == 0
+    assert expert_cache_evictions(weights) == 0
+    weights.cache.index = make_cache_index(2)
+    let first = cache_access(mut weights.cache.index, 1, 2)
+    assert !first.hit
+    let second = cache_access(mut weights.cache.index, 1, 3)
+    assert !second.hit
+    let third = cache_access(mut weights.cache.index, 1, 2)
+    assert third.hit
+    let fourth = cache_access(mut weights.cache.index, 1, 4)
+    assert !fourth.hit
+    assert expert_cache_hits(weights) == 1
+    assert expert_cache_misses(weights) == 3
+    assert expert_cache_evictions(weights) == 1
+    assert expert_cache_capacity(weights) == 2
+    assert expert_cache_filled(weights) == 2
+}
+
+test "profile reset zeroes timings and snapshots cache counters" {
+    let weights = plan_fixture(default_opts())?
+    weights.profile.forward_calls = 2
+    weights.profile.decode_steps = 3
+    weights.profile.forward_ns = 1000000
+    weights.profile.decode_forward_ns = 500000
+    weights.profile.router_readback_ns = 1000
+    weights.profile.resolve_ns = 2000
+    weights.profile.miss_fill_ns = 3000
+    weights.profile.fence_ns = 4000
+    weights.profile.logits_readback_ns = 5000
+    weights.profile.ple_gather_ns = 6000
+    weights.profile.sampling_ns = 7000
+    weights.profile.enabled = true
+    weights.profile.checked = true
+    weights.cache.index.hits = 5
+    weights.cache.index.misses = 3
+    weights.cache.index.evictions = 1
+    provide { std.sys.Env.Empty } {
+        profile_reset_request(mut weights)
+    }
+    assert weights.profile.forward_calls == 0
+    assert weights.profile.decode_steps == 0
+    assert weights.profile.forward_ns == 0
+    assert weights.profile.decode_forward_ns == 0
+    assert weights.profile.router_readback_ns == 0
+    assert weights.profile.resolve_ns == 0
+    assert weights.profile.miss_fill_ns == 0
+    assert weights.profile.fence_ns == 0
+    assert weights.profile.logits_readback_ns == 0
+    assert weights.profile.ple_gather_ns == 0
+    assert weights.profile.sampling_ns == 0
+    assert weights.profile.hits_base == 5
+    assert weights.profile.misses_base == 3
+    assert weights.profile.evictions_base == 1
+}
+
+test "profile summary formats counters cache deltas and rates" {
+    let weights = plan_fixture(default_opts())?
+    weights.profile.forward_calls = 4
+    weights.profile.decode_steps = 2
+    weights.profile.forward_ns = 1500000
+    weights.profile.decode_forward_ns = 250000
+    weights.profile.router_readback_ns = 12000
+    weights.profile.resolve_ns = 34000
+    weights.profile.miss_fill_ns = 56000
+    weights.profile.fence_ns = 78000
+    weights.profile.logits_readback_ns = 90000
+    weights.profile.ple_gather_ns = 100000
+    weights.profile.sampling_ns = 110000
+    weights.cache.index.hits = 9
+    weights.cache.index.misses = 3
+    weights.cache.index.evictions = 2
+    weights.cache.index.capacity = 8
+    weights.cache.index.filled = 6
+    let summary = profile_summary(weights)
+    assert summary.starts_with("hemoptx-profile ")
+    assert summary.contains("forward_calls=4")
+    assert summary.contains("decode_steps=2")
+    assert summary.contains("forward_ms=1.500")
+    assert summary.contains("decode_forward_ms=0.250")
+    assert summary.contains("router_readback_ms=0.012")
+    assert summary.contains("resolve_ms=0.034")
+    assert summary.contains("miss_fill_ms=0.056")
+    assert summary.contains("fence_ms=0.078")
+    assert summary.contains("logits_readback_ms=0.090")
+    assert summary.contains("ple_gather_ms=0.100")
+    assert summary.contains("sampling_ms=0.110")
+    assert summary.contains("cache_hits=9")
+    assert summary.contains("cache_misses=3")
+    assert summary.contains("cache_evictions=2")
+    assert summary.contains("hit_rate_pct=75.0%")
+    assert summary.contains("misses_per_step=1.50")
+    assert summary.contains("cache_capacity=8")
+    assert summary.contains("cache_filled=6")
+    assert !summary.ends_with("\n")
+}
+
+test "profile summary reports deltas since reset" {
+    let weights = plan_fixture(default_opts())?
+    weights.profile.enabled = true
+    weights.profile.checked = true
+    weights.cache.index.hits = 5
+    weights.cache.index.misses = 3
+    weights.cache.index.evictions = 1
+    provide { std.sys.Env.Empty } {
+        profile_reset_request(mut weights)
+    }
+    weights.cache.index.hits = 8
+    weights.cache.index.misses = 7
+    weights.cache.index.evictions = 4
+    let summary = profile_summary(weights)
+    assert summary.contains("cache_hits=3")
+    assert summary.contains("cache_misses=4")
+    assert summary.contains("cache_evictions=3")
+    assert summary.contains("hit_rate_pct=42.8%")
+    assert summary.contains("misses_per_step=0.00")
+}
+
+test "profile reset does nothing when profiling is disabled" {
+    let weights = plan_fixture(default_opts())?
+    weights.profile.enabled = false
+    weights.profile.checked = true
+    weights.profile.forward_calls = 2
+    weights.profile.decode_steps = 3
+    weights.profile.forward_ns = 1000000
+    weights.profile.decode_forward_ns = 500000
+    weights.profile.router_readback_ns = 1000
+    weights.profile.resolve_ns = 2000
+    weights.profile.miss_fill_ns = 3000
+    weights.profile.fence_ns = 4000
+    weights.profile.logits_readback_ns = 5000
+    weights.profile.ple_gather_ns = 6000
+    weights.profile.sampling_ns = 7000
+    weights.cache.index.hits = 5
+    weights.cache.index.misses = 3
+    weights.cache.index.evictions = 1
+    provide { std.sys.Env.Empty } {
+        profile_reset_request(mut weights)
+    }
+    assert weights.profile.forward_calls == 2
+    assert weights.profile.decode_steps == 3
+    assert weights.profile.forward_ns == 1000000
+    assert weights.profile.decode_forward_ns == 500000
+    assert weights.profile.router_readback_ns == 1000
+    assert weights.profile.resolve_ns == 2000
+    assert weights.profile.miss_fill_ns == 3000
+    assert weights.profile.fence_ns == 4000
+    assert weights.profile.logits_readback_ns == 5000
+    assert weights.profile.ple_gather_ns == 6000
+    assert weights.profile.sampling_ns == 7000
+    assert weights.profile.hits_base == 0
+    assert weights.profile.misses_base == 0
+    assert weights.profile.evictions_base == 0
+}
+
+test "profile formatters handle zero and boundary values" {
+    assert profile_fmt_ms(0) == "0.000"
+    assert profile_fmt_ms(999) == "0.000"
+    assert profile_fmt_ms(1000) == "0.001"
+    assert profile_fmt_ms(1234567) == "1.234"
+    assert profile_fmt_hit_rate(0, 0) == "0.0%"
+    assert profile_fmt_hit_rate(1, 3) == "25.0%"
+    assert profile_fmt_hit_rate(3, 1) == "75.0%"
+    assert profile_fmt_hit_rate(1, 2) == "33.3%"
+    assert profile_fmt_per_step(0, 0) == "0.00"
+    assert profile_fmt_per_step(5, 0) == "0.00"
+    assert profile_fmt_per_step(3, 2) == "1.50"
+    assert profile_fmt_per_step(7, 10) == "0.70"
+}
+

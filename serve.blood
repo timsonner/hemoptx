@@ -2194,7 +2194,7 @@ priv fn serve_decode_keep_going(stop: Atomic<bool>, watcher: std.sys.SignalWatch
     !http_shutdown_requested(stop)
 }
 
-priv fn serve_one_live(listener: HttpListener, host: ChatHost, mut seq: u64, session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg_model: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, stop: Atomic<bool>, watcher: std.sys.SignalWatcher) needs { std.os.Libc, std.sys.Fs, std.sys.Signals, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { HttpIoError } {
+priv fn serve_one_live(listener: HttpListener, host: ChatHost, mut seq: u64, session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg_model: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, stop: Atomic<bool>, watcher: std.sys.SignalWatcher) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { HttpIoError } {
     let .Some(conn) = accept_until_http_shutdown(listener, stop, watcher)? else {
         return
     }
@@ -2211,6 +2211,7 @@ priv fn serve_one_live(listener: HttpListener, host: ChatHost, mut seq: u64, ses
             return
         }
         seq += 1
+        profile_reset_request(mut weights)
         match prepare_chat_completions(req, host) {
             .Done { resp } => {
                 let _ = serve_reset_state(session, mut state)
@@ -2265,6 +2266,9 @@ priv fn serve_one_live(listener: HttpListener, host: ChatHost, mut seq: u64, ses
                         }
                     }
                     let _ = serve_reset_state(session, mut state)
+                    if weights.profile.enabled {
+                        let _ = std.sys.Stdio.eprintln(profile_summary(weights))
+                    }
                 } else {
                     let resp = try {
                         let result = run_decode_gpu(session, k, pk, ak, cfg_model, mut weights, mut state, fd, host.index, prompt_ids, decode_cfg, { _chunk =>
@@ -2275,6 +2279,9 @@ priv fn serve_one_live(listener: HttpListener, host: ChatHost, mut seq: u64, ses
                         e => decode_error_response(e),
                     }
                     let _ = serve_reset_state(session, mut state)
+                    if weights.profile.enabled {
+                        let _ = std.sys.Stdio.eprintln(profile_summary(weights))
+                    }
                     write_http_response(conn, resp, listener.limits)?
                 }
             },
@@ -2284,7 +2291,7 @@ priv fn serve_one_live(listener: HttpListener, host: ChatHost, mut seq: u64, ses
     write_http_response(conn, dispatch_serve_request(req, host.model_id), listener.limits)?
 }
 
-priv fn serve_loop_live(listener: HttpListener, host: ChatHost, mut seq: u64, session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg_model: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, stop: Atomic<bool>, watcher: std.sys.SignalWatcher) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Signals, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+priv fn serve_loop_live(listener: HttpListener, host: ChatHost, mut seq: u64, session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg_model: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, stop: Atomic<bool>, watcher: std.sys.SignalWatcher) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals, std.mem.Arena, Dyn, std.Unsafe, Driver } {
     drain_http_signals(watcher, stop)
     if http_shutdown_requested(stop) {
         return false
@@ -2302,7 +2309,7 @@ priv fn serve_loop_live(listener: HttpListener, host: ChatHost, mut seq: u64, se
     }
 }
 
-priv fn run_serve_with_signals(cli: ServeConfig, watcher: std.sys.SignalWatcher) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+priv fn run_serve_with_signals(cli: ServeConfig, watcher: std.sys.SignalWatcher) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals, std.os.Libc, std.mem.Arena, Dyn, std.Unsafe, Driver } {
     let cfg = try {
         match read_model_config(cli.model_path)? {
             .Qwen4Exp { config } => config,
@@ -2542,7 +2549,7 @@ priv fn run_serve_with_signals(cli: ServeConfig, watcher: std.sys.SignalWatcher)
     }
 }
 
-priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.os.Libc, std.mem.Arena, Dyn, std.Unsafe, Driver } {
     ignore_http_sigpipe()
     let watcher = try {
         open_http_signals()?
@@ -2557,7 +2564,7 @@ priv fn run_serve(cli: ServeConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     code
 }
 
-priv fn cmd_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+priv fn cmd_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.os.Libc, std.mem.Arena, Dyn, std.Unsafe, Driver } {
     let cli = try {
         parse_serve_cli(args)?
     } catch {
