@@ -257,7 +257,7 @@ test "cuda.blood resolves the driver Api only in probe and open_session_on" {
         assert src.len() > 0
         assert !src.contains("load_api(s.lib)")
         assert src.count("load_api(") == 3
-        assert src.count("session_api(s)?") == 57
+        assert src.count("session_api(s)?") == 61
     }
 }
 
@@ -280,6 +280,7 @@ priv fn fake_api(pinned: bool) -> Api {
         cu_mem_alloc: api.cu_mem_alloc,
         cu_mem_free: api.cu_mem_free,
         cu_memcpy_htod: 1,
+        cu_memcpy_htod_async: 1,
         cu_memcpy_dtoh: 1,
         cu_memcpy_dtod: api.cu_memcpy_dtod,
         cu_memset_d8: api.cu_memset_d8,
@@ -287,6 +288,13 @@ priv fn fake_api(pinned: bool) -> Api {
         cu_launch_kernel: api.cu_launch_kernel,
         cu_mem_alloc_host: if pinned { 1 } else { 0 },
         cu_mem_free_host: if pinned { 1 } else { 0 },
+        cu_stream_create: 1,
+        cu_stream_destroy: 1,
+        cu_stream_synchronize: 1,
+        cu_stream_wait_event: 1,
+        cu_event_create: 1,
+        cu_event_record: 1,
+        cu_event_destroy: 1,
     }
 }
 
@@ -507,6 +515,7 @@ test "sync succeeds on a host-fake session and fails on an unopened session" {
                 cu_mem_alloc: base.cu_mem_alloc,
                 cu_mem_free: base.cu_mem_free,
                 cu_memcpy_htod: base.cu_memcpy_htod,
+                cu_memcpy_htod_async: base.cu_memcpy_htod_async,
                 cu_memcpy_dtoh: base.cu_memcpy_dtoh,
                 cu_memcpy_dtod: base.cu_memcpy_dtod,
                 cu_memset_d8: base.cu_memset_d8,
@@ -514,6 +523,13 @@ test "sync succeeds on a host-fake session and fails on an unopened session" {
                 cu_launch_kernel: base.cu_launch_kernel,
                 cu_mem_alloc_host: base.cu_mem_alloc_host,
                 cu_mem_free_host: base.cu_mem_free_host,
+                cu_stream_create: base.cu_stream_create,
+                cu_stream_destroy: base.cu_stream_destroy,
+                cu_stream_synchronize: base.cu_stream_synchronize,
+                cu_stream_wait_event: base.cu_stream_wait_event,
+                cu_event_create: base.cu_event_create,
+                cu_event_record: base.cu_event_record,
+                cu_event_destroy: base.cu_event_destroy,
             }
             let session = Session { lib: 0, ctx: 1, device: 0, api, host: 0 }
             let synced = try {
@@ -556,6 +572,7 @@ priv fn fake_launch_api() -> Api {
         cu_mem_alloc: base.cu_mem_alloc,
         cu_mem_free: base.cu_mem_free,
         cu_memcpy_htod: base.cu_memcpy_htod,
+        cu_memcpy_htod_async: base.cu_memcpy_htod_async,
         cu_memcpy_dtoh: base.cu_memcpy_dtoh,
         cu_memcpy_dtod: base.cu_memcpy_dtod,
         cu_memset_d8: base.cu_memset_d8,
@@ -563,6 +580,13 @@ priv fn fake_launch_api() -> Api {
         cu_launch_kernel: 1,
         cu_mem_alloc_host: base.cu_mem_alloc_host,
         cu_mem_free_host: base.cu_mem_free_host,
+        cu_stream_create: base.cu_stream_create,
+        cu_stream_destroy: base.cu_stream_destroy,
+        cu_stream_synchronize: base.cu_stream_synchronize,
+        cu_stream_wait_event: base.cu_stream_wait_event,
+        cu_event_create: base.cu_event_create,
+        cu_event_record: base.cu_event_record,
+        cu_event_destroy: base.cu_event_destroy,
     }
 }
 
