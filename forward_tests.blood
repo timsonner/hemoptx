@@ -197,7 +197,7 @@ priv fn catch_plan_gdn(cfg: Qwen4ExpConfig, weights: Qwen4Weights, layer: u32, t
 
 priv fn catch_decode_ids(bytes: [u8], expert_count: u32) -> ForwardError {
     try {
-        let _ = decode_expert_ids(bytes, expert_count)?
+        let _ = decode_expert_ids(bytes, expert_count, 8)?
         ForwardError.Io
     } catch {
         ForwardError.Cuda { source } => ForwardError.Cuda { source },
@@ -746,7 +746,7 @@ test "validate_forward_plan rejects RmsNorm when rows is greater than 1" {
 }
 
 test "decode_expert_ids reads eight ids and rejects bad values" {
-    let ok = decode_expert_ids(fwd_ids_bytes([0, 1, 2, 3, 4, 5, 6, 255]), 256)?
+    let ok = decode_expert_ids(fwd_ids_bytes([0, 1, 2, 3, 4, 5, 6, 255]), 256, 8)?
     assert ok.len() == 8
     assert ok[0] == 0
     assert ok[7] == 255
