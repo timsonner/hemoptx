@@ -20,6 +20,7 @@ pub enum PreTokenizerKind {
     Qwen2
     DeepSeek
     Llama3
+    Llama4
     Gpt2
 }
 
@@ -1049,6 +1050,125 @@ priv fn tok_split_qwen2(text: str, marks: bool) -> Vec<str> {
     tok_split_llama_like(text, 1, marks, true)
 }
 
+priv fn tok_l4_upper(cpt: u32) -> bool {
+    tok_is_letter_or_mark(cpt) && !(cpt >= 97 && cpt <= 122)
+}
+
+priv fn tok_l4_lower(cpt: u32) -> bool {
+    tok_is_letter_or_mark(cpt) && !(cpt >= 65 && cpt <= 90)
+}
+
+priv fn tok_l4_word_end(cpts: Vec<u32>, p: u64) -> u64 {
+    let n = cpts.len()
+    let e = p
+    while e < n && tok_is_letter_or_mark(cpts[e]) {
+        e += 1
+    }
+    let u = p
+    while u < e && tok_l4_upper(cpts[u]) {
+        u += 1
+    }
+    let l = u
+    while l < e && tok_l4_lower(cpts[l]) {
+        l += 1
+    }
+    if l > u {
+        return l
+    }
+    let u2 = p
+    while u2 < e && tok_l4_upper(cpts[u2]) {
+        u2 += 1
+    }
+    if u2 > p {
+        let l2 = u2
+        while l2 < e && tok_l4_lower(cpts[l2]) {
+            l2 += 1
+        }
+        return l2
+    }
+    p
+}
+
+priv fn tok_split_llama4(text: str) -> Vec<str> {
+    let cpts = tok_collect_cpts(text)
+    let offs = tok_cpt_offsets(cpts)
+    let pieces: Vec<str> = []
+    let pos: u64 = 0
+    let n = cpts.len()
+    while pos < n {
+        let p = pos
+        if !tok_is_crlf(cpts[pos]) && !tok_is_letter_or_mark(cpts[pos]) && !tok_is_number(cpts[pos]) && pos + 1 < n {
+            if tok_is_letter_or_mark(cpts[pos + 1]) {
+                p = pos + 1
+            }
+        }
+        if p < n && tok_is_letter_or_mark(cpts[p]) {
+            let x = tok_l4_word_end(cpts, p)
+            if x > p {
+                let c = tok_match_contraction(cpts, x, true)
+                x += c
+                tok_push_piece(mut pieces, text, offs, pos, x)
+                pos = x
+                continue
+            }
+        }
+        if tok_is_number(cpts[pos]) {
+            let start = pos
+            let taken: u64 = 0
+            while pos < n && tok_is_number(cpts[pos]) && taken < 3 {
+                pos += 1
+                taken += 1
+            }
+            tok_push_piece(mut pieces, text, offs, start, pos)
+            continue
+        }
+        let look = if cpts[pos] == 32 && pos + 1 < n {
+            pos + 1
+        } else {
+            pos
+        }
+        if tok_is_punct_symbol_other(cpts[look], true) {
+            let j = look
+            while j < n && tok_is_punct_symbol_other(cpts[j], true) {
+                j += 1
+            }
+            while j < n && (tok_is_crlf(cpts[j]) || cpts[j] == 47) {
+                j += 1
+            }
+            tok_push_piece(mut pieces, text, offs, pos, j)
+            pos = j
+            continue
+        }
+        let ws0 = pos
+        let num_ws: u64 = 0
+        let last_crlf: u64 = 0
+        while ws0 + num_ws < n && tok_is_whitespace(cpts[ws0 + num_ws]) {
+            if tok_is_crlf(cpts[ws0 + num_ws]) {
+                last_crlf = ws0 + num_ws + 1
+            }
+            num_ws += 1
+        }
+        if last_crlf > 0 {
+            tok_push_piece(mut pieces, text, offs, ws0, last_crlf)
+            pos = last_crlf
+            continue
+        }
+        if num_ws > 1 && ws0 + num_ws < n {
+            tok_push_piece(mut pieces, text, offs, ws0, ws0 + num_ws - 1)
+            pos = ws0 + num_ws - 1
+            continue
+        }
+        if num_ws > 0 {
+            tok_push_piece(mut pieces, text, offs, ws0, ws0 + num_ws)
+            pos = ws0 + num_ws
+            continue
+        }
+        tok_push_piece(mut pieces, text, offs, pos, pos + 1)
+        pos += 1
+    }
+    pieces
+}
+
 priv fn tok_split_llama3(text: str) -> Vec<str> {
     tok_split_llama_like(text, 3, false, true)
 }
@@ -1308,6 +1428,9 @@ priv fn tok_resolve_pre(pre: Option<str>) -> PreSpec fails { TokenizerError } {
     if name == "deepseek-v3" || name == "deepseek3" {
         return PreSpec { kind: .DeepSeek, ignore_merges: false, qwen_marks: false, deepseek: .V3 }
     }
+    if name == "llama4" || name == "gpt-4o" {
+        return PreSpec { kind: .Llama4, ignore_merges: false, qwen_marks: false, deepseek: .V3 }
+    }
     fail .UnsupportedPreTokenizer { pre: name.clone() }
 }
 
@@ -1326,6 +1449,7 @@ priv fn pretokenize(meta: TokenizerMeta, text: str) -> Vec<str> fails { Tokenize
     match spec.kind {
         .Gpt2 => tok_split_gpt2(text),
         .Llama3 => tok_split_llama3(text),
+        .Llama4 => tok_split_llama4(text),
         .Qwen2 => tok_split_qwen2(text, spec.qwen_marks),
         .DeepSeek => tok_split_deepseek(text, spec.deepseek),
     }
@@ -1508,6 +1632,7 @@ priv fn tok_encode_plain(index: TokenizerIndex, text: str, spec: PreSpec) -> Vec
     let pieces = match spec.kind {
         .Gpt2 => tok_split_gpt2(text),
         .Llama3 => tok_split_llama3(text),
+        .Llama4 => tok_split_llama4(text),
         .Qwen2 => tok_split_qwen2(text, spec.qwen_marks),
         .DeepSeek => tok_split_deepseek(text, spec.deepseek),
     }
