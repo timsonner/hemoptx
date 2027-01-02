@@ -2885,7 +2885,8 @@ test "n_past grows by T after layer 3 and failed plans leave it unchanged" {
 
 priv fn catch_plan_full(cfg: Qwen4ExpConfig, weights: Qwen4Weights, state: Qwen4State, tokens: u32, logit_rows: u32) -> ForwardError {
     try {
-        let _ = plan_full_forward(cfg, weights, state, tokens, logit_rows)?
+        let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: cfg.clone() }) catch { e => fail ForwardError.Weights { source: WeightsError.Config { source: e } } }
+        let _ = plan_full_forward(cfg, spec, weights, state, tokens, logit_rows)?
         ForwardError.Io
     } catch {
         ForwardError.Cuda { source } => ForwardError.Cuda { source },
@@ -2999,7 +3000,8 @@ priv fn fwd_tiny_head_fill(n: u64, seed: u32) -> Vec<f32> {
 test "full forward schedule lists 40 layers with attention and PLE slots" {
     let weights = fwd_plan_weights()?
     let state = fwd_full_state(4, 1)?
-    let plan = plan_full_forward(fwd_measured_cfg(), weights, state, 2, 1)?
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: fwd_measured_cfg() })?
+    let plan = plan_full_forward(fwd_measured_cfg(), spec, weights, state, 2, 1)?
     assert plan.layers.len() == 40
     assert plan.ple_layers.len() == 1
     assert plan.ple_layers[0] == 1
@@ -3027,7 +3029,8 @@ test "full forward schedule lists 40 layers with attention and PLE slots" {
 test "full forward step order covers embed layers and head" {
     let weights = fwd_plan_weights()?
     let state = fwd_full_state(4, 1)?
-    let plan = plan_full_forward(fwd_measured_cfg(), weights, state, 2, 1)?
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: fwd_measured_cfg() })?
+    let plan = plan_full_forward(fwd_measured_cfg(), spec, weights, state, 2, 1)?
     assert plan.steps[0].op is .EmbedRow
     assert plan.steps[1].op is .TileStreams
     assert plan.steps[2].op is .EmbedRow
@@ -3063,7 +3066,8 @@ test "full forward step order covers embed layers and head" {
 test "head mixer arguments use grouped norm and 256-row down" {
     let weights = fwd_plan_weights()?
     let state = fwd_full_state(4, 1)?
-    let plan = plan_full_forward(fwd_measured_cfg(), weights, state, 3, 1)?
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: fwd_measured_cfg() })?
+    let plan = plan_full_forward(fwd_measured_cfg(), spec, weights, state, 3, 1)?
     let saw_rms = false
     let saw_inject = false
     let hn = 0
@@ -3104,13 +3108,14 @@ test "head mixer arguments use grouped norm and 256-row down" {
 test "logits matvec selects last rows in order" {
     let weights = fwd_plan_weights()?
     let state = fwd_full_state(5, 3)?
-    let plan1 = plan_full_forward(fwd_measured_cfg(), weights, state, 5, 1)?
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: fwd_measured_cfg() })?
+    let plan1 = plan_full_forward(fwd_measured_cfg(), spec, weights, state, 5, 1)?
     let last = plan1.steps[plan1.steps.len() - 1]
     assert last.op is .LogitsMatvec
     assert last.rows == 248320
     assert last.cols == 2048
     assert last.token == 4
-    let plan3 = plan_full_forward(fwd_measured_cfg(), weights, state, 5, 3)?
+    let plan3 = plan_full_forward(fwd_measured_cfg(), spec, weights, state, 5, 3)?
     let n = plan3.steps.len()
     assert plan3.steps[n - 3].op is .LogitsMatvec
     assert plan3.steps[n - 3].token == 2
@@ -3145,7 +3150,8 @@ test "embedding addressing rejects bad tokens and token counts" {
     assert catch_plan_full(fwd_measured_cfg(), weights, state, 0, 1) is .UnsupportedTokens { tokens: 0 }
     let state2 = fwd_full_state(2, 1)?
     assert catch_plan_full(fwd_measured_cfg(), weights, state2, 3, 1) is .TokensExceedMax { tokens: 3, max_tokens: 2 }
-    let plan = plan_full_forward(fwd_measured_cfg(), weights, fwd_full_state(1, 1)?, 1, 1)?
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: fwd_measured_cfg() })?
+    let plan = plan_full_forward(fwd_measured_cfg(), spec, weights, fwd_full_state(1, 1)?, 1, 1)?
     assert plan.steps[0].op is .EmbedRow
     assert plan.steps[0].n == 2048
     assert plan.steps[1].op is .TileStreams
