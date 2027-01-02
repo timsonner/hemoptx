@@ -70,6 +70,55 @@ pub enum ModelConfig {
     Qwen4Exp { config: Qwen4ExpConfig }
 }
 
+@derive(Copy, Eq, Show)
+pub enum RopeKind {
+    InterleavedMrope
+    Norm
+}
+
+@derive(Copy, Eq, Show)
+pub enum FfnKind {
+    Moe
+    Dense
+}
+
+@derive(Eq, Show)
+pub struct ModelSpec {
+    pub architecture: Architecture
+    pub block_count: u32
+    pub context_length: u32
+    pub embedding_length: u32
+    pub residual_width: u32
+    pub head_count: Vec<u32>
+    pub head_count_kv: Vec<u32>
+    pub key_length: u32
+    pub value_length: u32
+    pub rms_epsilon: f32
+    pub rope_kind: RopeKind
+    pub rope_dimension_count: u32
+    pub rope_sections: [u32; 4]
+    pub rope_freq_base: f32
+    pub ffn_kind: FfnKind
+    pub expert_count: u32
+    pub expert_used_count: Vec<u32>
+    pub expert_feed_forward_length: Vec<u32>
+    pub expert_shared_feed_forward_length: u32
+    pub feed_forward_length: u32
+    pub layer_kinds: Vec<LayerKind>
+    pub ple_layers: Vec<u32>
+    pub vocab: Option<u32>
+    pub hyper_connections: bool
+    pub hc_count: u32
+    pub hc_low_rank: u32
+    pub hc_dim: u32
+    pub gdn: bool
+    pub ple: bool
+    pub indexer: bool
+    pub sliding_window: u32
+    pub logit_scale: Option<f32>
+    pub logit_softcap: Option<f32>
+}
+
 @derive(Eq, Show)
 pub enum ConfigError {
     Io
@@ -111,6 +160,55 @@ pub fn Qwen4ExpConfig.layer_kind(cfg: Qwen4ExpConfig, layer: u32) -> Option<Laye
 
 pub fn Qwen4ExpConfig.is_ple_layer(cfg: Qwen4ExpConfig, layer: u32) -> bool {
     cfg.ple.enabled && cfg.ple.layer == layer
+}
+
+priv fn qwen4exp_spec(move cfg: Qwen4ExpConfig) -> ModelSpec {
+    let layer_kinds: Vec<LayerKind> = []
+    for layer in 0..cfg.block_count {
+        match cfg.layer_kind(layer) {
+            .Some(kind) => layer_kinds.push(kind),
+            .None => layer_kinds.push(.Recurrent),
+        }
+    }
+    let ple_layers: Vec<u32> = []
+    if cfg.ple.enabled {
+        ple_layers.push(cfg.ple.layer)
+    }
+    ModelSpec {
+        architecture: .Qwen4Exp
+        block_count: cfg.block_count
+        context_length: cfg.context_length
+        embedding_length: cfg.embedding_length
+        residual_width: cfg.hc_dim
+        head_count: cfg.head_count
+        head_count_kv: cfg.head_count_kv
+        key_length: cfg.key_length
+        value_length: cfg.value_length
+        rms_epsilon: cfg.rms_epsilon
+        rope_kind: .InterleavedMrope
+        rope_dimension_count: cfg.rope_dimension_count
+        rope_sections: cfg.rope_sections
+        rope_freq_base: cfg.rope_freq_base
+        ffn_kind: .Moe
+        expert_count: cfg.expert_count
+        expert_used_count: cfg.expert_used_count
+        expert_feed_forward_length: cfg.expert_feed_forward_length
+        expert_shared_feed_forward_length: cfg.expert_shared_feed_forward_length
+        feed_forward_length: 0
+        layer_kinds: layer_kinds
+        ple_layers: ple_layers
+        vocab: .None
+        hyper_connections: true
+        hc_count: cfg.hc_count
+        hc_low_rank: cfg.hc_low_rank
+        hc_dim: cfg.hc_dim
+        gdn: true
+        ple: cfg.ple.enabled
+        indexer: true
+        sliding_window: 0
+        logit_scale: .None
+        logit_softcap: .None
+    }
 }
 
 priv fn empty_ple() -> PleConfig {
