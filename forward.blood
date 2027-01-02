@@ -5584,13 +5584,10 @@ priv fn run_moe_ffn_any(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, 
                 ]
                 let q8_hold = scratch_ptr(state, .Q8Scratch)
                 let q8_slot = q8_bytes_for_cols(n_ff).to_u32()
-                launch_moe_batched_pass(session, k, state, down_kind, g_ptrs, u_ptrs, d_ptrs, slots_base, up_base, q8_hold, q8_slot, n_embd, n_ff, plan.hit_mask)?
-                if plan.miss_mask != 0 {
-                    finish_resolve_layer_experts(session, mut weights, fd, layer, plan) catch {
-                        e => fail map_weights_fwd(e)
-                    }
-                    launch_moe_batched_pass(session, k, state, down_kind, g_ptrs, u_ptrs, d_ptrs, slots_base, up_base, q8_hold, q8_slot, n_embd, n_ff, plan.miss_mask)?
+                finish_resolve_layer_experts(session, mut weights, fd, layer, plan) catch {
+                    e => fail map_weights_fwd(e)
                 }
+                launch_moe_batched_pass(session, k, state, down_kind, g_ptrs, u_ptrs, d_ptrs, slots_base, up_base, q8_hold, q8_slot, n_embd, n_ff, 255)?
             } else {
                 finish_resolve_layer_experts(session, mut weights, fd, layer, plan) catch {
                     e => fail map_weights_fwd(e)
