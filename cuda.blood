@@ -1,6 +1,6 @@
 namespace hemoptx
 
-extern service Dyn {
+shareable extern service Dyn {
     fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
     fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
     fn dlclose(handle: u64) -> i32 = "dlclose"
@@ -553,7 +553,7 @@ pub fn memcpy_htod_async(s: Session, dst: u64, src: u64, n: u64) needs { Driver 
 
 priv const EVENT_POOL_SIZE: u64 = 8
 
-priv const MISS_STAGING_POOL_BYTES: u64 = 16777216
+priv const MISS_STAGING_POOL_BYTES: u64 = 33554432
 
 pub fn miss_staging_ptr(s: Session) -> u64 {
     s.miss_staging
@@ -565,6 +565,18 @@ pub fn miss_staging_bytes() -> u64 {
 
 pub fn pread_raw(fd: i32, buf: u64, count: u64, offset: i64) -> i64 needs { Dyn } {
     Dyn.pread(fd, buf, count, offset)
+}
+
+pub fn pread_all_raw(fd: i32, buf: u64, count: u64, offset: i64) -> bool needs { Dyn } {
+    let have: u64 = 0
+    while have < count {
+        let got = Dyn.pread(fd, buf + have, count - have, offset + have.to_i64())
+        if got <= 0 {
+            return false
+        }
+        have += got.to_u64()
+    }
+    true
 }
 
 priv fn alloc_event_pool(api: Api) -> u64 needs { Dyn, std.Unsafe, Driver } fails { CudaError } {

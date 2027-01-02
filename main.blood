@@ -761,7 +761,7 @@ priv fn unload_forward(session: Session, module: u64) needs { std.mem.Arena, Dyn
     }
 }
 
-priv fn cmd_forward(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+priv fn cmd_forward(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } {
     let cli = try {
         parse_forward_cli(args)?
     } catch {
@@ -1701,13 +1701,13 @@ priv fn require_cuda_ready() -> u8 needs { std.sys.Stdio, std.mem.Arena, Dyn, st
     0
 }
 
-priv fn stream_decode_text(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, index: TokenizerIndex, prompt_ids: [u32], decode_cfg: DecodeConfig) -> DecodeResult needs { std.sys.Fs, std.sys.Stdio, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { DecodeError } {
+priv fn stream_decode_text(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, index: TokenizerIndex, prompt_ids: [u32], decode_cfg: DecodeConfig) -> DecodeResult needs { std.sys.Fs, std.sys.Stdio, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { DecodeError } {
     run_decode_gpu(session, k, pk, ak, cfg, mut weights, mut state, fd, index, prompt_ids, decode_cfg, { chunk =>
         say(chunk) == 0
     })?
 }
 
-priv fn cmd_generate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+priv fn cmd_generate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } {
     let cli = try {
         parse_generate_cli(args)?
     } catch {
@@ -1973,7 +1973,7 @@ priv fn cmd_generate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
 }
 
-priv fn cmd_chat(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+priv fn cmd_chat(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } {
     let cli = try {
         parse_chat_cli(args)?
     } catch {
@@ -2240,6 +2240,7 @@ priv fn cmd_chat(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
 }
 
 pub fn main() -> u8 needs { std.sys.Host, std.sys.Env, std.os.Libc } {
+    provide { std.tasks.PoolTasks } {
     provide { std.mem.Arena, Dyn, std.Unsafe } {
         provide { Driver } {
             let args = std.os.args()
@@ -2284,5 +2285,6 @@ pub fn main() -> u8 needs { std.sys.Host, std.sys.Env, std.os.Libc } {
             let _ = say(usage())
             1
         }
+    }
     }
 }
