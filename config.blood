@@ -111,6 +111,11 @@ pub struct ModelSpec {
     pub hc_count: u32
     pub hc_low_rank: u32
     pub hc_dim: u32
+    pub ssm_conv_kernel: u32
+    pub ssm_state_size: u32
+    pub ssm_group_count: u32
+    pub ssm_time_step_rank: u32
+    pub ssm_inner_size: u32
     pub gdn: bool
     pub ple: bool
     pub indexer: bool
@@ -206,6 +211,11 @@ priv fn qwen4exp_spec(move cfg: Qwen4ExpConfig) -> ModelSpec fails { ConfigError
         hc_count: cfg.hc_count
         hc_low_rank: cfg.hc_low_rank
         hc_dim: cfg.hc_dim
+        ssm_conv_kernel: cfg.ssm_conv_kernel
+        ssm_state_size: cfg.ssm_state_size
+        ssm_group_count: cfg.ssm_group_count
+        ssm_time_step_rank: cfg.ssm_time_step_rank
+        ssm_inner_size: cfg.ssm_inner_size
         gdn: true
         ple: cfg.ple.enabled
         indexer: true
