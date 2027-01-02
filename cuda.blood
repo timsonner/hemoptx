@@ -577,15 +577,29 @@ priv fn alloc_event_pool(api: Api) -> u64 needs { Dyn, std.Unsafe, Driver } fail
     }
     let block = malloc_bytes(8 + EVENT_POOL_SIZE * 8)?
     write_u64(block, 0)
+    let z: u64 = 0
+    while z < EVENT_POOL_SIZE {
+        write_u64(block + 8 + z * 8, 0)
+        z += 1
+    }
     let i: u64 = 0
     while i < EVENT_POOL_SIZE {
-        let ev_slot = slot_u64()?
+        let ev_slot = try {
+            slot_u64()?
+        } catch {
+            e => {
+                free_event_pool(api, block)
+                rethrow(e)?
+                0
+            }
+        }
         let ev = try {
             check(Driver.cu_event_create(api.cu_event_create, ev_slot, 0))?
             read_u64(ev_slot)
         } catch {
             e => {
                 free_ptr(ev_slot)
+                free_event_pool(api, block)
                 rethrow(e)?
                 0
             }
