@@ -936,7 +936,7 @@ priv fn cmd_forward(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.me
     }
     defer std.sys.Fs.close_quiet(move fd)
     let result = try {
-        run_forward(session, k, pk, ak, cfg, mut weights, mut state, fd, 0, cli.tokens, cli.logit_rows, cli.top_k)?
+        run_forward(session, k, pk, ak, cfg, mut weights, mut state, fd, 0, cli.tokens, cli.logit_rows)?
     } catch {
         e => {
             free_qwen4_state(session, mut state)
