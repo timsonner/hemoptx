@@ -1829,7 +1829,8 @@ test "n_past grows by T after a Layer 0 then Layer 1 chain" {
 
 priv fn catch_plan_attn(cfg: Qwen4ExpConfig, weights: Qwen4Weights, state: Qwen4State, layer: u32, tokens: u32) -> ForwardError {
     try {
-        let _ = plan_attn_block(cfg, weights, state, layer, tokens)?
+        let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: cfg.clone() }) catch { e => fail ForwardError.Weights { source: WeightsError.Config { source: e } } }
+        let _ = plan_attn_block(cfg, spec, weights, state, layer, tokens)?
         ForwardError.Io
     } catch {
         ForwardError.Cuda { source } => ForwardError.Cuda { source },
@@ -2363,7 +2364,8 @@ priv fn fwd_run_decode(cur: [f32], w: HostAttnTinyWeights, tokens: u32) -> HostA
 test "attention dispatch order for layer 3 T 1 pos0 0" {
     let weights = fwd_plan_weights()?
     let state = fwd_host_state(1, 1)?
-    let plan = plan_attn_block(fwd_measured_cfg(), weights, state, 3, 1)?
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: fwd_measured_cfg() })?
+    let plan = plan_attn_block(fwd_measured_cfg(), spec, weights, state, 3, 1)?
     assert plan.layer == 3
     assert plan.tokens == 1
     assert plan.pos0 == 0
@@ -2405,9 +2407,10 @@ test "attention dispatch order for layer 3 T 1 pos0 0" {
 test "pool completion counts follow block boundaries" {
     let weights = fwd_plan_weights()?
     let cfg = fwd_measured_cfg()
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: cfg.clone() })?
     let s3 = fwd_host_state_ex(1, 16, 1)?
     s3.n_past[0] = 3
-    let p3 = plan_attn_block(cfg, weights, s3, 3, 1)?
+    let p3 = plan_attn_block(cfg, spec, weights, s3, 3, 1)?
     assert p3.n_new == 1
     let ops3 = fwd_attn_ops(p3)
     assert fwd_has_op(ops3, .GatherPoolRows)
@@ -2416,17 +2419,17 @@ test "pool completion counts follow block boundaries" {
     assert fwd_has_op(ops3, .UploadPoolPos)
     assert fwd_has_op(ops3, .PoolRope)
     let s8 = fwd_host_state_ex(1, 16, 8)?
-    let p8 = plan_attn_block(cfg, weights, s8, 3, 8)?
+    let p8 = plan_attn_block(cfg, spec, weights, s8, 3, 8)?
     assert p8.n_new == 2
     let s53 = fwd_host_state_ex(1, 16, 3)?
     s53.n_past[0] = 5
-    let p53 = plan_attn_block(cfg, weights, s53, 3, 3)?
+    let p53 = plan_attn_block(cfg, spec, weights, s53, 3, 3)?
     assert p53.pos0 / 4 == 1
     assert p53.n_kv / 4 == 2
     assert p53.n_new == 1
     let s43 = fwd_host_state_ex(1, 16, 3)?
     s43.n_past[0] = 4
-    let p43 = plan_attn_block(cfg, weights, s43, 3, 3)?
+    let p43 = plan_attn_block(cfg, spec, weights, s43, 3, 3)?
     assert p43.n_new == 0
 }
 
@@ -2453,7 +2456,8 @@ test "qsa counts cover decode prefill and sparse top 512" {
 test "attention launch arguments match packed QKV norms rope and gate" {
     let weights = fwd_plan_weights()?
     let state = fwd_host_state_ex(1, 16, 3)?
-    let plan = plan_attn_block(fwd_measured_cfg(), weights, state, 3, 3)?
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: fwd_measured_cfg() })?
+    let plan = plan_attn_block(fwd_measured_cfg(), spec, weights, state, 3, 3)?
     assert validate_attn_plan(plan)
     let qg: u32 = 0
     let kk: u32 = 0
@@ -2540,7 +2544,8 @@ test "attention launch arguments match packed QKV norms rope and gate" {
     assert ik == 3
     let s4 = fwd_host_state_ex(1, 16, 4)?
     s4.n_past[0] = 3
-    let p4 = plan_attn_block(fwd_measured_cfg(), fwd_plan_weights()?, s4, 3, 1)?
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: fwd_measured_cfg() })?
+    let p4 = plan_attn_block(fwd_measured_cfg(), spec, fwd_plan_weights()?, s4, 3, 1)?
     for i in 0..p4.steps.len() {
         if p4.steps[i].op is .PoolNorm {
             assert p4.steps[i].rows == 1
@@ -2556,7 +2561,8 @@ test "attention launch arguments match packed QKV norms rope and gate" {
 test "attention plans use broadcast head norms only" {
     let weights = fwd_plan_weights()?
     let state = fwd_host_state_ex(1, 16, 3)?
-    let plan = plan_attn_block(fwd_measured_cfg(), weights, state, 3, 3)?
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: fwd_measured_cfg() })?
+    let plan = plan_attn_block(fwd_measured_cfg(), spec, weights, state, 3, 3)?
     for i in 0..plan.steps.len() {
         let step = plan.steps[i].clone()
         if step.op is .QNorm || step.op is .KNorm || step.op is .IdxQNorm || step.op is .PoolNorm {
@@ -2591,7 +2597,8 @@ test "attention plans use broadcast head norms only" {
 test "attention buffer wiring covers pack store sparse gate and output" {
     let weights = fwd_plan_weights()?
     let state = fwd_host_state(1, 1)?
-    let plan = plan_attn_block(fwd_measured_cfg(), weights, state, 3, 1)?
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: fwd_measured_cfg() })?
+    let plan = plan_attn_block(fwd_measured_cfg(), spec, weights, state, 3, 1)?
     for i in 0..plan.steps.len() {
         let step = plan.steps[i].clone()
         assert step.dst < 100 || step.dst > 133
@@ -2627,7 +2634,7 @@ test "attention buffer wiring covers pack store sparse gate and output" {
     }
     let s = fwd_host_state_ex(1, 16, 1)?
     s.n_past[0] = 3
-    let p = plan_attn_block(fwd_measured_cfg(), fwd_plan_weights()?, s, 3, 1)?
+    let p = plan_attn_block(fwd_measured_cfg(), spec, fwd_plan_weights()?, s, 3, 1)?
     for i in 0..p.steps.len() {
         if p.steps[i].op is .StoreK {
             assert p.steps[i].off_dst == 3 * 2048
@@ -2736,7 +2743,7 @@ test "layer 3 plan order and dtype routing" {
     assert saw_moe
     assert saw_combine == 2
     assert plan.steps[plan.steps.len() - 1].op is .HcCombine
-    let attn = plan_attn_block(fwd_measured_cfg(), weights, fwd_host_state(1, 1)?, 3, 1)?
+    let attn = plan_attn_block(fwd_measured_cfg(), ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: fwd_measured_cfg() })?, weights, fwd_host_state(1, 1)?, 3, 1)?
     assert plan.steps.len() > attn.steps.len()
 }
 
@@ -2753,7 +2760,7 @@ test "attention guards reject recurrent layers tokens seqs and context" {
     let st_ctx = fwd_host_state_ex(1, 16, 1)?
     st_ctx.n_past[0] = 16
     assert catch_plan_attn(cfg, weights, st_ctx, 3, 1) is .ContextExceeded { pos0: 16, tokens: 1, max_ctx: 16 }
-    let plan = plan_attn_block(cfg, weights, fwd_host_state(1, 1)?, 3, 1)?
+    let plan = plan_attn_block(cfg, ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: cfg.clone() })?, weights, fwd_host_state(1, 1)?, 3, 1)?
     let z = plan.clone()
     z.n_sel = 0
     assert !validate_attn_plan(z)
@@ -3345,5 +3352,11 @@ test "Q8Act scratch covers decode GDN attention and MoE matvec widths" {
     assert dp4a_matvec_ready(4096, 1, st.scratch[57].bytes)
     assert dp4a_matvec_ready(512, 1, st.scratch[56].bytes)
     assert DECODE_SCRATCH_BYTES == st.scratch_bytes
+}
+
+test "attention scale from spec key length matches 0.0625 bits" {
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: fwd_measured_cfg() })?
+    assert spec.key_length == 256
+    assert std.f32.to_bits(attn_scale(spec)) == std.f32.to_bits(0.0625)
 }
 
