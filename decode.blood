@@ -358,7 +358,7 @@ priv fn run_decode_loop(index: TokenizerIndex, prompt_ids: [u32], cfg: DecodeCon
 }
 
 priv fn decode_gpu_step(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg_model: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, tokens: [i32]) -> Vec<f32> needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { DecodeError } {
-    let res = run_forward(session, k, pk, ak, cfg_model, mut weights, mut state, fd, 0, tokens, 1, 1) catch {
+    let res = run_forward(session, k, pk, ak, cfg_model, mut weights, mut state, fd, 0, tokens, 1) catch {
         e => fail .Forward { err: e }
     }
     res.logits

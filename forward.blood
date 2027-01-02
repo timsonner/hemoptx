@@ -5796,9 +5796,6 @@ priv struct ForwardResult {
     logit_rows: u32
     vocab: u32
     logits: Vec<f32>
-    finite: u32
-    top_ids: Vec<u32>
-    top_logits: Vec<f32>
 }
 
 priv fn empty_full_step() -> FullStep {
@@ -6437,15 +6434,15 @@ priv fn run_logits(session: Session, k: LayerKernels, spec: ModelSpec, weights: 
     }
 }
 
-priv fn run_forward(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, tokens: [i32], logit_rows: u32, top_k: u32) -> ForwardResult needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { ForwardError } {
+priv fn run_forward(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, tokens: [i32], logit_rows: u32) -> ForwardResult needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { ForwardError } {
     let t0 = profile_now(weights)
     let decode_step = tokens.len().to_u32() == 1
-    let result = run_forward_inner(session, k, pk, ak, cfg, mut weights, mut state, fd, seq, tokens, logit_rows, top_k)?
+    let result = run_forward_inner(session, k, pk, ak, cfg, mut weights, mut state, fd, seq, tokens, logit_rows)?
     profile_add_forward(mut weights, t0, decode_step)
     result
 }
 
-priv fn run_forward_inner(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, tokens: [i32], logit_rows: u32, top_k: u32) -> ForwardResult needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { ForwardError } {
+priv fn run_forward_inner(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, tokens: [i32], logit_rows: u32) -> ForwardResult needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { ForwardError } {
     let tcount = tokens.len().to_u32()
     require_full_scope(state, seq, tcount, logit_rows)?
     require_token_ids(tokens, weights.token_embd.meta.dims[1].to_u32())?
@@ -6483,23 +6480,6 @@ priv fn run_forward_inner(session: Session, k: LayerKernels, pk: PleKernels, ak:
     let logits = decode_f32_le(raw) catch {
         CpuError.BadLength => fail .Io
     }
-    let finite = count_finite_f32(logits)
-    let top_ids: Vec<u32> = []
-    let top_logits: Vec<f32> = []
-    for r in 0..logit_rows.to_u64() {
-        let row: Vec<f32> = []
-        let base = r * vocab.to_u64()
-        for i in 0..vocab.to_u64() {
-            row.push(logits[base + i])
-        }
-        let top = top_k_logits_host(row, top_k)
-        for id in top.0 {
-            top_ids.push(id)
-        }
-        for v in top.1 {
-            top_logits.push(v)
-        }
-    }
     ple_history_commit(mut state, seq, next_hist)?
     bump_n_past(mut state, seq, tcount)?
     ForwardResult {
@@ -6508,9 +6488,6 @@ priv fn run_forward_inner(session: Session, k: LayerKernels, pk: PleKernels, ak:
         logit_rows: logit_rows,
         vocab: vocab,
         logits: move logits,
-        finite: finite,
-        top_ids: move top_ids,
-        top_logits: move top_logits,
     }
 }
 
