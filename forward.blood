@@ -5497,22 +5497,19 @@ priv fn require_moe_any(cfg: Qwen4ExpConfig, layer: u32, tokens: u32) fails { Fo
     }
 }
 
-priv fn launch_moe_batched_pass(session: Session, k: LayerKernels, state: Qwen4State, down_kind: MatvecKind, g_ptrs: [u64], u_ptrs: [u64], d_ptrs: [u64], slots_base: u64, up_base: u64, q8_hold: u64, q8_slot: u32, n_embd: u32, n_ff: u32, mask: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
-    if mask == 0 {
-        return
-    }
-    launch_q4k_gate_up_batched(session, k.q4k_gate_up_batched, g_ptrs, u_ptrs, q8_act_ptr(state), slots_base, up_base, n_ff, n_embd, 8, mask) catch {
+priv fn launch_moe_batched_pass(session: Session, k: LayerKernels, state: Qwen4State, down_kind: MatvecKind, g_ptrs: [u64], u_ptrs: [u64], d_ptrs: [u64], slots_base: u64, up_base: u64, q8_hold: u64, q8_slot: u32, n_embd: u32, n_ff: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    launch_q4k_gate_up_batched(session, k.q4k_gate_up_batched, g_ptrs, u_ptrs, q8_act_ptr(state), slots_base, up_base, n_ff, n_embd, 8) catch {
         e => fail map_cuda_fwd(e)
     }
-    launch_swiglu_q8_1_batched(session, k.swiglu_q8_1_batched, slots_base, up_base, q8_hold, n_ff / FWD_Q8_BLOCK, 8, mask) catch {
+    launch_swiglu_q8_1_batched(session, k.swiglu_q8_1_batched, slots_base, up_base, q8_hold, n_ff / FWD_Q8_BLOCK, 8) catch {
         e => fail map_cuda_fwd(e)
     }
     if down_kind is .Q4K {
-        launch_q4k_down_batched(session, k.q4k_down_batched, d_ptrs, q8_hold, slots_base, n_embd, n_ff, q8_slot, n_embd * 4, 8, mask) catch {
+        launch_q4k_down_batched(session, k.q4k_down_batched, d_ptrs, q8_hold, slots_base, n_embd, n_ff, q8_slot, n_embd * 4, 8) catch {
             e => fail map_cuda_fwd(e)
         }
     } else {
-        launch_q6k_down_batched(session, k.q6k_down_batched, d_ptrs, q8_hold, slots_base, n_embd, n_ff, q8_slot, n_embd * 4, 8, mask) catch {
+        launch_q6k_down_batched(session, k.q6k_down_batched, d_ptrs, q8_hold, slots_base, n_embd, n_ff, q8_slot, n_embd * 4, 8) catch {
             e => fail map_cuda_fwd(e)
         }
     }
@@ -5587,7 +5584,7 @@ priv fn run_moe_ffn_any(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, 
                 finish_resolve_layer_experts(session, mut weights, fd, layer, plan) catch {
                     e => fail map_weights_fwd(e)
                 }
-                launch_moe_batched_pass(session, k, state, down_kind, g_ptrs, u_ptrs, d_ptrs, slots_base, up_base, q8_hold, q8_slot, n_embd, n_ff, 255)?
+                launch_moe_batched_pass(session, k, state, down_kind, g_ptrs, u_ptrs, d_ptrs, slots_base, up_base, q8_hold, q8_slot, n_embd, n_ff)?
             } else {
                 finish_resolve_layer_experts(session, mut weights, fd, layer, plan) catch {
                     e => fail map_weights_fwd(e)
