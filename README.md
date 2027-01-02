@@ -57,6 +57,17 @@ usage: hemoptx inspect <file.gguf> | emit-ptx | probe | ref-op | gpu-check | for
 
 For each reported row, `forward` prints the finite logit count, the greedy token, and the top-k token ids with logits, followed by the token count, `max_ctx`, and free VRAM before and after loading. If the weights or state do not fit in free VRAM, it refuses with a budget message and exits non-zero.
 
+## Performance
+
+MEASURED on an RTX 3060 12 GB with `Qwen4-35B-A3B` at `Q4_K_M`, greedy decoding. Values are approximate warm steady-state decode before and after the performance changes on 2027-01-01.
+
+| Workload | Before, tok/s (MEASURED) | After, tok/s (MEASURED) |
+| --- | --- | --- |
+| Short request | 27 | 44 |
+| Long run | 13.7 | 21.7 |
+
+See [docs/PERF.md](docs/PERF.md) for the measurement method, per-change results, and known limitations.
+
 ## Roadmap
 
 Phase 7 delivered tokenizer, chat template, decode, sampling, and serving work driven by GGUF metadata. Remaining follow-up is GPU performance work, including caching the CUDA driver API on the session, and broader model-family coverage.
