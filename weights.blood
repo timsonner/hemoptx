@@ -227,15 +227,27 @@ priv fn require_nbytes(t: TensorMeta) fails { WeightsError } {
     }
 }
 
+priv fn trailing_dims_unit(t: TensorMeta, rank: u32) -> bool {
+    if t.n_dims < rank || t.n_dims > 4 {
+        return false
+    }
+    for i in rank.to_u64()..t.n_dims.to_u64() {
+        if t.dims[i] != 1 {
+            return false
+        }
+    }
+    true
+}
+
 priv fn require_1d(t: TensorMeta, d0: u64) fails { WeightsError } {
-    if t.n_dims != 1 || t.dims[0] != d0 {
+    if !trailing_dims_unit(t, 1) || t.dims[0] != d0 {
         fail .BadShape { name: t.name.clone() }
     }
     require_nbytes(t)?
 }
 
 priv fn require_2d(t: TensorMeta, d0: u64, d1: u64) fails { WeightsError } {
-    if t.n_dims != 2 || t.dims[0] != d0 || t.dims[1] != d1 {
+    if !trailing_dims_unit(t, 2) || t.dims[0] != d0 || t.dims[1] != d1 {
         fail .BadShape { name: t.name.clone() }
     }
     require_nbytes(t)?
@@ -267,7 +279,7 @@ priv fn expert_block_bytes(ggml_type: u32, name: str) -> u64 fails { WeightsErro
 }
 
 priv fn plan_expert(t: TensorMeta, expert_count: u32) -> ExpertTensor fails { WeightsError } {
-    if t.n_dims != 3 || t.dims[2] != expert_count.to_u64() || t.dims[2] == 0 {
+    if !trailing_dims_unit(t, 3) || t.dims[2] != expert_count.to_u64() || t.dims[2] == 0 {
         fail .BadShape { name: t.name.clone() }
     }
     require_nbytes(t)?
@@ -776,7 +788,7 @@ priv fn plan_qwen4_weights(header: ModelHeader, cfg: Qwen4ExpConfig) -> Qwen4Wei
     }
     let token = take_resident(header, "token_embd.weight")?
     require_type(token.meta, GGML_Q6_K)?
-    if token.meta.n_dims != 2 || token.meta.dims[0] != cfg.embedding_length.to_u64() || token.meta.dims[1] == 0 {
+    if !trailing_dims_unit(token.meta, 2) || token.meta.dims[0] != cfg.embedding_length.to_u64() || token.meta.dims[1] == 0 {
         fail .BadShape { name: token.meta.name.clone() }
     }
     require_nbytes(token.meta)?
@@ -829,7 +841,7 @@ priv fn plan_qwen4_weights(header: ModelHeader, cfg: Qwen4ExpConfig) -> Qwen4Wei
     let ple_table = if cfg.ple.enabled {
         let table = require_tensor(header, "per_layer_token_embd.weight")?
         require_type(table, GGML_Q5_1)?
-        if table.n_dims != 2 || table.dims[0] != cfg.ple.head_dim.to_u64() || table.dims[1] < cfg.ple.table_rows || table.dims[1] == 0 {
+        if !trailing_dims_unit(table, 2) || table.dims[0] != cfg.ple.head_dim.to_u64() || table.dims[1] < cfg.ple.table_rows || table.dims[1] == 0 {
             fail .BadShape { name: table.name.clone() }
         }
         require_nbytes(table)?
