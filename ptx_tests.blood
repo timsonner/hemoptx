@@ -6135,3 +6135,66 @@ test "emitted rms_norm_f32 PTX keeps per-row gamma indexing" {
     }
     assert !in_rms
 }
+
+test "emitted PTX batched decode kernels declare and read the slot map param" {
+    let ptx = emit_module()
+    let current: u32 = 0
+    let swiglu_param = false
+    let swiglu_load = false
+    let gate_up_param = false
+    let gate_up_load = false
+    let q4k_down_param = false
+    let q4k_down_load = false
+    let q6k_down_param = false
+    let q6k_down_load = false
+    for line in ptx.lines() {
+        if line.contains(".visible .entry swiglu_q8_1_batched") {
+            current = 1
+        }
+        if line.contains(".visible .entry q4k_gate_up_batched") {
+            current = 2
+        }
+        if line.contains(".visible .entry q4k_down_batched") {
+            current = 3
+        }
+        if line.contains(".visible .entry q6k_down_batched") {
+            current = 4
+        }
+        if line.contains(".param .u32 p_slot_map") {
+            if current == 1 {
+                swiglu_param = true
+            }
+            if current == 2 {
+                gate_up_param = true
+            }
+            if current == 3 {
+                q4k_down_param = true
+            }
+            if current == 4 {
+                q6k_down_param = true
+            }
+        }
+        if line.contains("[p_slot_map]") {
+            if current == 1 {
+                swiglu_load = true
+            }
+            if current == 2 {
+                gate_up_load = true
+            }
+            if current == 3 {
+                q4k_down_load = true
+            }
+            if current == 4 {
+                q6k_down_load = true
+            }
+        }
+    }
+    assert swiglu_param
+    assert swiglu_load
+    assert gate_up_param
+    assert gate_up_load
+    assert q4k_down_param
+    assert q4k_down_load
+    assert q6k_down_param
+    assert q6k_down_load
+}
