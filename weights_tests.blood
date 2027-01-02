@@ -1141,3 +1141,181 @@ test "resolve_layer_experts repeats cache hits with the same slot pointers and n
     }
 }
 
+priv fn td_meta(ggml_type: u32, dims: [u64; 4], n_dims: u32) -> TensorMeta {
+    let .Some(layout) = gguf.block_layout(ggml_type) else {
+        return TensorMeta {
+            name: "td",
+            ggml_type: ggml_type,
+            dims: dims,
+            n_dims: n_dims,
+            offset: 0,
+            byte_len: 0,
+        }
+    }
+    let elems = 1
+    for i in 0..n_dims.to_u64() {
+        elems *= dims[i]
+    }
+    TensorMeta {
+        name: "td",
+        ggml_type: ggml_type,
+        dims: dims,
+        n_dims: n_dims,
+        offset: 0,
+        byte_len: (elems / layout.elements) * layout.bytes,
+    }
+}
+
+test "loader accepts trailing unit dims beyond the expected rank" {
+    require_1d(td_meta(0, [6656, 1, 1, 1], 4), 6656)?
+    require_2d(td_meta(0, [256, 128, 1, 1], 4), 256, 128)?
+    require_2d(td_meta(0, [256, 128, 1, 1], 3), 256, 128)?
+    let four = plan_expert(td_meta(14, [256, 256, 4, 1], 4), 4)?
+    let three = plan_expert(td_meta(14, [256, 256, 4, 1], 3), 4)?
+    assert four.expert_stride == three.expert_stride
+}
+
+test "loader rejects trailing non unit dims beyond the expected rank" {
+    let bad_1d = try {
+        require_1d(td_meta(0, [8, 2, 1, 1], 2), 8)?
+        false
+    } catch {
+        WeightsError.BadExpertIds => false,
+        WeightsError.Load { source: _ } => false,
+        WeightsError.Config { source: _ } => false,
+        WeightsError.Cuda { source: _ } => false,
+        WeightsError.MissingTensor { name: _ } => false,
+        WeightsError.UnexpectedTensor { name: _ } => false,
+        WeightsError.BadType { name: _, ggml_type: _ } => false,
+        WeightsError.BadShape { name: _ } => true,
+        WeightsError.LayerOutOfRange => false,
+        WeightsError.Budget { needed: _, free_bytes: _ } => false,
+        WeightsError.Io => false,
+    }
+    assert bad_1d
+    let bad_2d_last = try {
+        require_2d(td_meta(0, [8, 4, 2, 1], 4), 8, 4)?
+        false
+    } catch {
+        WeightsError.BadExpertIds => false,
+        WeightsError.Load { source: _ } => false,
+        WeightsError.Config { source: _ } => false,
+        WeightsError.Cuda { source: _ } => false,
+        WeightsError.MissingTensor { name: _ } => false,
+        WeightsError.UnexpectedTensor { name: _ } => false,
+        WeightsError.BadType { name: _, ggml_type: _ } => false,
+        WeightsError.BadShape { name: _ } => true,
+        WeightsError.LayerOutOfRange => false,
+        WeightsError.Budget { needed: _, free_bytes: _ } => false,
+        WeightsError.Io => false,
+    }
+    assert bad_2d_last
+    let bad_2d_mid = try {
+        require_2d(td_meta(0, [8, 4, 1, 2], 4), 8, 4)?
+        false
+    } catch {
+        WeightsError.BadExpertIds => false,
+        WeightsError.Load { source: _ } => false,
+        WeightsError.Config { source: _ } => false,
+        WeightsError.Cuda { source: _ } => false,
+        WeightsError.MissingTensor { name: _ } => false,
+        WeightsError.UnexpectedTensor { name: _ } => false,
+        WeightsError.BadType { name: _, ggml_type: _ } => false,
+        WeightsError.BadShape { name: _ } => true,
+        WeightsError.LayerOutOfRange => false,
+        WeightsError.Budget { needed: _, free_bytes: _ } => false,
+        WeightsError.Io => false,
+    }
+    assert bad_2d_mid
+    let bad_expert = try {
+        plan_expert(td_meta(14, [256, 256, 4, 2], 4), 4)?
+        false
+    } catch {
+        WeightsError.BadExpertIds => false,
+        WeightsError.Load { source: _ } => false,
+        WeightsError.Config { source: _ } => false,
+        WeightsError.Cuda { source: _ } => false,
+        WeightsError.MissingTensor { name: _ } => false,
+        WeightsError.UnexpectedTensor { name: _ } => false,
+        WeightsError.BadType { name: _, ggml_type: _ } => false,
+        WeightsError.BadShape { name: _ } => true,
+        WeightsError.LayerOutOfRange => false,
+        WeightsError.Budget { needed: _, free_bytes: _ } => false,
+        WeightsError.Io => false,
+    }
+    assert bad_expert
+    let bad_rank = try {
+        require_2d(td_meta(0, [8, 0, 0, 0], 1), 8, 4)?
+        false
+    } catch {
+        WeightsError.BadExpertIds => false,
+        WeightsError.Load { source: _ } => false,
+        WeightsError.Config { source: _ } => false,
+        WeightsError.Cuda { source: _ } => false,
+        WeightsError.MissingTensor { name: _ } => false,
+        WeightsError.UnexpectedTensor { name: _ } => false,
+        WeightsError.BadType { name: _, ggml_type: _ } => false,
+        WeightsError.BadShape { name: _ } => true,
+        WeightsError.LayerOutOfRange => false,
+        WeightsError.Budget { needed: _, free_bytes: _ } => false,
+        WeightsError.Io => false,
+    }
+    assert bad_rank
+}
+
+test "loader keeps Qwen normal shapes unchanged" {
+    require_1d(td_meta(0, [8, 1, 1, 1], 1), 8)?
+    require_2d(td_meta(0, [8, 4, 1, 1], 2), 8, 4)?
+    let bad_lead_1d = try {
+        require_1d(td_meta(0, [9, 1, 1, 1], 1), 8)?
+        false
+    } catch {
+        WeightsError.BadExpertIds => false,
+        WeightsError.Load { source: _ } => false,
+        WeightsError.Config { source: _ } => false,
+        WeightsError.Cuda { source: _ } => false,
+        WeightsError.MissingTensor { name: _ } => false,
+        WeightsError.UnexpectedTensor { name: _ } => false,
+        WeightsError.BadType { name: _, ggml_type: _ } => false,
+        WeightsError.BadShape { name: _ } => true,
+        WeightsError.LayerOutOfRange => false,
+        WeightsError.Budget { needed: _, free_bytes: _ } => false,
+        WeightsError.Io => false,
+    }
+    assert bad_lead_1d
+    let bad_lead_2d = try {
+        require_2d(td_meta(0, [9, 4, 1, 1], 2), 8, 4)?
+        false
+    } catch {
+        WeightsError.BadExpertIds => false,
+        WeightsError.Load { source: _ } => false,
+        WeightsError.Config { source: _ } => false,
+        WeightsError.Cuda { source: _ } => false,
+        WeightsError.MissingTensor { name: _ } => false,
+        WeightsError.UnexpectedTensor { name: _ } => false,
+        WeightsError.BadType { name: _, ggml_type: _ } => false,
+        WeightsError.BadShape { name: _ } => true,
+        WeightsError.LayerOutOfRange => false,
+        WeightsError.Budget { needed: _, free_bytes: _ } => false,
+        WeightsError.Io => false,
+    }
+    assert bad_lead_2d
+    let bad_expert_rank = try {
+        plan_expert(td_meta(14, [256, 256, 1, 1], 2), 4)?
+        false
+    } catch {
+        WeightsError.BadExpertIds => false,
+        WeightsError.Load { source: _ } => false,
+        WeightsError.Config { source: _ } => false,
+        WeightsError.Cuda { source: _ } => false,
+        WeightsError.MissingTensor { name: _ } => false,
+        WeightsError.UnexpectedTensor { name: _ } => false,
+        WeightsError.BadType { name: _, ggml_type: _ } => false,
+        WeightsError.BadShape { name: _ } => true,
+        WeightsError.LayerOutOfRange => false,
+        WeightsError.Budget { needed: _, free_bytes: _ } => false,
+        WeightsError.Io => false,
+    }
+    assert bad_expert_rank
+}
+
