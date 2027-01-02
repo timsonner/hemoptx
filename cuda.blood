@@ -384,6 +384,9 @@ priv fn free_staging_ptr(api: Api, ptr: u64, pinned: u64) needs { Dyn, Driver } 
 }
 
 priv fn free_session_host(s: Session) needs { Dyn, std.Unsafe, Driver } {
+    if s.copy_stream != 0 && s.api.cu_stream_synchronize != 0 && !host_fake(s.api.cu_stream_synchronize) {
+        let _ = Driver.cu_stream_synchronize(s.api.cu_stream_synchronize, s.copy_stream)
+    }
     free_event_pool(s.api, s.events)
     free_copy_stream(s.api, s.copy_stream)
     free_staging_ptr(s.api, s.miss_staging, s.miss_staging_pinned)
