@@ -63,11 +63,20 @@ Each of these kept Qwen GPU output hashes identical to `bb7ddf7`.
 
 WIP commit `a67090d` "WIP llama4 pre-tokenizer for Glimmer". Not reviewed, no PR opened, no GPU parity run.
 
-What is in the commit:
+What is on this branch:
 
 - `tokenizer.blood`: `PreTokenizerKind.Llama4`; `tok_resolve_pre` maps `llama4` and `gpt-4o` to it; `pretokenize` and `tok_encode_plain` dispatch to new `tok_split_llama4`. The splitter follows llama.cpp's llama4 regexes: tekken words with ASCII-only case (non-ASCII letters and marks count as both cases), optional case-insensitive contractions, digits in groups of 1 to 3, optional leading space plus punctuation with trailing CR, LF or `/`, and the llama.cpp whitespace rules. Helpers `tok_l4_upper`, `tok_l4_lower`, `tok_l4_word_end`.
 - `tokenizer_tests.blood`: "llama4 pre tokenizer resolves and splits o200k style words" (piece checks), "llama4 tokenizer matches llama.cpp token ids for Glimmer" (10 samples), "llama4 split handles a 2000 letter word".
-- `fixtures/glimmer-tokenizer-header.gguf`: the first 13,138,234 bytes of the Glimmer obliterated GGUF, which covers the metadata and tensor table but no tensor data (13.1 MB). The tests parse it with `parse_tokenizer_meta_with_size(bytes, 0)` because the file is truncated. Decide before merging whether a 13 MB fixture belongs in the repo.
+
+The 13.1 MB header fixture added by the first WIP commit was removed from the repo. The token-id test now reads the full Glimmer obliterated GGUF path from the environment variable `HEMOPTX_GLIMMER_GGUF` and loads only its tokenizer metadata with `load_tokenizer_meta`.
+
+To run the token-id test, set the variable to the full Glimmer obliterated Q4_K_M GGUF:
+
+```sh
+HEMOPTX_GLIMMER_GGUF=/path/to/Muse-Glimmer-1.5-30B-OBLITERATED-Q4_K_M.gguf blood test -k "llama4"
+```
+
+When `HEMOPTX_GLIMMER_GGUF` is unset, the token-id test skips the GGUF checks and passes, asserting only that the variable is unset. If the variable is set to a missing or invalid file, the test fails. The piece checks and the splitting checks of the 2,000-letter-word test always run; only the encode and decode round trip inside the long-word test depends on the variable.
 
 Measured before the stop:
 

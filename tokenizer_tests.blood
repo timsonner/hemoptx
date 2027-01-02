@@ -933,23 +933,22 @@ test "llama4 pre tokenizer resolves and splits o200k style words" {
 
 test "llama4 tokenizer matches llama.cpp token ids for Glimmer" {
     provide { std.sys.Host } {
-        let buf = std.bytes.Bytes.new()
-        std.sys.Fs.read_into("fixtures/glimmer-tokenizer-header.gguf", mut buf) catch {
-            std.sys.IoError { .. } => fail TokenizerError.Io
+        if std.sys.Env.var("HEMOPTX_GLIMMER_GGUF") is .Some(path) {
+            let meta = load_tokenizer_meta(path)?
+            let index = build_tokenizer_index(meta)
+            assert ids_eq(encode(index, "The quick brown fox jumps over the lazy dog.", false)?, [954, 7202, 27756, 92637, 67072, 1278, 290, 37463, 10877, 26])
+            assert ids_eq(encode(index, "12345 and 3.14159 plus 1000000", false)?, [7235, 2127, 341, 220, 31, 26, 13944, 3933, 3449, 220, 1135, 1052, 28])
+            assert ids_eq(encode(index, "don't stop, it's Tim's idea; WE'RE here, You'll see", false)?, [127161, 5705, 24, 5749, 13130, 948, 8307, 39, 39986, 19, 1109, 2863, 24, 52528, 2556])
+            assert ids_eq(encode(index, "def f(x):\n    if x > 0:\n        return x * 2\n    return 0\n", false)?, [1251, 288, 2595, 1960, 277, 563, 831, 1299, 220, 28, 600, 322, 677, 831, 492, 220, 30, 198, 277, 677, 220, 28, 198])
+            assert ids_eq(encode(index, "Hello 🌍🚀 world! 👍🏽", false)?, [19873, 85275, 235, 114590, 222, 3817, 13, 138200, 73601, 134])
+            assert ids_eq(encode(index, "你好，世界！日本語のテキストと한국어", false)?, [5098, 4219, 586, 14287, 7346, 21764, 16728, 1169, 169866, 2202, 40832, 3824])
+            assert ids_eq(encode(index, "mixed   whitespace\t\tand\n\nnewlines\r\n  end  ", false)?, [121670, 256, 75585, 197, 103956, 368, 1590, 12073, 13266, 220, 1352, 256])
+            assert ids_eq(encode(index, "CamelCaseIdentifier HTTPServerError parseJSON2XML", false)?, [160473, 7508, 17992, 17615, 7317, 2463, 9428, 9929, 30, 17004])
+            assert ids_eq(encode(index, "path/to/file.txt https://example.com/a/b?c=1", false)?, [4800, 46609, 44807, 8246, 2274, 1050, 15860, 1127, 11159, 4790, 43, 79, 41, 29])
+            assert ids_eq(encode(index, "ÉCOLE école À la carte naïve CAFÉ", false)?, [9054, 5351, 1351, 172251, 29486, 518, 33123, 1181, 164301, 152259, 9054])
+        } else {
+            assert std.sys.Env.var("HEMOPTX_GLIMMER_GGUF") is .None
         }
-        let bytes = std.bytes.Bytes.into_vec(move buf)
-        let meta = parse_tokenizer_meta_with_size(bytes, 0)?
-        let index = build_tokenizer_index(meta)
-        assert ids_eq(encode(index, "The quick brown fox jumps over the lazy dog.", false)?, [954, 7202, 27756, 92637, 67072, 1278, 290, 37463, 10877, 26])
-        assert ids_eq(encode(index, "12345 and 3.14159 plus 1000000", false)?, [7235, 2127, 341, 220, 31, 26, 13944, 3933, 3449, 220, 1135, 1052, 28])
-        assert ids_eq(encode(index, "don't stop, it's Tim's idea; WE'RE here, You'll see", false)?, [127161, 5705, 24, 5749, 13130, 948, 8307, 39, 39986, 19, 1109, 2863, 24, 52528, 2556])
-        assert ids_eq(encode(index, "def f(x):\n    if x > 0:\n        return x * 2\n    return 0\n", false)?, [1251, 288, 2595, 1960, 277, 563, 831, 1299, 220, 28, 600, 322, 677, 831, 492, 220, 30, 198, 277, 677, 220, 28, 198])
-        assert ids_eq(encode(index, "Hello 🌍🚀 world! 👍🏽", false)?, [19873, 85275, 235, 114590, 222, 3817, 13, 138200, 73601, 134])
-        assert ids_eq(encode(index, "你好，世界！日本語のテキストと한국어", false)?, [5098, 4219, 586, 14287, 7346, 21764, 16728, 1169, 169866, 2202, 40832, 3824])
-        assert ids_eq(encode(index, "mixed   whitespace\t\tand\n\nnewlines\r\n  end  ", false)?, [121670, 256, 75585, 197, 103956, 368, 1590, 12073, 13266, 220, 1352, 256])
-        assert ids_eq(encode(index, "CamelCaseIdentifier HTTPServerError parseJSON2XML", false)?, [160473, 7508, 17992, 17615, 7317, 2463, 9428, 9929, 30, 17004])
-        assert ids_eq(encode(index, "path/to/file.txt https://example.com/a/b?c=1", false)?, [4800, 46609, 44807, 8246, 2274, 1050, 15860, 1127, 11159, 4790, 43, 79, 41, 29])
-        assert ids_eq(encode(index, "ÉCOLE école À la carte naïve CAFÉ", false)?, [9054, 5351, 1351, 172251, 29486, 518, 33123, 1181, 164301, 152259, 9054])
     }
 }
 
@@ -980,15 +979,12 @@ test "llama4 split handles a 2000 letter word" {
     assert total == 2000
     assert joined == mixed
     provide { std.sys.Host } {
-        let buf = std.bytes.Bytes.new()
-        std.sys.Fs.read_into("fixtures/glimmer-tokenizer-header.gguf", mut buf) catch {
-            std.sys.IoError { .. } => fail TokenizerError.Io
+        if std.sys.Env.var("HEMOPTX_GLIMMER_GGUF") is .Some(path) {
+            let meta = load_tokenizer_meta(path)?
+            let index = build_tokenizer_index(meta)
+            assert decode(index, encode(index, many_a, false)?, false)? == many_a
+            assert decode(index, encode(index, mixed, false)?, false)? == mixed
         }
-        let bytes = std.bytes.Bytes.into_vec(move buf)
-        let meta = parse_tokenizer_meta_with_size(bytes, 0)?
-        let index = build_tokenizer_index(meta)
-        assert decode(index, encode(index, many_a, false)?, false)? == many_a
-        assert decode(index, encode(index, mixed, false)?, false)? == mixed
     }
 }
 
