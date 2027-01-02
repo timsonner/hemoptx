@@ -1491,3 +1491,47 @@ test "profile formatters handle zero and boundary values" {
     assert profile_fmt_per_step(7, 10) == "0.70"
 }
 
+
+test "slot_map_identity maps each slot index to itself" {
+    let map = slot_map_identity()
+    for i in 0..8 {
+        assert (map >> (i.to_u32() * 4)) & 15 == i.to_u32()
+    }
+}
+
+test "slot_map_push writes the slot into the next nibble" {
+    let map = slot_map_push(0, 0, 3)
+    assert map == 3
+    let map2 = slot_map_push(map, 1, 7)
+    assert map2 == (3 | (7 << 4))
+}
+
+test "slot_maps_from_pending splits hits and misses by request order" {
+    let pending: [bool] = [false, true, false, true, true, false, false, true]
+    let (hit_map, hit_count, miss_map, miss_count) = slot_maps_from_pending(pending)
+    assert hit_count == 4
+    assert miss_count == 4
+    assert (hit_map >> (0 * 4)) & 15 == 0
+    assert (hit_map >> (1 * 4)) & 15 == 2
+    assert (hit_map >> (2 * 4)) & 15 == 5
+    assert (hit_map >> (3 * 4)) & 15 == 6
+    assert (miss_map >> (0 * 4)) & 15 == 1
+    assert (miss_map >> (1 * 4)) & 15 == 3
+    assert (miss_map >> (2 * 4)) & 15 == 4
+    assert (miss_map >> (3 * 4)) & 15 == 7
+}
+
+test "slot_maps_from_pending handles all hits and all misses" {
+    let all_hits: [bool] = [false, false, false]
+    let (hit_map, hit_count, miss_map, miss_count) = slot_maps_from_pending(all_hits)
+    assert hit_count == 3
+    assert miss_count == 0
+    assert hit_map == (0 | (1 << 4) | (2 << 8))
+    assert miss_map == 0
+    let all_misses: [bool] = [true, true]
+    let (hit_map2, hit_count2, miss_map2, miss_count2) = slot_maps_from_pending(all_misses)
+    assert hit_count2 == 0
+    assert miss_count2 == 2
+    assert hit_map2 == 0
+    assert miss_map2 == (0 | (1 << 4))
+}

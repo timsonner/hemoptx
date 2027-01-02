@@ -1099,7 +1099,7 @@ pub fn launch_swiglu_q8_1(s: Session, func: u64, d_gate: u64, d_up: u64, d_q8: u
     let _ = launched
 }
 
-pub fn launch_swiglu_q8_1_batched(s: Session, func: u64, d_gate: u64, d_up: u64, d_q8: u64, blocks: u32, slots: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+pub fn launch_swiglu_q8_1_batched(s: Session, func: u64, d_gate: u64, d_up: u64, d_q8: u64, blocks: u32, slots: u32, slot_map: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     if blocks == 0 {
         return
     }
@@ -1113,6 +1113,7 @@ pub fn launch_swiglu_q8_1_batched(s: Session, func: u64, d_gate: u64, d_up: u64,
         pack_launch_u64(scratch, 1, d_up)
         pack_launch_u64(scratch, 2, d_q8)
         pack_launch_u32(scratch, 3, blocks)
+        pack_launch_u32(scratch, 4, slot_map)
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = ((blocks - 1) / warps_per_block) + 1
@@ -1188,7 +1189,7 @@ pub fn launch_q4k_q8_1_dp4a_vec4_matvec(s: Session, func: u64, d_w: u64, d_q8: u
     let _ = launched
 }
 
-pub fn launch_q4k_gate_up_batched(s: Session, func: u64, g_ptrs: [u64], u_ptrs: [u64], d_q8: u64, d_gate_y: u64, d_up_y: u64, rows: u32, cols: u32, slots: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+pub fn launch_q4k_gate_up_batched(s: Session, func: u64, g_ptrs: [u64], u_ptrs: [u64], d_q8: u64, d_gate_y: u64, d_up_y: u64, rows: u32, cols: u32, slots: u32, slot_map: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     if rows == 0 {
         return
     }
@@ -1228,6 +1229,7 @@ pub fn launch_q4k_gate_up_batched(s: Session, func: u64, g_ptrs: [u64], u_ptrs: 
         pack_launch_u64(scratch, 18, d_up_y)
         pack_launch_u32(scratch, 19, rows)
         pack_launch_u32(scratch, 20, cols)
+        pack_launch_u32(scratch, 21, slot_map)
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
@@ -1245,7 +1247,7 @@ pub fn launch_q4k_gate_up_batched(s: Session, func: u64, g_ptrs: [u64], u_ptrs: 
     let _ = launched
 }
 
-pub fn launch_q4k_down_batched(s: Session, func: u64, d_ptrs: [u64], d_q8: u64, d_y: u64, rows: u32, cols: u32, q8_stride: u32, y_stride: u32, slots: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+pub fn launch_q4k_down_batched(s: Session, func: u64, d_ptrs: [u64], d_q8: u64, d_y: u64, rows: u32, cols: u32, q8_stride: u32, y_stride: u32, slots: u32, slot_map: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     if rows == 0 {
         return
     }
@@ -1278,6 +1280,7 @@ pub fn launch_q4k_down_batched(s: Session, func: u64, d_ptrs: [u64], d_q8: u64, 
         pack_launch_u32(scratch, 11, cols)
         pack_launch_u32(scratch, 12, q8_stride)
         pack_launch_u32(scratch, 13, y_stride)
+        pack_launch_u32(scratch, 14, slot_map)
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
@@ -1650,7 +1653,7 @@ pub fn launch_q6k_q8_1_dp4a_matvec(s: Session, func: u64, d_w: u64, d_q8: u64, d
     let _ = launched
 }
 
-pub fn launch_q6k_down_batched(s: Session, func: u64, d_ptrs: [u64], d_q8: u64, d_y: u64, rows: u32, cols: u32, q8_stride: u32, y_stride: u32, slots: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
+pub fn launch_q6k_down_batched(s: Session, func: u64, d_ptrs: [u64], d_q8: u64, d_y: u64, rows: u32, cols: u32, q8_stride: u32, y_stride: u32, slots: u32, slot_map: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { CudaError } {
     if rows == 0 {
         return
     }
@@ -1683,6 +1686,7 @@ pub fn launch_q6k_down_batched(s: Session, func: u64, d_ptrs: [u64], d_q8: u64, 
         pack_launch_u32(scratch, 11, cols)
         pack_launch_u32(scratch, 12, q8_stride)
         pack_launch_u32(scratch, 13, y_stride)
+        pack_launch_u32(scratch, 14, slot_map)
         let warps_per_block: u32 = 4
         let block: u32 = 128
         let grid = ((rows - 1) / warps_per_block) + 1
