@@ -1624,5 +1624,5 @@ priv fn begin_resolve_layer_experts(session: Session, mut weights: Qwen4Weights,
         }
         return out
     }
-    resolve_layer_experts(session, mut weights, fd, layer, expert_ids)
+    resolve_layer_experts(session, mut weights, fd, layer, expert_ids)?
 }
