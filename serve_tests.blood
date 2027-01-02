@@ -1508,6 +1508,7 @@ test "opening shutdown watcher before work consumes SIGTERM and SIGINT" {
 }
 
 test "run_serve missing model path returns 1 and closes the signal watcher" {
+    provide { std.tasks.PoolTasks } {
     provide { std.sys.Host, std.os.Libc } {
         provide { std.mem.Arena, Dyn, std.Unsafe } {
             provide { Driver } {
@@ -1522,6 +1523,7 @@ test "run_serve missing model path returns 1 and closes the signal watcher" {
                 close_http_signals(move watcher)
             }
         }
+    }
     }
 }
 

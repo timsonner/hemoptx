@@ -89,6 +89,18 @@ priv struct ResolvedExpertPtrs {
     down_dptr: u64
 }
 
+@derive(Copy)
+priv struct MissPartJob {
+    fd: i32
+    buf: u64
+    nbytes: u64
+    offset: i64
+    dst: u64
+    expert_id: u32
+    cache_slot: u32
+    part: u32
+}
+
 priv struct ResolvedLayerExperts {
     ptrs: Vec<ResolvedExpertPtrs>
     pending: Vec<bool>
@@ -1773,13 +1785,6 @@ priv fn fill_cache_part_async(session: Session, mut weights: Qwen4Weights, fd: s
     ok
 }
 
-priv fn fill_cache_expert_from_disk(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer_w: LayerWeights, expert_id: u32, cache_slot: u32) -> bool needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
-    let t_fill = profile_now(weights)
-    let used_async = fill_cache_expert_from_disk_inner(session, mut weights, fd, layer_w, expert_id, cache_slot)?
-    profile_add_miss_fill(mut weights, t_fill)
-    used_async
-}
-
 priv fn fill_cache_expert_from_disk_inner(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer_w: LayerWeights, expert_id: u32, cache_slot: u32) -> bool needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
     let used_async = false
     for part in 0..3 {
@@ -1791,6 +1796,82 @@ priv fn fill_cache_expert_from_disk_inner(session: Session, mut weights: Qwen4We
         }
     }
     used_async
+}
+
+priv fn fill_cache_misses_parallel(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer_w: LayerWeights, miss_ids: Vec<u32>, miss_slots: Vec<u32>, mut async_slots: Vec<u32>) -> bool needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { WeightsError } {
+    let jobs: Vec<MissPartJob> = []
+    let total_bytes: u64 = 0
+    let raw_fd = fd.borrow().raw_fd()
+    for m in 0..miss_ids.len() {
+        let id = miss_ids[m]
+        let slot = miss_slots[m]
+        for part in 0..3 {
+            let p = part.to_u32()
+            let expert = expert_part_tensor(layer_w, p)
+            let nbytes = expert.expert_stride
+            if nbytes == 0 {
+                return false
+            }
+            let byte_offset = checked_mul(id.to_u64(), nbytes, expert.meta.name)?
+            if byte_offset > expert.meta.byte_len || nbytes > expert.meta.byte_len - byte_offset {
+                fail .BadShape { name: expert.meta.name }
+            }
+            let abs_off = tensor_file_offset(weights.header, expert.meta) catch {
+                e => fail map_load(e)
+            }
+            let slice_off = checked_add(abs_off, byte_offset, expert.meta.name)?
+            let dst = checked_add(weights.cache.dptr, cache_part_offset(weights.cache, slot, p)?, "cache")?
+            jobs.push(MissPartJob { fd: raw_fd, buf: 0, nbytes: nbytes, offset: slice_off.to_i64(), dst: dst, expert_id: id, cache_slot: slot, part: p })
+            total_bytes += nbytes
+        }
+    }
+    let pool_bytes = miss_staging_bytes()
+    if total_bytes > pool_bytes {
+        return false
+    }
+    if weights.cache.staging_offset + total_bytes > pool_bytes {
+        let synced = try {
+            synchronize_copy_stream(session)?
+            true
+        } catch {
+            CudaError.NoDriver => false,
+            CudaError.MissingSymbol => false,
+            CudaError.Driver { code: _ } => false,
+            CudaError.Alloc => false,
+        }
+        if !synced {
+            return false
+        }
+        weights.cache.staging_offset = 0
+    }
+    for job in mut jobs {
+        job.buf = miss_staging_ptr(session) + weights.cache.staging_offset
+        weights.cache.staging_offset += job.nbytes
+    }
+    let results = std.tasks.par_map(jobs.view_of(), { job => pread_all_raw(job.fd, job.buf, job.nbytes, job.offset) })
+    let any_async = false
+    for i in 0..jobs.len() {
+        let ok = results[i]
+        let copied = false
+        if ok {
+            copied = try {
+                memcpy_htod_async(session, jobs[i].dst, jobs[i].buf, jobs[i].nbytes)?
+                true
+            } catch {
+                CudaError.NoDriver => false,
+                CudaError.MissingSymbol => false,
+                CudaError.Driver { code: _ } => false,
+                CudaError.Alloc => false,
+            }
+        }
+        if copied {
+            any_async = true
+            async_slots.push(jobs[i].cache_slot)
+        } else {
+            fill_cache_part_from_disk(session, mut weights, fd, layer_w, jobs[i].expert_id, jobs[i].cache_slot, jobs[i].part)?
+        }
+    }
+    any_async
 }
 
 priv fn fence_async_expert_copies(session: Session, mut weights: Qwen4Weights) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
@@ -1888,7 +1969,7 @@ pub fn fence_layer_expert_copies(session: Session, mut weights: Qwen4Weights) ne
     fence_async_expert_copies(session, mut weights)?
 }
 
-priv fn resolve_layer_experts(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, expert_ids: [u32]) -> Vec<ResolvedExpertPtrs> needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+priv fn resolve_layer_experts(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, expert_ids: [u32]) -> Vec<ResolvedExpertPtrs> needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { WeightsError } {
     let t0 = profile_now(weights)
     let res = resolve_layer_experts_lookup(session, mut weights, fd, layer, expert_ids)?
     if res.any_async {
@@ -1898,7 +1979,7 @@ priv fn resolve_layer_experts(session: Session, mut weights: Qwen4Weights, fd: s
     res.ptrs
 }
 
-priv fn resolve_layer_experts_lookup(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, expert_ids: [u32]) -> ResolvedLayerExperts needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+priv fn resolve_layer_experts_lookup(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, expert_ids: [u32]) -> ResolvedLayerExperts needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { WeightsError } {
     check_stage_request(weights, layer, expert_ids)?
     let out: Vec<ResolvedExpertPtrs> = []
     let pending: Vec<bool> = []
@@ -1906,16 +1987,38 @@ priv fn resolve_layer_experts_lookup(session: Session, mut weights: Qwen4Weights
         let layer_w = weights.layers[layer.to_u64()].clone()
         let any_async = false
         let async_slots: Vec<u32> = []
+        let slots: Vec<u32> = []
+        let miss_ids: Vec<u32> = []
+        let miss_slots: Vec<u32> = []
         for s in 0..expert_ids.len() {
             let id = expert_ids[s]
             let accessed = cache_access(mut weights.cache.index, layer, id)
             let slot = accessed.slot
+            slots.push(slot)
             if !accessed.hit {
-                if fill_cache_expert_from_disk(session, mut weights, fd, layer_w, id, slot)? {
-                    any_async = true
-                    async_slots.push(slot)
+                miss_ids.push(id)
+                miss_slots.push(slot)
+            }
+        }
+        if miss_ids.len() > 0 {
+            let t_fill = profile_now(weights)
+            let used_async = false
+            if async_miss_ready(session) {
+                used_async = fill_cache_misses_parallel(session, mut weights, fd, layer_w, miss_ids, miss_slots, mut async_slots)?
+            }
+            if !used_async {
+                for m in 0..miss_ids.len() {
+                    if fill_cache_expert_from_disk_inner(session, mut weights, fd, layer_w, miss_ids[m], miss_slots[m])? {
+                        used_async = true
+                        async_slots.push(miss_slots[m])
+                    }
                 }
             }
+            profile_add_miss_fill(mut weights, t_fill)
+            any_async = used_async
+        }
+        for s in 0..slots.len() {
+            let slot = slots[s]
             let is_pending = false
             for a in async_slots {
                 if a == slot {

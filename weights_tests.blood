@@ -971,7 +971,8 @@ priv fn ptr_in_cache(weights: Qwen4Weights, ptr: u64) -> bool {
 }
 
 test "resolve_layer_experts reads cache slots and skips stage copies when capacity fits" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
         provide { std.mem.Arena, Dyn, std.Unsafe } {
             provide { Driver } {
                 let dir = std.r#test.TempDir.with_prefix("hemoptx-resolve-cache")?
@@ -1022,10 +1023,12 @@ test "resolve_layer_experts reads cache slots and skips stage copies when capaci
             }
         }
     }
+    }
 }
 
 test "resolve_layer_experts falls back to stage pointers when cache is disabled" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
         provide { std.mem.Arena, Dyn, std.Unsafe } {
             provide { Driver } {
                 let dir = std.r#test.TempDir.with_prefix("hemoptx-resolve-nocache")?
@@ -1056,10 +1059,12 @@ test "resolve_layer_experts falls back to stage pointers when cache is disabled"
             }
         }
     }
+    }
 }
 
 test "resolve_layer_experts falls back to stage pointers when cache capacity is below the request" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
         provide { std.mem.Arena, Dyn, std.Unsafe } {
             provide { Driver } {
                 let dir = std.r#test.TempDir.with_prefix("hemoptx-resolve-smallcap")?
@@ -1094,10 +1099,12 @@ test "resolve_layer_experts falls back to stage pointers when cache capacity is 
             }
         }
     }
+    }
 }
 
 test "resolve_layer_experts repeats cache hits with the same slot pointers and no disk reads" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
         provide { std.mem.Arena, Dyn, std.Unsafe } {
             provide { Driver } {
                 let dir = std.r#test.TempDir.with_prefix("hemoptx-resolve-hits")?
@@ -1138,6 +1145,7 @@ test "resolve_layer_experts repeats cache hits with the same slot pointers and n
                 close_session(session)?
             }
         }
+    }
     }
 }
 

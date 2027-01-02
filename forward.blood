@@ -2209,7 +2209,7 @@ priv fn run_gdn_block(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Q
     launch_q4k_quant(session, k, outw.dptr, scratch_ptr(state, .GdnNormed), q8_act_ptr(state), scratch_ptr(state, .BlockOut), spec.embedding_length, inner, q8_act_bytes(state))?
 }
 
-priv fn run_moe_ffn(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_moe_ffn(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { ForwardError } {
     require_layer_gdn(cfg, layer, tokens)?
     let n_embd = spec.embedding_length
     let n_expert = spec.expert_count
@@ -3745,7 +3745,7 @@ priv fn run_layer1_gdn(session: Session, k: LayerKernels, spec: ModelSpec, cfg: 
     run_gdn_block_tokens(session, k, spec, cfg, weights, mut state, layer, tokens)?
 }
 
-priv fn run_layer1_moe(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_layer1_moe(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { ForwardError } {
     require_ple_layer(cfg, layer, tokens)?
     let n_embd = spec.embedding_length
     let n_expert = spec.expert_count
@@ -5564,7 +5564,7 @@ priv fn launch_moe_batched_pass(session: Session, k: LayerKernels, state: Qwen4S
     }
 }
 
-priv fn run_moe_ffn_any(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_moe_ffn_any(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { ForwardError } {
     require_moe_any(cfg, layer, tokens)?
     let n_embd = spec.embedding_length
     let n_expert = spec.expert_count
@@ -5724,7 +5724,7 @@ priv fn run_moe_ffn_any(session: Session, k: LayerKernels, spec: ModelSpec, cfg:
     }
 }
 
-priv fn run_layer3(session: Session, k: LayerKernels, ak: AttnKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_layer3(session: Session, k: LayerKernels, ak: AttnKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { ForwardError } {
     require_attn_layer(cfg, 3, tokens)?
     require_attn_scope(state, seq, tokens)?
     let plan = plan_layer3(cfg, weights, state, tokens)?
@@ -6285,11 +6285,11 @@ priv fn full_globals_bytes(weights: Qwen4Weights) -> u64 {
     n
 }
 
-priv fn run_moe_ffn_tokens(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_moe_ffn_tokens(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { ForwardError } {
     run_moe_ffn_any(session, k, spec, cfg, mut weights, state, fd, layer, tokens)?
 }
 
-priv fn run_layer_ffn_keep_past(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_layer_ffn_keep_past(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { ForwardError } {
     run_hc_combine_tokens(session, k, spec, scratch_ptr(state, .HcRes), scratch_ptr(state, .BlockOut), scratch_ptr(state, .HcInjectW), scratch_ptr(state, .HcNext), tokens)?
     let ffn_n = layer_weight(weights, layer, "hc_ffn_norm.weight")?
     let ffn_d = layer_weight(weights, layer, "hc_ffn_down_inject.weight")?
@@ -6299,7 +6299,7 @@ priv fn run_layer_ffn_keep_past(session: Session, k: LayerKernels, spec: ModelSp
     run_hc_combine_tokens(session, k, spec, scratch_ptr(state, .HcNext), scratch_ptr(state, .BlockOut), scratch_ptr(state, .HcInjectW), scratch_ptr(state, .HcRes), tokens)?
 }
 
-priv fn run_recurrent_layer_keep_past(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_recurrent_layer_keep_past(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { ForwardError } {
     require_gdn_tokens(cfg, layer, tokens)?
     let attn_n = layer_weight(weights, layer, "hc_attn_norm.weight")?
     let attn_d = layer_weight(weights, layer, "hc_attn_down_inject.weight")?
@@ -6309,14 +6309,14 @@ priv fn run_recurrent_layer_keep_past(session: Session, k: LayerKernels, spec: M
     run_layer_ffn_keep_past(session, k, spec, cfg, mut weights, mut state, fd, layer, tokens)?
 }
 
-priv fn run_ple_layer_keep_past(session: Session, k: LayerKernels, pk: PleKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, layer: u32, tokens: [i32]) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_ple_layer_keep_past(session: Session, k: LayerKernels, pk: PleKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, layer: u32, tokens: [i32]) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { ForwardError } {
     let tcount = tokens.len().to_u32()
     require_ple_layer(cfg, layer, tcount)?
     run_ple_block(session, pk, cfg, mut weights, mut state, fd, seq, layer, tokens)?
     run_recurrent_layer_keep_past(session, k, spec, cfg, mut weights, mut state, fd, layer, tcount)?
 }
 
-priv fn run_attention_layer_keep_past(session: Session, k: LayerKernels, ak: AttnKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_attention_layer_keep_past(session: Session, k: LayerKernels, ak: AttnKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { ForwardError } {
     require_attn_layer(cfg, layer, tokens)?
     require_attn_scope(state, 0, tokens)?
     let attn_n = layer_weight(weights, layer, "hc_attn_norm.weight")?
@@ -6437,7 +6437,7 @@ priv fn run_logits(session: Session, k: LayerKernels, spec: ModelSpec, weights: 
     }
 }
 
-priv fn run_forward(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, tokens: [i32], logit_rows: u32, top_k: u32) -> ForwardResult needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_forward(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, tokens: [i32], logit_rows: u32, top_k: u32) -> ForwardResult needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { ForwardError } {
     let t0 = profile_now(weights)
     let decode_step = tokens.len().to_u32() == 1
     let result = run_forward_inner(session, k, pk, ak, cfg, mut weights, mut state, fd, seq, tokens, logit_rows, top_k)?
@@ -6445,7 +6445,7 @@ priv fn run_forward(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnK
     result
 }
 
-priv fn run_forward_inner(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, tokens: [i32], logit_rows: u32, top_k: u32) -> ForwardResult needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_forward_inner(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, tokens: [i32], logit_rows: u32, top_k: u32) -> ForwardResult needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver, std.tasks.Tasks } fails { ForwardError } {
     let tcount = tokens.len().to_u32()
     require_full_scope(state, seq, tcount, logit_rows)?
     require_token_ids(tokens, weights.token_embd.meta.dims[1].to_u32())?
