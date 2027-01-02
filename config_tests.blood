@@ -916,6 +916,7 @@ test "read_model_config matches parse_model_config and missing path fails Io" {
             ConfigError.OutOfRange { key: _ } => false,
             ConfigError.Invariant { key: _ } => false,
             ConfigError.HeaderTooLarge { header_bytes: _ } => false,
+            ConfigError.MissingLayerKind { layer: _ } => false,
         }
         assert io
         let hb = read_gguf_header_bytes(path)?
@@ -929,7 +930,7 @@ test "read_model_config matches parse_model_config and missing path fails Io" {
 test "qwen4exp spec mirrors the parsed config" {
     let buf = measured_bytes()
     let cfg = parse_ok(buf)?
-    let spec = qwen4exp_spec(move cfg)
+    let spec = qwen4exp_spec(move cfg)?
     let cfg2 = parse_ok(measured_bytes())?
     assert spec.architecture is .Qwen4Exp
     assert spec.block_count == cfg2.block_count
@@ -1006,4 +1007,29 @@ test "qwen4exp spec mirrors the parsed config" {
     assert spec.sliding_window == 0
     assert spec.logit_scale is .None
     assert spec.logit_softcap is .None
+}
+
+test "model spec accessor matches qwen4exp spec and a missing layer kind fails" {
+    let buf = measured_bytes()
+    let cfg_a = parse_ok(buf)?
+    let direct = qwen4exp_spec(move cfg_a)?
+    let buf2 = measured_bytes()
+    let parsed = parse_model_config(buf2, buf2.len())?
+    let via = ModelConfig.model_spec(move parsed)?
+    assert via == direct
+    assert via.block_count == 40
+    assert via.layer_kinds.len() == 40
+    let buf3 = measured_bytes()
+    let cfg_b = parse_ok(buf3)?
+    cfg_b.block_count = cfg_b.recurrent_layers.len().to_u32() + 1
+    let err = try {
+        qwen4exp_spec(move cfg_b)?
+        ConfigError.Io
+    } catch {
+        e => e
+    }
+    match err {
+        ConfigError.MissingLayerKind { layer } => assert layer == 40,
+        _ => assert false,
+    }
 }

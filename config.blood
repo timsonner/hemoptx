@@ -131,6 +131,7 @@ pub enum ConfigError {
     OutOfRange { key: str }
     Invariant { key: str }
     HeaderTooLarge { header_bytes: u64 }
+    MissingLayerKind { layer: u32 }
 }
 
 priv const MAX_LAYERS: u32 = 1024
@@ -162,12 +163,15 @@ pub fn Qwen4ExpConfig.is_ple_layer(cfg: Qwen4ExpConfig, layer: u32) -> bool {
     cfg.ple.enabled && cfg.ple.layer == layer
 }
 
-priv fn qwen4exp_spec(move cfg: Qwen4ExpConfig) -> ModelSpec {
+priv fn qwen4exp_spec(move cfg: Qwen4ExpConfig) -> ModelSpec fails { ConfigError } {
     let layer_kinds: Vec<LayerKind> = []
     for layer in 0..cfg.block_count {
+        if layer.to_u64() >= cfg.recurrent_layers.len() {
+            fail .MissingLayerKind { layer: layer }
+        }
         match cfg.layer_kind(layer) {
             .Some(kind) => layer_kinds.push(kind),
-            .None => layer_kinds.push(.Recurrent),
+            .None => fail .MissingLayerKind { layer: layer },
         }
     }
     let ple_layers: Vec<u32> = []
@@ -208,6 +212,12 @@ priv fn qwen4exp_spec(move cfg: Qwen4ExpConfig) -> ModelSpec {
         sliding_window: 0
         logit_scale: .None
         logit_softcap: .None
+    }
+}
+
+pub fn ModelConfig.model_spec(move cfg: ModelConfig) -> ModelSpec fails { ConfigError } {
+    match cfg {
+        .Qwen4Exp { config } => qwen4exp_spec(move config)?,
     }
 }
 

@@ -49,7 +49,6 @@ priv const FULL_RESIDENT_BYTES: u64 = 2572988928
 priv const FULL_DEVICE_BYTES: u64 = 2589307392
 priv const FULL_LOAD_NEEDED: u64 = 2857742848
 priv const HEAD_DOWN_ROWS: u32 = 256
-priv const TOKEN_EMBD_ROW_BYTES: u64 = 1680
 priv const FULL_VOCAB: u32 = 248320
 
 priv const BUF_NONE: u32 = 0
@@ -5727,8 +5726,14 @@ priv fn push_full_step(move steps: Vec<FullStep>, move step: FullStep) -> Vec<Fu
     steps
 }
 
-priv fn token_embd_row_bytes() -> u64 {
-    TOKEN_EMBD_ROW_BYTES
+priv fn token_embd_row_bytes(ggml_type: u32, cols: u64) -> u64 fails { ForwardError } {
+    if ggml_type != FWD_GGML_Q6_K {
+        fail .BadWeightType { suffix: "token_embd.weight", ggml_type: ggml_type }
+    }
+    if cols == 0 || cols % FWD_Q6_K_BLOCK != 0 {
+        fail .BadLaunchArg { step: 0 }
+    }
+    cols / FWD_Q6_K_BLOCK * FWD_Q6_K_BLOCK_BYTES
 }
 
 priv fn require_token_ids(tokens: [i32], vocab: u32) fails { ForwardError } {
@@ -5779,7 +5784,8 @@ priv fn global_weight(weights: Qwen4Weights, name: str) -> ResidentTensor fails 
 
 priv fn plan_full_forward(cfg: Qwen4ExpConfig, weights: Qwen4Weights, state: Qwen4State, tokens: u32, logit_rows: u32) -> FullPlan fails { ForwardError } {
     require_full_scope(state, 0, tokens, logit_rows)?
-    if cfg.block_count != 40 || weights.layers.len() != 40 {
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: cfg.clone() }) catch { e => fail .LayerOutOfRange }
+    if cfg.block_count != spec.block_count || weights.layers.len() != spec.block_count.to_u64() {
         fail .LayerOutOfRange
     }
     let _ = global_weight(weights, "output_hc_norm.weight")?
@@ -5916,29 +5922,46 @@ priv fn plan_full_forward(cfg: Qwen4ExpConfig, weights: Qwen4Weights, state: Qwe
     }
 }
 
-priv fn validate_full_plan(plan: FullPlan) -> bool {
+priv fn validate_full_plan(plan: FullPlan, spec: ModelSpec) -> bool {
     if plan.tokens < 1 || plan.logit_rows < 1 || plan.logit_rows > plan.tokens {
         return false
     }
-    if plan.layers.len() != 40 || plan.steps.len() == 0 {
+    if plan.layers.len() != spec.block_count.to_u64() || plan.steps.len() == 0 {
         return false
     }
-    if plan.ple_layers.len() != 1 || plan.ple_layers[0] != 1 {
+    if spec.layer_kinds.len() != plan.layers.len() {
         return false
+    }
+    if plan.ple_layers.len() != spec.ple_layers.len() {
+        return false
+    }
+    for p in 0..spec.ple_layers.len() {
+        if plan.ple_layers[p] != spec.ple_layers[p] {
+            return false
+        }
     }
     let attn: u32 = 0
     let rec: u32 = 0
+    let want_attn: u32 = 0
+    let want_rec: u32 = 0
+    for k in 0..spec.layer_kinds.len() {
+        if spec.layer_kinds[k] is .FullAttention {
+            want_attn = want_attn + 1
+        } else {
+            want_rec = want_rec + 1
+        }
+    }
     for i in 0..plan.layers.len() {
+        if plan.layers[i] != spec.layer_kinds[i] {
+            return false
+        }
         if plan.layers[i] is .FullAttention {
-            if (i + 1) % 4 != 0 {
-                return false
-            }
             attn = attn + 1
         } else {
             rec = rec + 1
         }
     }
-    if attn != 10 || rec != 30 {
+    if attn != want_attn || rec != want_rec {
         return false
     }
     let si: u64 = 0
@@ -5947,7 +5970,7 @@ priv fn validate_full_plan(plan: FullPlan) -> bool {
             return false
         }
         if plan.steps[si].op is .EmbedRow {
-            if plan.steps[si].token != t.to_u32() || plan.steps[si].n != 2048 {
+            if plan.steps[si].token != t.to_u32() || plan.steps[si].n != spec.embedding_length {
                 return false
             }
         } else {
@@ -5955,7 +5978,7 @@ priv fn validate_full_plan(plan: FullPlan) -> bool {
         }
         si = si + 1
         if plan.steps[si].op is .TileStreams {
-            if plan.steps[si].token != t.to_u32() || plan.steps[si].rows != 4 {
+            if plan.steps[si].token != t.to_u32() || plan.steps[si].rows != spec.hc_count {
                 return false
             }
         } else {
@@ -5963,9 +5986,15 @@ priv fn validate_full_plan(plan: FullPlan) -> bool {
         }
         si = si + 1
     }
-    for layer in 0..40 {
-        if layer == 1 {
-            if si >= plan.steps.len() || !(plan.steps[si].op is .PleBlock) || plan.steps[si].layer != 1 {
+    for layer in 0..spec.block_count.to_u64() {
+        let is_ple: bool = false
+        for p in 0..spec.ple_layers.len() {
+            if spec.ple_layers[p] == layer.to_u32() {
+                is_ple = true
+            }
+        }
+        if is_ple {
+            if si >= plan.steps.len() || !(plan.steps[si].op is .PleBlock) || plan.steps[si].layer != layer.to_u32() {
                 return false
             }
             si = si + 1
@@ -6011,43 +6040,43 @@ priv fn validate_full_plan(plan: FullPlan) -> bool {
         return false
     }
     let hn = plan.steps[si]
-    if !(hn.op is .HeadNorm) || hn.rows != plan.tokens * 4 || hn.n != 2048 || hn.w_rows != 4 {
+    if !(hn.op is .HeadNorm) || hn.rows != plan.tokens * spec.hc_count || hn.n != spec.embedding_length || hn.w_rows != spec.hc_count {
         return false
     }
     si = si + 1
     let hd = plan.steps[si]
-    if !(hd.op is .HeadDown) || hd.rows != 256 || hd.cols != 8192 {
+    if !(hd.op is .HeadDown) || hd.rows != spec.hc_low_rank || hd.cols != spec.residual_width {
         return false
     }
     si = si + 1
     let hs = plan.steps[si]
-    if !(hs.op is .HeadScale) || hs.n != plan.tokens * 256 {
+    if !(hs.op is .HeadScale) || hs.n != plan.tokens * spec.hc_low_rank {
         return false
     }
     si = si + 1
     let hsi = plan.steps[si]
-    if !(hsi.op is .HeadSilu) || hsi.n != plan.tokens * 256 {
+    if !(hsi.op is .HeadSilu) || hsi.n != plan.tokens * spec.hc_low_rank {
         return false
     }
     si = si + 1
     let hu = plan.steps[si]
-    if !(hu.op is .HeadUp) || hu.rows != 8192 || hu.cols != 256 {
+    if !(hu.op is .HeadUp) || hu.rows != spec.residual_width || hu.cols != spec.hc_low_rank {
         return false
     }
     si = si + 1
     let hsg = plan.steps[si]
-    if !(hsg.op is .HeadSigmoid) || hsg.n != plan.tokens * 8192 {
+    if !(hsg.op is .HeadSigmoid) || hsg.n != plan.tokens * spec.residual_width {
         return false
     }
     si = si + 1
     let hm = plan.steps[si]
-    if !(hm.op is .HeadMix) || hm.n != 2048 || hm.cols != 2048 {
+    if !(hm.op is .HeadMix) || hm.n != spec.embedding_length || hm.cols != spec.embedding_length {
         return false
     }
     si = si + 1
     for r in 0..plan.logit_rows.to_u64() {
         let lg = plan.steps[si]
-        if !(lg.op is .LogitsMatvec) || lg.cols != 2048 || lg.rows == 0 {
+        if !(lg.op is .LogitsMatvec) || lg.cols != spec.embedding_length || lg.rows == 0 {
             return false
         }
         if lg.token != plan.tokens - plan.logit_rows + r.to_u32() {
@@ -6220,7 +6249,7 @@ priv fn embed_tokens_hc(session: Session, k: LayerKernels, weights: Qwen4Weights
         fail .BadLaunchArg { step: 0 }
     }
     require_token_ids(tokens, weights.token_embd.meta.dims[1].to_u32())?
-    let row_bytes = token_embd_row_bytes()
+    let row_bytes = token_embd_row_bytes(weights.token_embd.meta.ggml_type, weights.token_embd.meta.dims[0])?
     let d_tmp: u64 = 0
     let owned = false
     if weights.token_embd.dptr == 0 {
@@ -6322,7 +6351,8 @@ priv fn run_forward(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnK
     require_full_scope(state, seq, tcount, logit_rows)?
     require_token_ids(tokens, weights.token_embd.meta.dims[1].to_u32())?
     let plan = plan_full_forward(cfg, weights, state, tcount, logit_rows)?
-    if !validate_full_plan(plan) {
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: cfg.clone() }) catch { e => fail .LayerOutOfRange }
+    if !validate_full_plan(plan, spec) {
         fail .BadLaunchArg { step: 0 }
     }
     let pos0 = state.n_past[0]
