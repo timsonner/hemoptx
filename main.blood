@@ -593,6 +593,7 @@ priv fn say_forward_error(e: ForwardError) -> u8 needs { std.sys.Stdio } {
                         .OutOfRange { key } => say("out of range $key\n"),
                         .Invariant { key } => say("invariant $key\n"),
                         .HeaderTooLarge { header_bytes: _ } => say("header too large\n"),
+                        .MissingLayerKind { layer } => say("missing layer kind for layer $layer\n"),
                     }
                 },
                 .Cuda { source: cuda_e } => say_cuda_error(cuda_e),
@@ -688,6 +689,7 @@ priv fn say_weights_error(e: WeightsError) -> u8 needs { std.sys.Stdio } {
                 .OutOfRange { key } => say("out of range $key\n"),
                 .Invariant { key } => say("invariant $key\n"),
                 .HeaderTooLarge { header_bytes: _ } => say("header too large\n"),
+                .MissingLayerKind { layer } => say("missing layer kind for layer $layer\n"),
             }
         },
         .Cuda { source } => say_cuda_error(source),
@@ -732,6 +734,7 @@ priv fn say_config_error(e: ConfigError) -> u8 needs { std.sys.Stdio } {
         .OutOfRange { key } => say("out of range $key\n"),
         .Invariant { key } => say("invariant $key\n"),
         .HeaderTooLarge { header_bytes: _ } => say("header too large\n"),
+        .MissingLayerKind { layer } => say("missing layer kind for layer $layer\n"),
     }
 }
 

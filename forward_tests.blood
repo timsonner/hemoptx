@@ -3020,7 +3020,8 @@ test "full forward schedule lists 40 layers with attention and PLE slots" {
     assert plan.steps.len() > 0
     let expect_steps: u32 = 2 * 2 + 1 + 40 * 6 + 7 + 1
     assert plan.steps.len() == expect_steps.to_u64()
-    assert validate_full_plan(plan)
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: fwd_measured_cfg() })?
+    assert validate_full_plan(plan, spec)
 }
 
 test "full forward step order covers embed layers and head" {
@@ -3130,7 +3131,7 @@ test "global_weight finds head tensors and rejects unknown names" {
 }
 
 test "embedding addressing rejects bad tokens and token counts" {
-    assert token_embd_row_bytes() == 1680
+    assert token_embd_row_bytes(14, 2048)? == 1680
     let row_bytes: u64 = (2048 / 256) * 210
     assert row_bytes == 1680
     let ok: Vec<i32> = [0]
