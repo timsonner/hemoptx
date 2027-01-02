@@ -2097,13 +2097,8 @@ priv fn launch_prequant_matvec_kind(session: Session, k: LayerKernels, state: Qw
     }
 }
 
-priv fn device_conv_assemble(session: Session, k: LayerKernels, state: Qwen4State, layer: u32, conv_dim: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn device_conv_assemble(session: Session, k: LayerKernels, state: Qwen4State, layer: u32, conv_dim: u32, qkvz_dim: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
     let hist_len = state.plan.gdn_conv_hist
-    let qkvz_dim = if conv_dim == 8192 {
-        12288
-    } else {
-        conv_dim
-    }
     let conv_ptr = state_region_ptr(state, 0, layer, 0) catch {
         e => fail map_state_fwd(e)
     }
@@ -2142,59 +2137,67 @@ priv fn run_hc_combine(session: Session, k: LayerKernels, spec: ModelSpec, resid
     }
 }
 
-priv fn run_gdn_block(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, weights: Qwen4Weights, mut state: Qwen4State, layer: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_gdn_block(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, weights: Qwen4Weights, mut state: Qwen4State, layer: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    let key_dim = spec.ssm_state_size * spec.ssm_group_count
+    let conv_dim = 2 * key_dim + spec.ssm_inner_size
+    let qkvz_dim = conv_dim + spec.ssm_inner_size
+    let ba_dim = 2 * spec.ssm_time_step_rank
+    let heads = spec.ssm_time_step_rank
+    let groups = spec.ssm_group_count
+    let s_dim = spec.ssm_state_size
+    let inner = spec.ssm_inner_size
     require_layer_gdn(cfg, layer, tokens)?
     let qkv = layer_weight(weights, layer, "attn_qkv_gate.weight")?
     let kind = weight_kind(qkv, "attn_qkv_gate.weight")?
-    launch_matvec_kind(session, k, state, kind, qkv.dptr, scratch_ptr(state, .HcMixed), scratch_ptr(state, .GdnQkvz), 12288, 2048)?
+    launch_matvec_kind(session, k, state, kind, qkv.dptr, scratch_ptr(state, .HcMixed), scratch_ptr(state, .GdnQkvz), qkvz_dim, spec.embedding_length)?
     let ba = layer_weight(weights, layer, "ssm_beta_alpha.weight")?
-    launch_bf16_f32_matvec(session, k.bf16_matvec, ba.dptr, scratch_ptr(state, .HcMixed), scratch_ptr(state, .GdnBa), 64, 2048) catch {
+    launch_bf16_f32_matvec(session, k.bf16_matvec, ba.dptr, scratch_ptr(state, .HcMixed), scratch_ptr(state, .GdnBa), ba_dim, spec.embedding_length) catch {
         e => fail map_cuda_fwd(e)
     }
-    launch_sigmoid_f32(session, k.sigmoid, scratch_ptr(state, .GdnBa), scratch_ptr(state, .GdnBa), 32) catch {
+    launch_sigmoid_f32(session, k.sigmoid, scratch_ptr(state, .GdnBa), scratch_ptr(state, .GdnBa), heads) catch {
         e => fail map_cuda_fwd(e)
     }
     let dt = layer_weight(weights, layer, "ssm_dt.bias")?
     let a = layer_weight(weights, layer, "ssm_a")?
-    launch_ssm_alpha_gate_f32(session, k.alpha_gate, scratch_ptr(state, .GdnBa) + 128, dt.dptr, a.dptr, scratch_ptr(state, .GdnNormed), 1, 32) catch {
+    launch_ssm_alpha_gate_f32(session, k.alpha_gate, scratch_ptr(state, .GdnBa) + heads.to_u64() * FWD_F32_BYTES, dt.dptr, a.dptr, scratch_ptr(state, .GdnNormed), 1, heads) catch {
         e => fail map_cuda_fwd(e)
     }
-    device_conv_assemble(session, k, state, layer, 8192, tokens)?
+    device_conv_assemble(session, k, state, layer, conv_dim, qkvz_dim, tokens)?
     let conv_w = layer_weight(weights, layer, "ssm_conv1d.weight")?
-    launch_ssm_conv1d_f32(session, k.conv1d, scratch_ptr(state, .GdnConvIn), conv_w.dptr, scratch_ptr(state, .GdnConvOut), 8192, 4, tokens) catch {
+    launch_ssm_conv1d_f32(session, k.conv1d, scratch_ptr(state, .GdnConvIn), conv_w.dptr, scratch_ptr(state, .GdnConvOut), conv_dim, spec.ssm_conv_kernel, tokens) catch {
         e => fail map_cuda_fwd(e)
     }
-    device_conv_store(session, k, state, layer, 8192, tokens)?
-    launch_silu_f32(session, k.silu, scratch_ptr(state, .GdnConvOut), scratch_ptr(state, .GdnConvOut), tokens * 8192) catch {
+    device_conv_store(session, k, state, layer, conv_dim, tokens)?
+    launch_silu_f32(session, k.silu, scratch_ptr(state, .GdnConvOut), scratch_ptr(state, .GdnConvOut), tokens * conv_dim) catch {
         e => fail map_cuda_fwd(e)
     }
-    launch_l2_norm_f32(session, k.l2_norm, scratch_ptr(state, .GdnConvOut), scratch_ptr(state, .GdnQ), 128, 16, tokens, 128, 8192, cfg.rms_epsilon) catch {
+    launch_l2_norm_f32(session, k.l2_norm, scratch_ptr(state, .GdnConvOut), scratch_ptr(state, .GdnQ), s_dim, groups, tokens, s_dim, conv_dim, cfg.rms_epsilon) catch {
         e => fail map_cuda_fwd(e)
     }
-    launch_l2_norm_f32(session, k.l2_norm, scratch_ptr(state, .GdnConvOut) + 8192, scratch_ptr(state, .GdnK), 128, 16, tokens, 128, 8192, cfg.rms_epsilon) catch {
+    launch_l2_norm_f32(session, k.l2_norm, scratch_ptr(state, .GdnConvOut) + key_dim.to_u64() * FWD_F32_BYTES, scratch_ptr(state, .GdnK), s_dim, groups, tokens, s_dim, conv_dim, cfg.rms_epsilon) catch {
         e => fail map_cuda_fwd(e)
     }
     let st = state_region_ptr(state, 0, layer, 1) catch {
         e => fail map_state_fwd(e)
     }
-    launch_gated_delta_net_f32(session, k.delta_net, scratch_ptr(state, .GdnQ), scratch_ptr(state, .GdnK), scratch_ptr(state, .GdnConvOut) + 16384, scratch_ptr(state, .GdnNormed), scratch_ptr(state, .GdnBa), st, scratch_ptr(state, .GdnCore), st, 128, 16, 32, tokens, 1, 128, 8192, 8192 * tokens, 1, 64, 64 * tokens) catch {
+    launch_gated_delta_net_f32(session, k.delta_net, scratch_ptr(state, .GdnQ), scratch_ptr(state, .GdnK), scratch_ptr(state, .GdnConvOut) + (2 * key_dim).to_u64() * FWD_F32_BYTES, scratch_ptr(state, .GdnNormed), scratch_ptr(state, .GdnBa), st, scratch_ptr(state, .GdnCore), st, s_dim, groups, heads, tokens, 1, s_dim, conv_dim, conv_dim * tokens, 1, ba_dim, ba_dim * tokens) catch {
         e => fail map_cuda_fwd(e)
     }
     let nw = layer_weight(weights, layer, "ssm_norm.weight")?
-    launch_rms_norm_bcast_f32(session, k.rms_norm_bcast, scratch_ptr(state, .GdnCore), nw.dptr, scratch_ptr(state, .GdnNormed), tokens * 32, 128, 1, cfg.rms_epsilon) catch {
+    launch_rms_norm_bcast_f32(session, k.rms_norm_bcast, scratch_ptr(state, .GdnCore), nw.dptr, scratch_ptr(state, .GdnNormed), tokens * heads, s_dim, 1, cfg.rms_epsilon) catch {
         e => fail map_cuda_fwd(e)
     }
-    launch_copy_strided_f32(session, k.copy_strided, scratch_ptr(state, .GdnQkvz), scratch_ptr(state, .GdnZ), 4096, tokens, 1, 12288, 0, 8192) catch {
+    launch_copy_strided_f32(session, k.copy_strided, scratch_ptr(state, .GdnQkvz), scratch_ptr(state, .GdnZ), inner, tokens, 1, qkvz_dim, 0, conv_dim) catch {
         e => fail map_cuda_fwd(e)
     }
-    launch_sigmoid_f32(session, k.sigmoid, scratch_ptr(state, .GdnZ), scratch_ptr(state, .GdnZ), tokens * 4096) catch {
+    launch_sigmoid_f32(session, k.sigmoid, scratch_ptr(state, .GdnZ), scratch_ptr(state, .GdnZ), tokens * inner) catch {
         e => fail map_cuda_fwd(e)
     }
-    launch_mul_row_f32(session, k.mul_row, scratch_ptr(state, .GdnNormed), scratch_ptr(state, .GdnZ), scratch_ptr(state, .GdnNormed), 1, tokens * 4096) catch {
+    launch_mul_row_f32(session, k.mul_row, scratch_ptr(state, .GdnNormed), scratch_ptr(state, .GdnZ), scratch_ptr(state, .GdnNormed), 1, tokens * inner) catch {
         e => fail map_cuda_fwd(e)
     }
     let outw = layer_weight(weights, layer, "ssm_out.weight")?
-    launch_q4k_quant(session, k, outw.dptr, scratch_ptr(state, .GdnNormed), q8_act_ptr(state), scratch_ptr(state, .BlockOut), 2048, 4096, q8_act_bytes(state))?
+    launch_q4k_quant(session, k, outw.dptr, scratch_ptr(state, .GdnNormed), q8_act_ptr(state), scratch_ptr(state, .BlockOut), spec.embedding_length, inner, q8_act_bytes(state))?
 }
 
 priv fn run_moe_ffn(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
@@ -3545,11 +3548,11 @@ priv fn run_ple_block(session: Session, pk: PleKernels, cfg: Qwen4ExpConfig, wei
     let _ = plan
 }
 
-priv fn run_hc_mix_tokens(session: Session, k: LayerKernels, spec: ModelSpec, state: Qwen4State, x: u64, norm_w: u64, down_inject_w: u64, up_w: u64, tokens: u32, eps: f32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_hc_mix_tokens(session: Session, k: LayerKernels, spec: ModelSpec, state: Qwen4State, x: u64, norm_w: u64, down_inject_w: u64, up_w: u64, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
     if tokens < 1 {
         fail .UnsupportedTokens { tokens: tokens }
     }
-    launch_rms_norm_bcast_f32(session, k.rms_norm_bcast, x, norm_w, scratch_ptr(state, .HcNorm), tokens * spec.hc_count, spec.embedding_length, spec.hc_count, eps) catch {
+    launch_rms_norm_bcast_f32(session, k.rms_norm_bcast, x, norm_w, scratch_ptr(state, .HcNorm), tokens * spec.hc_count, spec.embedding_length, spec.hc_count, spec.rms_epsilon) catch {
         e => fail map_cuda_fwd(e)
     }
     for t in 0..tokens.to_u64() {
@@ -3617,7 +3620,15 @@ priv fn require_gdn_tokens(cfg: Qwen4ExpConfig, layer: u32, tokens: u32) fails {
     }
 }
 
-priv fn run_gdn_block_tokens(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, weights: Qwen4Weights, mut state: Qwen4State, layer: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_gdn_block_tokens(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, weights: Qwen4Weights, mut state: Qwen4State, layer: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    let key_dim = spec.ssm_state_size * spec.ssm_group_count
+    let conv_dim = 2 * key_dim + spec.ssm_inner_size
+    let qkvz_dim = conv_dim + spec.ssm_inner_size
+    let ba_dim = 2 * spec.ssm_time_step_rank
+    let heads = spec.ssm_time_step_rank
+    let groups = spec.ssm_group_count
+    let s_dim = spec.ssm_state_size
+    let inner = spec.ssm_inner_size
     require_gdn_tokens(cfg, layer, tokens)?
     if tokens > state.plan.params.max_tokens {
         fail .TokensExceedMax { tokens: tokens, max_tokens: state.plan.params.max_tokens }
@@ -3626,89 +3637,89 @@ priv fn run_gdn_block_tokens(session: Session, k: LayerKernels, cfg: Qwen4ExpCon
     let kind = weight_kind(qkv, "attn_qkv_gate.weight")?
     let ba = layer_weight(weights, layer, "ssm_beta_alpha.weight")?
     for t in 0..tokens.to_u64() {
-        launch_matvec_kind(session, k, state, kind, qkv.dptr, scratch_ptr(state, .HcMixed) + t * 2048 * FWD_F32_BYTES, scratch_ptr(state, .GdnQkvz) + t * 12288 * FWD_F32_BYTES, 12288, 2048)?
-        launch_bf16_f32_matvec(session, k.bf16_matvec, ba.dptr, scratch_ptr(state, .HcMixed) + t * 2048 * FWD_F32_BYTES, scratch_ptr(state, .GdnBa) + t * 64 * FWD_F32_BYTES, 64, 2048) catch {
+        launch_matvec_kind(session, k, state, kind, qkv.dptr, scratch_ptr(state, .HcMixed) + t * spec.embedding_length.to_u64() * FWD_F32_BYTES, scratch_ptr(state, .GdnQkvz) + t * qkvz_dim.to_u64() * FWD_F32_BYTES, qkvz_dim, spec.embedding_length)?
+        launch_bf16_f32_matvec(session, k.bf16_matvec, ba.dptr, scratch_ptr(state, .HcMixed) + t * spec.embedding_length.to_u64() * FWD_F32_BYTES, scratch_ptr(state, .GdnBa) + t * ba_dim.to_u64() * FWD_F32_BYTES, ba_dim, spec.embedding_length) catch {
             e => fail map_cuda_fwd(e)
         }
     }
     let dt = layer_weight(weights, layer, "ssm_dt.bias")?
     let a = layer_weight(weights, layer, "ssm_a")?
     if tokens == 1 {
-        launch_sigmoid_f32(session, k.sigmoid, scratch_ptr(state, .GdnBa), scratch_ptr(state, .GdnBa), 32) catch {
+        launch_sigmoid_f32(session, k.sigmoid, scratch_ptr(state, .GdnBa), scratch_ptr(state, .GdnBa), heads) catch {
             e => fail map_cuda_fwd(e)
         }
-        launch_ssm_alpha_gate_f32(session, k.alpha_gate, scratch_ptr(state, .GdnBa) + 128, dt.dptr, a.dptr, scratch_ptr(state, .GdnNormed), 1, 32) catch {
+        launch_ssm_alpha_gate_f32(session, k.alpha_gate, scratch_ptr(state, .GdnBa) + heads.to_u64() * FWD_F32_BYTES, dt.dptr, a.dptr, scratch_ptr(state, .GdnNormed), 1, heads) catch {
             e => fail map_cuda_fwd(e)
         }
     } else {
-        launch_copy_strided_f32(session, k.copy_strided, scratch_ptr(state, .GdnBa), scratch_ptr(state, .GdnZ), 32, tokens, 1, 64, 0, 0) catch {
+        launch_copy_strided_f32(session, k.copy_strided, scratch_ptr(state, .GdnBa), scratch_ptr(state, .GdnZ), heads, tokens, 1, ba_dim, 0, 0) catch {
             e => fail map_cuda_fwd(e)
         }
-        launch_copy_strided_f32(session, k.copy_strided, scratch_ptr(state, .GdnBa), scratch_ptr(state, .GdnNormed), 32, tokens, 1, 64, 0, 32) catch {
+        launch_copy_strided_f32(session, k.copy_strided, scratch_ptr(state, .GdnBa), scratch_ptr(state, .GdnNormed), heads, tokens, 1, ba_dim, 0, heads) catch {
             e => fail map_cuda_fwd(e)
         }
-        launch_sigmoid_f32(session, k.sigmoid, scratch_ptr(state, .GdnZ), scratch_ptr(state, .GdnZ), tokens * 32) catch {
+        launch_sigmoid_f32(session, k.sigmoid, scratch_ptr(state, .GdnZ), scratch_ptr(state, .GdnZ), tokens * heads) catch {
             e => fail map_cuda_fwd(e)
         }
-        launch_ssm_alpha_gate_f32(session, k.alpha_gate, scratch_ptr(state, .GdnNormed), dt.dptr, a.dptr, scratch_ptr(state, .GdnCore), tokens, 32) catch {
+        launch_ssm_alpha_gate_f32(session, k.alpha_gate, scratch_ptr(state, .GdnNormed), dt.dptr, a.dptr, scratch_ptr(state, .GdnCore), tokens, heads) catch {
             e => fail map_cuda_fwd(e)
         }
     }
-    device_conv_assemble(session, k, state, layer, 8192, tokens)?
+    device_conv_assemble(session, k, state, layer, conv_dim, qkvz_dim, tokens)?
     let conv_w = layer_weight(weights, layer, "ssm_conv1d.weight")?
-    launch_ssm_conv1d_f32(session, k.conv1d, scratch_ptr(state, .GdnConvIn), conv_w.dptr, scratch_ptr(state, .GdnConvOut), 8192, 4, tokens) catch {
+    launch_ssm_conv1d_f32(session, k.conv1d, scratch_ptr(state, .GdnConvIn), conv_w.dptr, scratch_ptr(state, .GdnConvOut), conv_dim, spec.ssm_conv_kernel, tokens) catch {
         e => fail map_cuda_fwd(e)
     }
-    device_conv_store(session, k, state, layer, 8192, tokens)?
-    launch_silu_f32(session, k.silu, scratch_ptr(state, .GdnConvOut), scratch_ptr(state, .GdnConvOut), tokens * 8192) catch {
+    device_conv_store(session, k, state, layer, conv_dim, tokens)?
+    launch_silu_f32(session, k.silu, scratch_ptr(state, .GdnConvOut), scratch_ptr(state, .GdnConvOut), tokens * conv_dim) catch {
         e => fail map_cuda_fwd(e)
     }
-    launch_l2_norm_f32(session, k.l2_norm, scratch_ptr(state, .GdnConvOut), scratch_ptr(state, .GdnQ), 128, 16, tokens, 128, 8192, cfg.rms_epsilon) catch {
+    launch_l2_norm_f32(session, k.l2_norm, scratch_ptr(state, .GdnConvOut), scratch_ptr(state, .GdnQ), s_dim, groups, tokens, s_dim, conv_dim, cfg.rms_epsilon) catch {
         e => fail map_cuda_fwd(e)
     }
-    launch_l2_norm_f32(session, k.l2_norm, scratch_ptr(state, .GdnConvOut) + 8192, scratch_ptr(state, .GdnK), 128, 16, tokens, 128, 8192, cfg.rms_epsilon) catch {
+    launch_l2_norm_f32(session, k.l2_norm, scratch_ptr(state, .GdnConvOut) + key_dim.to_u64() * FWD_F32_BYTES, scratch_ptr(state, .GdnK), s_dim, groups, tokens, s_dim, conv_dim, cfg.rms_epsilon) catch {
         e => fail map_cuda_fwd(e)
     }
     let st = state_region_ptr(state, 0, layer, 1) catch {
         e => fail map_state_fwd(e)
     }
     if tokens == 1 {
-        launch_gated_delta_net_f32(session, k.delta_net, scratch_ptr(state, .GdnQ), scratch_ptr(state, .GdnK), scratch_ptr(state, .GdnConvOut) + 16384, scratch_ptr(state, .GdnNormed), scratch_ptr(state, .GdnBa), st, scratch_ptr(state, .GdnCore), st, 128, 16, 32, tokens, 1, 128, 8192, 8192 * tokens, 1, 64, 64 * tokens) catch {
+        launch_gated_delta_net_f32(session, k.delta_net, scratch_ptr(state, .GdnQ), scratch_ptr(state, .GdnK), scratch_ptr(state, .GdnConvOut) + (2 * key_dim).to_u64() * FWD_F32_BYTES, scratch_ptr(state, .GdnNormed), scratch_ptr(state, .GdnBa), st, scratch_ptr(state, .GdnCore), st, s_dim, groups, heads, tokens, 1, s_dim, conv_dim, conv_dim * tokens, 1, ba_dim, ba_dim * tokens) catch {
             e => fail map_cuda_fwd(e)
         }
     } else {
-        launch_gated_delta_net_f32(session, k.delta_net, scratch_ptr(state, .GdnQ), scratch_ptr(state, .GdnK), scratch_ptr(state, .GdnConvOut) + 16384, scratch_ptr(state, .GdnCore), scratch_ptr(state, .GdnZ), st, scratch_ptr(state, .GdnNormed), st, 128, 16, 32, tokens, 1, 128, 8192, 8192 * tokens, 1, 32, 32 * tokens) catch {
+        launch_gated_delta_net_f32(session, k.delta_net, scratch_ptr(state, .GdnQ), scratch_ptr(state, .GdnK), scratch_ptr(state, .GdnConvOut) + (2 * key_dim).to_u64() * FWD_F32_BYTES, scratch_ptr(state, .GdnCore), scratch_ptr(state, .GdnZ), st, scratch_ptr(state, .GdnNormed), st, s_dim, groups, heads, tokens, 1, s_dim, conv_dim, conv_dim * tokens, 1, heads, heads * tokens) catch {
             e => fail map_cuda_fwd(e)
         }
     }
     let nw = layer_weight(weights, layer, "ssm_norm.weight")?
     if tokens == 1 {
-        launch_rms_norm_bcast_f32(session, k.rms_norm_bcast, scratch_ptr(state, .GdnCore), nw.dptr, scratch_ptr(state, .GdnNormed), tokens * 32, 128, 1, cfg.rms_epsilon) catch {
+        launch_rms_norm_bcast_f32(session, k.rms_norm_bcast, scratch_ptr(state, .GdnCore), nw.dptr, scratch_ptr(state, .GdnNormed), tokens * heads, s_dim, 1, cfg.rms_epsilon) catch {
             e => fail map_cuda_fwd(e)
         }
     } else {
-        launch_rms_norm_bcast_f32(session, k.rms_norm_bcast, scratch_ptr(state, .GdnNormed), nw.dptr, scratch_ptr(state, .GdnNormed), tokens * 32, 128, 1, cfg.rms_epsilon) catch {
+        launch_rms_norm_bcast_f32(session, k.rms_norm_bcast, scratch_ptr(state, .GdnNormed), nw.dptr, scratch_ptr(state, .GdnNormed), tokens * heads, s_dim, 1, cfg.rms_epsilon) catch {
             e => fail map_cuda_fwd(e)
         }
     }
-    launch_copy_strided_f32(session, k.copy_strided, scratch_ptr(state, .GdnQkvz), scratch_ptr(state, .GdnZ), 4096, tokens, 1, 12288, 0, 8192) catch {
+    launch_copy_strided_f32(session, k.copy_strided, scratch_ptr(state, .GdnQkvz), scratch_ptr(state, .GdnZ), inner, tokens, 1, qkvz_dim, 0, conv_dim) catch {
         e => fail map_cuda_fwd(e)
     }
-    launch_sigmoid_f32(session, k.sigmoid, scratch_ptr(state, .GdnZ), scratch_ptr(state, .GdnZ), tokens * 4096) catch {
+    launch_sigmoid_f32(session, k.sigmoid, scratch_ptr(state, .GdnZ), scratch_ptr(state, .GdnZ), tokens * inner) catch {
         e => fail map_cuda_fwd(e)
     }
-    launch_mul_row_f32(session, k.mul_row, scratch_ptr(state, .GdnNormed), scratch_ptr(state, .GdnZ), scratch_ptr(state, .GdnNormed), 1, tokens * 4096) catch {
+    launch_mul_row_f32(session, k.mul_row, scratch_ptr(state, .GdnNormed), scratch_ptr(state, .GdnZ), scratch_ptr(state, .GdnNormed), 1, tokens * inner) catch {
         e => fail map_cuda_fwd(e)
     }
     let outw = layer_weight(weights, layer, "ssm_out.weight")?
     for t in 0..tokens.to_u64() {
-        launch_q4k_quant(session, k, outw.dptr, scratch_ptr(state, .GdnNormed) + t * 4096 * FWD_F32_BYTES, q8_act_ptr(state), scratch_ptr(state, .BlockOut) + t * 2048 * FWD_F32_BYTES, 2048, 4096, q8_act_bytes(state))?
+        launch_q4k_quant(session, k, outw.dptr, scratch_ptr(state, .GdnNormed) + t * inner.to_u64() * FWD_F32_BYTES, q8_act_ptr(state), scratch_ptr(state, .BlockOut) + t * spec.embedding_length.to_u64() * FWD_F32_BYTES, spec.embedding_length, inner, q8_act_bytes(state))?
     }
 }
 
-priv fn run_layer1_gdn(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, weights: Qwen4Weights, mut state: Qwen4State, layer: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_layer1_gdn(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, weights: Qwen4Weights, mut state: Qwen4State, layer: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
     require_ple_layer(cfg, layer, tokens)?
-    run_gdn_block_tokens(session, k, cfg, weights, mut state, layer, tokens)?
+    run_gdn_block_tokens(session, k, spec, cfg, weights, mut state, layer, tokens)?
 }
 
 priv fn run_layer1_moe(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, state: Qwen4State, fd: std.os.Fd, layer: u32, tokens: u32) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
@@ -5641,13 +5652,13 @@ priv fn run_layer3(session: Session, k: LayerKernels, ak: AttnKernels, spec: Mod
     let attn_n = layer_weight(weights, 3, "hc_attn_norm.weight")?
     let attn_d = layer_weight(weights, 3, "hc_attn_down_inject.weight")?
     let attn_u = layer_weight(weights, 3, "hc_attn_up.weight")?
-    run_hc_mix_tokens(session, k, spec, state, scratch_ptr(state, .HcRes), attn_n.dptr, attn_d.dptr, attn_u.dptr, tokens, cfg.rms_epsilon)?
+    run_hc_mix_tokens(session, k, spec, state, scratch_ptr(state, .HcRes), attn_n.dptr, attn_d.dptr, attn_u.dptr, tokens)?
     run_attn_block(session, k, ak, cfg, weights, mut state, 3, tokens)?
     run_hc_combine_tokens(session, k, spec, scratch_ptr(state, .HcRes), scratch_ptr(state, .BlockOut), scratch_ptr(state, .HcInjectW), scratch_ptr(state, .HcNext), tokens)?
     let ffn_n = layer_weight(weights, 3, "hc_ffn_norm.weight")?
     let ffn_d = layer_weight(weights, 3, "hc_ffn_down_inject.weight")?
     let ffn_u = layer_weight(weights, 3, "hc_ffn_up.weight")?
-    run_hc_mix_tokens(session, k, spec, state, scratch_ptr(state, .HcNext), ffn_n.dptr, ffn_d.dptr, ffn_u.dptr, tokens, cfg.rms_epsilon)?
+    run_hc_mix_tokens(session, k, spec, state, scratch_ptr(state, .HcNext), ffn_n.dptr, ffn_d.dptr, ffn_u.dptr, tokens)?
     run_moe_ffn_any(session, k, cfg, mut weights, state, fd, 3, tokens)?
     run_hc_combine_tokens(session, k, spec, scratch_ptr(state, .HcNext), scratch_ptr(state, .BlockOut), scratch_ptr(state, .HcInjectW), scratch_ptr(state, .HcRes), tokens)?
     bump_n_past(mut state, seq, tokens)?
@@ -6201,7 +6212,7 @@ priv fn run_layer_ffn_keep_past(session: Session, k: LayerKernels, spec: ModelSp
     let ffn_n = layer_weight(weights, layer, "hc_ffn_norm.weight")?
     let ffn_d = layer_weight(weights, layer, "hc_ffn_down_inject.weight")?
     let ffn_u = layer_weight(weights, layer, "hc_ffn_up.weight")?
-    run_hc_mix_tokens(session, k, spec, state, scratch_ptr(state, .HcNext), ffn_n.dptr, ffn_d.dptr, ffn_u.dptr, tokens, cfg.rms_epsilon)?
+    run_hc_mix_tokens(session, k, spec, state, scratch_ptr(state, .HcNext), ffn_n.dptr, ffn_d.dptr, ffn_u.dptr, tokens)?
     run_moe_ffn_tokens(session, k, cfg, mut weights, state, fd, layer, tokens)?
     run_hc_combine_tokens(session, k, spec, scratch_ptr(state, .HcNext), scratch_ptr(state, .BlockOut), scratch_ptr(state, .HcInjectW), scratch_ptr(state, .HcRes), tokens)?
 }
@@ -6211,8 +6222,8 @@ priv fn run_recurrent_layer_keep_past(session: Session, k: LayerKernels, spec: M
     let attn_n = layer_weight(weights, layer, "hc_attn_norm.weight")?
     let attn_d = layer_weight(weights, layer, "hc_attn_down_inject.weight")?
     let attn_u = layer_weight(weights, layer, "hc_attn_up.weight")?
-    run_hc_mix_tokens(session, k, spec, state, scratch_ptr(state, .HcRes), attn_n.dptr, attn_d.dptr, attn_u.dptr, tokens, cfg.rms_epsilon)?
-    run_gdn_block_tokens(session, k, cfg, weights, mut state, layer, tokens)?
+    run_hc_mix_tokens(session, k, spec, state, scratch_ptr(state, .HcRes), attn_n.dptr, attn_d.dptr, attn_u.dptr, tokens)?
+    run_gdn_block_tokens(session, k, spec, cfg, weights, mut state, layer, tokens)?
     run_layer_ffn_keep_past(session, k, spec, cfg, mut weights, mut state, fd, layer, tokens)?
 }
 
@@ -6229,7 +6240,7 @@ priv fn run_attention_layer_keep_past(session: Session, k: LayerKernels, ak: Att
     let attn_n = layer_weight(weights, layer, "hc_attn_norm.weight")?
     let attn_d = layer_weight(weights, layer, "hc_attn_down_inject.weight")?
     let attn_u = layer_weight(weights, layer, "hc_attn_up.weight")?
-    run_hc_mix_tokens(session, k, spec, state, scratch_ptr(state, .HcRes), attn_n.dptr, attn_d.dptr, attn_u.dptr, tokens, cfg.rms_epsilon)?
+    run_hc_mix_tokens(session, k, spec, state, scratch_ptr(state, .HcRes), attn_n.dptr, attn_d.dptr, attn_u.dptr, tokens)?
     run_attn_block(session, k, ak, cfg, weights, mut state, layer, tokens)?
     run_layer_ffn_keep_past(session, k, spec, cfg, mut weights, mut state, fd, layer, tokens)?
 }

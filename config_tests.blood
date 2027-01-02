@@ -1004,6 +1004,16 @@ test "qwen4exp spec mirrors the parsed config" {
     assert spec.hc_low_rank == 256
     assert spec.hc_dim == cfg2.hc_dim
     assert spec.hc_dim == 8192
+    assert spec.ssm_conv_kernel == cfg2.ssm_conv_kernel
+    assert spec.ssm_conv_kernel == 4
+    assert spec.ssm_state_size == cfg2.ssm_state_size
+    assert spec.ssm_state_size == 128
+    assert spec.ssm_group_count == cfg2.ssm_group_count
+    assert spec.ssm_group_count == 16
+    assert spec.ssm_time_step_rank == cfg2.ssm_time_step_rank
+    assert spec.ssm_time_step_rank == 32
+    assert spec.ssm_inner_size == cfg2.ssm_inner_size
+    assert spec.ssm_inner_size == 4096
     assert spec.sliding_window == 0
     assert spec.logit_scale is .None
     assert spec.logit_softcap is .None
