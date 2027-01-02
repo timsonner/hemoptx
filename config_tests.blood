@@ -925,3 +925,85 @@ test "read_model_config matches parse_model_config and missing path fails Io" {
         assert inspected.status == .Ok
     }
 }
+
+test "qwen4exp spec mirrors the parsed config" {
+    let buf = measured_bytes()
+    let cfg = parse_ok(buf)?
+    let spec = qwen4exp_spec(move cfg)
+    let cfg2 = parse_ok(measured_bytes())?
+    assert spec.architecture is .Qwen4Exp
+    assert spec.block_count == cfg2.block_count
+    assert spec.block_count == 40
+    assert spec.context_length == cfg2.context_length
+    assert spec.context_length == 1048576
+    assert spec.embedding_length == cfg2.embedding_length
+    assert spec.embedding_length == 2048
+    assert spec.residual_width == cfg2.hc_dim
+    assert spec.residual_width == 8192
+    assert spec.head_count.len() == 40
+    assert spec.head_count_kv.len() == 40
+    for i in 0..40 {
+        assert spec.head_count[i] == cfg2.head_count[i]
+        assert spec.head_count[i] == 16
+        assert spec.head_count_kv[i] == cfg2.head_count_kv[i]
+        assert spec.head_count_kv[i] == 2
+    }
+    assert spec.key_length == cfg2.key_length
+    assert spec.key_length == 256
+    assert spec.value_length == cfg2.value_length
+    assert spec.value_length == 256
+    assert spec.rms_epsilon == cfg2.rms_epsilon
+    assert spec.rms_epsilon == 0.000001
+    assert spec.rope_kind is .InterleavedMrope
+    assert spec.rope_dimension_count == cfg2.rope_dimension_count
+    assert spec.rope_dimension_count == 64
+    assert spec.rope_sections == cfg2.rope_sections
+    assert spec.rope_sections[0] == 11
+    assert spec.rope_sections[1] == 11
+    assert spec.rope_sections[2] == 10
+    assert spec.rope_sections[3] == 0
+    assert spec.rope_freq_base == cfg2.rope_freq_base
+    assert spec.rope_freq_base == 10000000.0
+    assert spec.ffn_kind is .Moe
+    assert spec.expert_count == cfg2.expert_count
+    assert spec.expert_count == 256
+    assert spec.expert_used_count.len() == 40
+    assert spec.expert_feed_forward_length.len() == 40
+    for i in 0..40 {
+        assert spec.expert_used_count[i] == cfg2.expert_used_count[i]
+        assert spec.expert_used_count[i] == 8
+        assert spec.expert_feed_forward_length[i] == cfg2.expert_feed_forward_length[i]
+        assert spec.expert_feed_forward_length[i] == 512
+    }
+    assert spec.expert_shared_feed_forward_length == cfg2.expert_shared_feed_forward_length
+    assert spec.expert_shared_feed_forward_length == 512
+    assert spec.feed_forward_length == 0
+    assert spec.layer_kinds.len() == 40
+    for i in 0..40 {
+        match cfg2.layer_kind(i.to_u32()) {
+            .Some(kind) => assert spec.layer_kinds[i] == kind,
+            .None => assert false,
+        }
+        if (i + 1) % 4 == 0 {
+            assert spec.layer_kinds[i] is .FullAttention
+        } else {
+            assert spec.layer_kinds[i] is .Recurrent
+        }
+    }
+    assert spec.ple_layers.len() == 1
+    assert spec.ple_layers[0] == 1
+    assert spec.vocab is .None
+    assert spec.hyper_connections
+    assert spec.gdn
+    assert spec.indexer
+    assert spec.ple
+    assert spec.hc_count == cfg2.hc_count
+    assert spec.hc_count == 4
+    assert spec.hc_low_rank == cfg2.hc_low_rank
+    assert spec.hc_low_rank == 256
+    assert spec.hc_dim == cfg2.hc_dim
+    assert spec.hc_dim == 8192
+    assert spec.sliding_window == 0
+    assert spec.logit_scale is .None
+    assert spec.logit_softcap is .None
+}
