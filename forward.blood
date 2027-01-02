@@ -26,7 +26,6 @@ priv const LIVE_FREE_BYTES: u64 = 303824896
 priv const LAYER3_RESIDENT_BYTES: u64 = 39349248
 priv const LAYER3_STAGE_BYTES: u64 = 16318464
 priv const LAYER3_DEVICE_BYTES: u64 = 55667712
-priv const ATTN_SCALE: f32 = 0.0625
 priv const IDX_WEIGHT: f32 = 0.08838834764831843
 priv const ROPE_THETA_MEASURED: u32 = 1058714411
 priv const QSA_TOP_BLOCKS: u32 = 512
@@ -149,6 +148,10 @@ priv const BUF_W_IDX_Q: u32 = 130
 priv const BUF_W_IDX_K: u32 = 131
 priv const BUF_W_IDX_Q_NORM: u32 = 132
 priv const BUF_W_IDX_K_NORM: u32 = 133
+
+priv fn attn_scale(spec: ModelSpec) -> f32 {
+    1.0 / std.f32.sqrt(spec.key_length.to_f32())
+}
 
 @derive(Copy, Eq, Show)
 priv enum MatvecKind {
@@ -4147,7 +4150,7 @@ priv fn attn_matvec_step(op: AttnOp, kind: MatvecKind, src_w: u32, src_x: u32, d
     s
 }
 
-priv fn plan_attn_block(cfg: Qwen4ExpConfig, weights: Qwen4Weights, state: Qwen4State, layer: u32, tokens: u32) -> AttnPlan fails { ForwardError } {
+priv fn plan_attn_block(cfg: Qwen4ExpConfig, spec: ModelSpec, weights: Qwen4Weights, state: Qwen4State, layer: u32, tokens: u32) -> AttnPlan fails { ForwardError } {
     require_attn_layer(cfg, layer, tokens)?
     require_attn_scope(state, 0, tokens)?
     if layer.to_u64() >= weights.layers.len() {
@@ -4440,7 +4443,7 @@ priv fn plan_attn_block(cfg: Qwen4ExpConfig, weights: Qwen4Weights, state: Qwen4
         sa.n_head_kv = n_kv_head
         sa.head_dim = head_dim
         sa.n = head_dim
-        sa.scale = ATTN_SCALE
+        sa.scale = attn_scale(spec)
         steps = push_attn_step(move steps, sa)
     } else {
         let da = empty_attn_step()
@@ -4455,7 +4458,7 @@ priv fn plan_attn_block(cfg: Qwen4ExpConfig, weights: Qwen4Weights, state: Qwen4
         da.head_dim = head_dim
         da.n = head_dim
         da.pos0 = pos0
-        da.scale = ATTN_SCALE
+        da.scale = attn_scale(spec)
         steps = push_attn_step(move steps, da)
     }
     let og = empty_attn_step()
@@ -4644,7 +4647,8 @@ priv fn plan_layer3(cfg: Qwen4ExpConfig, weights: Qwen4Weights, state: Qwen4Stat
     let layer: u32 = 3
     require_attn_layer(cfg, layer, tokens)?
     require_attn_scope(state, 0, tokens)?
-    let attn = plan_attn_block(cfg, weights, state, layer, tokens)?
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: cfg.clone() }) catch { e => fail .Weights { source: WeightsError.Config { source: e } } }
+    let attn = plan_attn_block(cfg, spec, weights, state, layer, tokens)?
     if !validate_attn_plan(attn) {
         fail .BadLaunchArg { step: 0 }
     }
@@ -5429,10 +5433,10 @@ priv fn run_qsa_indexer(session: Session, k: LayerKernels, ak: AttnKernels, cfg:
     }
 }
 
-priv fn run_attn_block(session: Session, k: LayerKernels, ak: AttnKernels, cfg: Qwen4ExpConfig, weights: Qwen4Weights, mut state: Qwen4State, layer: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_attn_block(session: Session, k: LayerKernels, ak: AttnKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, weights: Qwen4Weights, mut state: Qwen4State, layer: u32, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
     require_attn_layer(cfg, layer, tokens)?
     require_attn_scope(state, 0, tokens)?
-    let plan = plan_attn_block(cfg, weights, state, layer, tokens)?
+    let plan = plan_attn_block(cfg, spec, weights, state, layer, tokens)?
     if !validate_attn_plan(plan) {
         fail .BadLaunchArg { step: 0 }
     }
@@ -5504,11 +5508,11 @@ priv fn run_attn_block(session: Session, k: LayerKernels, ak: AttnKernels, cfg: 
         if plan.n_sel == 0 {
             fail .BadLaunchArg { step: 0 }
         }
-        launch_qsa_attn_f32(session, ak.qsa_attn, scratch_ptr(state, .AttnQ), k_ptr, v_ptr, scratch_ptr(state, .QsaSel), scratch_ptr(state, .AttnOut), tokens, n_kv, plan.n_sel, n_head, n_kv_head, head_dim, ATTN_SCALE) catch {
+        launch_qsa_attn_f32(session, ak.qsa_attn, scratch_ptr(state, .AttnQ), k_ptr, v_ptr, scratch_ptr(state, .QsaSel), scratch_ptr(state, .AttnOut), tokens, n_kv, plan.n_sel, n_head, n_kv_head, head_dim, attn_scale(spec)) catch {
             e => fail map_cuda_fwd(e)
         }
     } else {
-        launch_gqa_attn_f32(session, ak.gqa_attn, scratch_ptr(state, .AttnQ), k_ptr, v_ptr, scratch_ptr(state, .AttnOut), tokens, n_kv, n_head, n_kv_head, head_dim, pos0, ATTN_SCALE) catch {
+        launch_gqa_attn_f32(session, ak.gqa_attn, scratch_ptr(state, .AttnQ), k_ptr, v_ptr, scratch_ptr(state, .AttnOut), tokens, n_kv, n_head, n_kv_head, head_dim, pos0, attn_scale(spec)) catch {
             e => fail map_cuda_fwd(e)
         }
     }
@@ -5689,7 +5693,7 @@ priv fn run_layer3(session: Session, k: LayerKernels, ak: AttnKernels, spec: Mod
     let attn_d = layer_weight(weights, 3, "hc_attn_down_inject.weight")?
     let attn_u = layer_weight(weights, 3, "hc_attn_up.weight")?
     run_hc_mix_tokens(session, k, spec, state, scratch_ptr(state, .HcRes), attn_n.dptr, attn_d.dptr, attn_u.dptr, tokens)?
-    run_attn_block(session, k, ak, cfg, weights, mut state, 3, tokens)?
+    run_attn_block(session, k, ak, spec, cfg, weights, mut state, 3, tokens)?
     run_hc_combine_tokens(session, k, spec, scratch_ptr(state, .HcRes), scratch_ptr(state, .BlockOut), scratch_ptr(state, .HcInjectW), scratch_ptr(state, .HcNext), tokens)?
     let ffn_n = layer_weight(weights, 3, "hc_ffn_norm.weight")?
     let ffn_d = layer_weight(weights, 3, "hc_ffn_down_inject.weight")?
@@ -6277,7 +6281,7 @@ priv fn run_attention_layer_keep_past(session: Session, k: LayerKernels, ak: Att
     let attn_d = layer_weight(weights, layer, "hc_attn_down_inject.weight")?
     let attn_u = layer_weight(weights, layer, "hc_attn_up.weight")?
     run_hc_mix_tokens(session, k, spec, state, scratch_ptr(state, .HcRes), attn_n.dptr, attn_d.dptr, attn_u.dptr, tokens)?
-    run_attn_block(session, k, ak, cfg, weights, mut state, layer, tokens)?
+    run_attn_block(session, k, ak, spec, cfg, weights, mut state, layer, tokens)?
     run_layer_ffn_keep_past(session, k, spec, cfg, mut weights, mut state, fd, layer, tokens)?
 }
 

@@ -358,7 +358,6 @@ priv fn max_matvec_cols(cfg: Qwen4ExpConfig) -> u64 fails { StateError } {
     cols = max_u64(cols, max_expert_ff(cfg).to_u64())
     cols = max_u64(cols, cfg.expert_shared_feed_forward_length.to_u64())
     cols = max_u64(cols, cfg.hc_dim.to_u64())
-    cols = max_u64(cols, 8192)
     round_up_q8_cols(cols)?
 }
 
