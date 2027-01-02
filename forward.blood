@@ -48,7 +48,6 @@ priv const FULL_EMBED_BYTES: u64 = 417177600
 priv const FULL_RESIDENT_BYTES: u64 = 2572988928
 priv const FULL_DEVICE_BYTES: u64 = 2589307392
 priv const FULL_LOAD_NEEDED: u64 = 2857742848
-priv const HEAD_DOWN_ROWS: u32 = 256
 priv const FULL_VOCAB: u32 = 248320
 
 priv const BUF_NONE: u32 = 0
@@ -5782,9 +5781,8 @@ priv fn global_weight(weights: Qwen4Weights, name: str) -> ResidentTensor fails 
     fail .MissingWeight { suffix: name.clone() }
 }
 
-priv fn plan_full_forward(cfg: Qwen4ExpConfig, weights: Qwen4Weights, state: Qwen4State, tokens: u32, logit_rows: u32) -> FullPlan fails { ForwardError } {
+priv fn plan_full_forward(cfg: Qwen4ExpConfig, spec: ModelSpec, weights: Qwen4Weights, state: Qwen4State, tokens: u32, logit_rows: u32) -> FullPlan fails { ForwardError } {
     require_full_scope(state, 0, tokens, logit_rows)?
-    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: cfg.clone() }) catch { e => fail .LayerOutOfRange }
     if cfg.block_count != spec.block_count || weights.layers.len() != spec.block_count.to_u64() {
         fail .LayerOutOfRange
     }
@@ -6236,8 +6234,8 @@ priv fn run_attention_layer_keep_past(session: Session, k: LayerKernels, ak: Att
     run_layer_ffn_keep_past(session, k, cfg, mut weights, mut state, fd, layer, tokens)?
 }
 
-priv fn embed_tokens_hc(session: Session, k: LayerKernels, weights: Qwen4Weights, state: Qwen4State, fd: std.os.Fd, tokens: [i32]) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
-    let n_embd = 2048
+priv fn embed_tokens_hc(session: Session, k: LayerKernels, spec: ModelSpec, weights: Qwen4Weights, state: Qwen4State, fd: std.os.Fd, tokens: [i32]) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    let n_embd = spec.embedding_length
     let tcount = tokens.len().to_u32()
     if tcount < 1 {
         fail .UnsupportedTokens { tokens: tcount }
@@ -6276,8 +6274,8 @@ priv fn embed_tokens_hc(session: Session, k: LayerKernels, weights: Qwen4Weights
             e => fail map_cuda_fwd(e)
         }
         let hc = scratch_ptr(state, .HcRes)
-        for s in 0..4 {
-            memcpy_dtod(session, hc + (t * 4 + s) * n_embd.to_u64() * FWD_F32_BYTES, embd, n_embd.to_u64() * FWD_F32_BYTES) catch {
+        for s in 0..spec.hc_count.to_u64() {
+            memcpy_dtod(session, hc + (t * spec.hc_count.to_u64() + s) * n_embd.to_u64() * FWD_F32_BYTES, embd, n_embd.to_u64() * FWD_F32_BYTES) catch {
                 e => fail map_cuda_fwd(e)
             }
         }
@@ -6289,7 +6287,7 @@ priv fn embed_tokens_hc(session: Session, k: LayerKernels, weights: Qwen4Weights
     }
 }
 
-priv fn run_head_mix(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, weights: Qwen4Weights, state: Qwen4State, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_head_mix(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, weights: Qwen4Weights, state: Qwen4State, tokens: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
     if tokens < 1 {
         fail .UnsupportedTokens { tokens: tokens }
     }
@@ -6302,36 +6300,36 @@ priv fn run_head_mix(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, wei
     if norm.dptr == 0 || down.dptr == 0 || up.dptr == 0 {
         fail .MissingWeight { suffix: "output_hc_norm.weight" }
     }
-    launch_rms_norm_bcast_f32(session, k.rms_norm_bcast, scratch_ptr(state, .HcRes), norm.dptr, scratch_ptr(state, .HcNorm), tokens * 4, 2048, 4, cfg.rms_epsilon) catch {
+    launch_rms_norm_bcast_f32(session, k.rms_norm_bcast, scratch_ptr(state, .HcRes), norm.dptr, scratch_ptr(state, .HcNorm), tokens * spec.hc_count, spec.embedding_length, spec.hc_count, cfg.rms_epsilon) catch {
         e => fail map_cuda_fwd(e)
     }
     for t in 0..tokens.to_u64() {
-        launch_bf16_f32_matvec(session, k.bf16_matvec, down.dptr, scratch_ptr(state, .HcNorm) + t * 8192 * FWD_F32_BYTES, scratch_ptr(state, .HcLoAct) + t * 256 * FWD_F32_BYTES, HEAD_DOWN_ROWS, 8192) catch {
+        launch_bf16_f32_matvec(session, k.bf16_matvec, down.dptr, scratch_ptr(state, .HcNorm) + t * spec.residual_width.to_u64() * FWD_F32_BYTES, scratch_ptr(state, .HcLoAct) + t * spec.hc_low_rank.to_u64() * FWD_F32_BYTES, spec.hc_low_rank, spec.residual_width) catch {
             e => fail map_cuda_fwd(e)
         }
     }
-    launch_scale_f32(session, k.scale, scratch_ptr(state, .HcLoAct), scratch_ptr(state, .HcLoAct), tokens * 256, HC_INV) catch {
+    launch_scale_f32(session, k.scale, scratch_ptr(state, .HcLoAct), scratch_ptr(state, .HcLoAct), tokens * spec.hc_low_rank, 1.0 / spec.hc_count.to_f32()) catch {
         e => fail map_cuda_fwd(e)
     }
-    launch_silu_f32(session, k.silu, scratch_ptr(state, .HcLoAct), scratch_ptr(state, .HcLoAct), tokens * 256) catch {
+    launch_silu_f32(session, k.silu, scratch_ptr(state, .HcLoAct), scratch_ptr(state, .HcLoAct), tokens * spec.hc_low_rank) catch {
         e => fail map_cuda_fwd(e)
     }
     for t in 0..tokens.to_u64() {
-        launch_bf16_f32_matvec(session, k.bf16_matvec, up.dptr, scratch_ptr(state, .HcLoAct) + t * 256 * FWD_F32_BYTES, scratch_ptr(state, .HcGate) + t * 8192 * FWD_F32_BYTES, 8192, 256) catch {
+        launch_bf16_f32_matvec(session, k.bf16_matvec, up.dptr, scratch_ptr(state, .HcLoAct) + t * spec.hc_low_rank.to_u64() * FWD_F32_BYTES, scratch_ptr(state, .HcGate) + t * spec.residual_width.to_u64() * FWD_F32_BYTES, spec.residual_width, spec.hc_low_rank) catch {
             e => fail map_cuda_fwd(e)
         }
     }
-    launch_sigmoid_f32(session, k.sigmoid, scratch_ptr(state, .HcGate), scratch_ptr(state, .HcGate), tokens * 8192) catch {
+    launch_sigmoid_f32(session, k.sigmoid, scratch_ptr(state, .HcGate), scratch_ptr(state, .HcGate), tokens * spec.residual_width) catch {
         e => fail map_cuda_fwd(e)
     }
     for t in 0..tokens.to_u64() {
-        launch_hc_mix_f32(session, k.hc_mix, scratch_ptr(state, .HcNorm) + t * 8192 * FWD_F32_BYTES, scratch_ptr(state, .HcGate) + t * 8192 * FWD_F32_BYTES, scratch_ptr(state, .HcMixed) + t * 2048 * FWD_F32_BYTES, 2048, 2048) catch {
+        launch_hc_mix_f32(session, k.hc_mix, scratch_ptr(state, .HcNorm) + t * spec.residual_width.to_u64() * FWD_F32_BYTES, scratch_ptr(state, .HcGate) + t * spec.residual_width.to_u64() * FWD_F32_BYTES, scratch_ptr(state, .HcMixed) + t * spec.embedding_length.to_u64() * FWD_F32_BYTES, spec.embedding_length, spec.embedding_length) catch {
             e => fail map_cuda_fwd(e)
         }
     }
 }
 
-priv fn run_logits(session: Session, k: LayerKernels, weights: Qwen4Weights, state: Qwen4State, tokens: u32, logit_rows: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_logits(session: Session, k: LayerKernels, spec: ModelSpec, weights: Qwen4Weights, state: Qwen4State, tokens: u32, logit_rows: u32) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
     if logit_rows < 1 || logit_rows > tokens || logit_rows > state.plan.params.n_logit_rows {
         fail .LogitRowsOutOfRange { rows: logit_rows, tokens: tokens }
     }
@@ -6342,7 +6340,7 @@ priv fn run_logits(session: Session, k: LayerKernels, weights: Qwen4Weights, sta
     let kind = weight_kind(weights.output, "output.weight")?
     for r in 0..logit_rows.to_u64() {
         let src = tokens - logit_rows + r.to_u32()
-        launch_matvec_kind(session, k, state, kind, weights.output.dptr, scratch_ptr(state, .HcMixed) + src.to_u64() * 2048 * FWD_F32_BYTES, scratch_ptr(state, .Logits) + r * vocab.to_u64() * FWD_F32_BYTES, vocab, 2048)?
+        launch_matvec_kind(session, k, state, kind, weights.output.dptr, scratch_ptr(state, .HcMixed) + src.to_u64() * spec.embedding_length.to_u64() * FWD_F32_BYTES, scratch_ptr(state, .Logits) + r * vocab.to_u64() * FWD_F32_BYTES, vocab, spec.embedding_length)?
     }
 }
 
@@ -6350,14 +6348,14 @@ priv fn run_forward(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnK
     let tcount = tokens.len().to_u32()
     require_full_scope(state, seq, tcount, logit_rows)?
     require_token_ids(tokens, weights.token_embd.meta.dims[1].to_u32())?
-    let plan = plan_full_forward(cfg, weights, state, tcount, logit_rows)?
-    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: cfg.clone() }) catch { e => fail .LayerOutOfRange }
+    let spec = ModelConfig.model_spec(ModelConfig.Qwen4Exp { config: cfg.clone() }) catch { e => fail .Weights { source: WeightsError.Config { source: e } } }
+    let plan = plan_full_forward(cfg, spec, weights, state, tcount, logit_rows)?
     if !validate_full_plan(plan, spec) {
         fail .BadLaunchArg { step: 0 }
     }
     let pos0 = state.n_past[0]
     let next_hist = ple_history_next(state, seq, tokens)?
-    embed_tokens_hc(session, k, weights, state, fd, tokens)?
+    embed_tokens_hc(session, k, spec, weights, state, fd, tokens)?
     for layer in 0..cfg.block_count.to_u64() {
         let li = layer.to_u32()
         if cfg.is_ple_layer(li) {
@@ -6373,8 +6371,8 @@ priv fn run_forward(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnK
             }
         }
     }
-    run_head_mix(session, k, cfg, weights, state, tcount)?
-    run_logits(session, k, weights, state, tcount, logit_rows)?
+    run_head_mix(session, k, spec, cfg, weights, state, tcount)?
+    run_logits(session, k, spec, weights, state, tcount, logit_rows)?
     let vocab = weights.output.meta.dims[1].to_u32()
     let raw = memcpy_dtoh(session, logit_rows.to_u64() * vocab.to_u64() * FWD_F32_BYTES, scratch_ptr(state, .Logits)) catch {
         e => fail map_cuda_fwd(e)
