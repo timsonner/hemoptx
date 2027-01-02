@@ -1603,32 +1603,3 @@ priv fn resolve_layer_experts(session: Session, mut weights: Qwen4Weights, fd: s
     }
     out
 }
-
-priv fn begin_resolve_layer_experts(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, expert_ids: [u32]) -> Vec<ResolvedExpertPtrs> needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
-    check_stage_request(weights, layer, expert_ids)?
-    let out: Vec<ResolvedExpertPtrs> = []
-    if cache_enabled(weights.cache) && weights.cache.index.capacity >= expert_ids.len().to_u32() && weights.cache.dptr != 0 {
-        let layer_w = weights.layers[layer.to_u64()].clone()
-        let any_async = false
-        for s in 0..expert_ids.len() {
-            let id = expert_ids[s]
-            let accessed = cache_access(mut weights.cache.index, layer, id)
-            let slot = accessed.slot
-            if !accessed.hit {
-                if fill_cache_expert_from_disk(session, mut weights, fd, layer_w, id, slot)? {
-                    any_async = true
-                }
-            }
-            out.push(ResolvedExpertPtrs {
-                gate_dptr: checked_add(weights.cache.dptr, cache_part_offset(weights.cache, slot, 0)?, "cache")?,
-                up_dptr: checked_add(weights.cache.dptr, cache_part_offset(weights.cache, slot, 1)?, "cache")?,
-                down_dptr: checked_add(weights.cache.dptr, cache_part_offset(weights.cache, slot, 2)?, "cache")?,
-            })
-        }
-        if any_async {
-            fence_async_expert_copies(session)?
-        }
-        return out
-    }
-    resolve_layer_experts(session, mut weights, fd, layer, expert_ids)?
-}

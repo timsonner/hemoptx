@@ -5543,7 +5543,7 @@ priv fn run_moe_ffn_any(session: Session, k: LayerKernels, cfg: Qwen4ExpConfig, 
         let hc_t = scratch_ptr(state, .HcMixed) + t * 2048 * FWD_F32_BYTES
         let hc_ready = maybe_quantize_moe_hc(session, k, state, hc_t, 2048)?
         if batched_ok && hc_ready {
-            let ptrs = begin_resolve_layer_experts(session, mut weights, fd, layer, ids) catch {
+            let ptrs = resolve_layer_experts(session, mut weights, fd, layer, ids) catch {
                 e => fail map_weights_fwd(e)
             }
             if moe_ptrs_ready(ptrs) {
