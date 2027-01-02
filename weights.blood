@@ -70,14 +70,6 @@ priv struct ResolvedExpertPtrs {
     down_dptr: u64
 }
 
-priv struct ExpertResolvePlan {
-    ptrs: Vec<ResolvedExpertPtrs>
-    cache_slots: Vec<u32>
-    miss_ids: Vec<u32>
-    hit_mask: u32
-    miss_mask: u32
-}
-
 priv struct ExpertCache {
     dptr: u64
     bytes: u64
@@ -1606,59 +1598,31 @@ priv fn resolve_layer_experts(session: Session, mut weights: Qwen4Weights, fd: s
     out
 }
 
-priv fn begin_resolve_layer_experts(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, expert_ids: [u32]) -> ExpertResolvePlan needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+priv fn begin_resolve_layer_experts(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, expert_ids: [u32]) -> Vec<ResolvedExpertPtrs> needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
     check_stage_request(weights, layer, expert_ids)?
-    let ptrs: Vec<ResolvedExpertPtrs> = []
-    let cache_slots: Vec<u32> = []
-    let miss_ids: Vec<u32> = []
-    let hit_mask: u32 = 0
-    let miss_mask: u32 = 0
-    let one: u32 = 1
+    let out: Vec<ResolvedExpertPtrs> = []
     if cache_enabled(weights.cache) && weights.cache.index.capacity >= expert_ids.len().to_u32() && weights.cache.dptr != 0 {
+        let layer_w = weights.layers[layer.to_u64()].clone()
+        let any_async = false
         for s in 0..expert_ids.len() {
             let id = expert_ids[s]
             let accessed = cache_access(mut weights.cache.index, layer, id)
             let slot = accessed.slot
-            let bit = one << s.to_u32()
-            if accessed.hit {
-                hit_mask = hit_mask | bit
-            } else {
-                miss_mask = miss_mask | bit
+            if !accessed.hit {
+                if fill_cache_expert_from_disk(session, mut weights, fd, layer_w, id, slot)? {
+                    any_async = true
+                }
             }
-            cache_slots.push(slot)
-            miss_ids.push(id)
-            ptrs.push(ResolvedExpertPtrs {
+            out.push(ResolvedExpertPtrs {
                 gate_dptr: checked_add(weights.cache.dptr, cache_part_offset(weights.cache, slot, 0)?, "cache")?,
                 up_dptr: checked_add(weights.cache.dptr, cache_part_offset(weights.cache, slot, 1)?, "cache")?,
                 down_dptr: checked_add(weights.cache.dptr, cache_part_offset(weights.cache, slot, 2)?, "cache")?,
             })
         }
-        return ExpertResolvePlan { ptrs, cache_slots, miss_ids, hit_mask, miss_mask }
-    }
-    let resolved = resolve_layer_experts(session, mut weights, fd, layer, expert_ids)?
-    for s in 0..resolved.len() {
-        let bit = one << s.to_u32()
-        hit_mask = hit_mask | bit
-    }
-    ExpertResolvePlan { ptrs: resolved, cache_slots, miss_ids, hit_mask, miss_mask: 0 }
-}
-
-priv fn finish_resolve_layer_experts(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, plan: ExpertResolvePlan) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
-    if plan.miss_mask == 0 {
-        return
-    }
-    let layer_w = weights.layers[layer.to_u64()].clone()
-    let any_async = false
-    let one: u32 = 1
-    for s in 0..plan.miss_ids.len() {
-        let bit = one << s.to_u32()
-        if (plan.miss_mask & bit) != 0 {
-            if fill_cache_expert_from_disk(session, mut weights, fd, layer_w, plan.miss_ids[s], plan.cache_slots[s])? {
-                any_async = true
-            }
+        if any_async {
+            fence_async_expert_copies(session)?
         }
+        return out
     }
-    if any_async {
-        fence_async_expert_copies(session)?
-    }
+    resolve_layer_experts(session, mut weights, fd, layer, expert_ids)
 }
