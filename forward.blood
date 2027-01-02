@@ -2231,9 +2231,11 @@ priv fn run_moe_ffn(session: Session, k: LayerKernels, spec: ModelSpec, cfg: Qwe
     launch_topk_norm_f32(session, k.topk_norm, scratch_ptr(state, .MoeProbs), scratch_ptr(state, .MoeIds), scratch_ptr(state, .MoeW), tokens, n_expert, n_used, TOPK_NORM_FLOOR, 1.0) catch {
         e => fail map_cuda_fwd(e)
     }
+    let t_router = profile_now(weights)
     let raw = memcpy_dtoh(session, id_bytes, scratch_ptr(state, .MoeIds)) catch {
         e => fail map_cuda_fwd(e)
     }
+    profile_add_router_readback(mut weights, t_router)
     let ids = decode_expert_ids(raw, spec.expert_count, n_used)?
     let ptrs = resolve_layer_experts(session, mut weights, fd, layer, ids) catch {
         e => fail map_weights_fwd(e)
@@ -3489,7 +3491,7 @@ priv fn read_ple_scratch(session: Session, state: Qwen4State, id: ScratchId, ele
     }
 }
 
-priv fn run_ple_block(session: Session, pk: PleKernels, cfg: Qwen4ExpConfig, weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, layer: u32, tokens: [i32]) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+priv fn run_ple_block(session: Session, pk: PleKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, layer: u32, tokens: [i32]) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
     let tcount = tokens.len().to_u32()
     require_ple_layer(cfg, layer, tcount)?
     require_layer1_scope(state, seq, tcount)?
@@ -3500,7 +3502,9 @@ priv fn run_ple_block(session: Session, pk: PleKernels, cfg: Qwen4ExpConfig, wei
     if !validate_ple_plan(plan) {
         fail .BadLaunchArg { step: 0 }
     }
+    let t_ple = profile_now(weights)
     let emb = ple_lookup_host(fd, weights.header, cfg, state, seq, tokens)?
+    profile_add_ple_gather(mut weights, t_ple)
     let ple_embd = cfg.ple.n_heads * cfg.ple.head_dim
     if emb.len() != tcount.to_u64() * ple_embd.to_u64() {
         fail .BadLaunchArg { step: 0 }
@@ -3768,9 +3772,11 @@ priv fn run_layer1_moe(session: Session, k: LayerKernels, spec: ModelSpec, cfg: 
     }
     let down_kind = expert_kind(weights.layers[layer.to_u64()].down_exps, "ffn_down_exps.weight")?
     for t in 0..tokens.to_u64() {
+        let t_router = profile_now(weights)
         let raw = memcpy_dtoh(session, id_bytes, scratch_ptr(state, .MoeIds) + t * id_bytes) catch {
             e => fail map_cuda_fwd(e)
         }
+        profile_add_router_readback(mut weights, t_router)
         let ids = decode_expert_ids(raw, spec.expert_count, n_used)?
         let ptrs = resolve_layer_experts(session, mut weights, fd, layer, ids) catch {
             e => fail map_weights_fwd(e)
@@ -5585,9 +5591,11 @@ priv fn run_moe_ffn_any(session: Session, k: LayerKernels, spec: ModelSpec, cfg:
     let up_kind = expert_kind(weights.layers[layer.to_u64()].up_exps, "ffn_up_exps.weight")?
     let batched_ok = tokens == 1 && moe_experts_batched_ready(state, n_embd, n_ff, n_used, gate_kind, up_kind, down_kind)
     for t in 0..tokens.to_u64() {
+        let t_router = profile_now(weights)
         let raw = memcpy_dtoh(session, id_bytes, scratch_ptr(state, .MoeIds) + t * id_bytes) catch {
             e => fail map_cuda_fwd(e)
         }
+        profile_add_router_readback(mut weights, t_router)
         let ids = decode_expert_ids(raw, spec.expert_count, n_used)?
         let hc_t = scratch_ptr(state, .HcMixed) + t * slot_bytes
         let hc_ready = maybe_quantize_moe_hc(session, k, state, hc_t, n_embd)?
@@ -6270,7 +6278,7 @@ priv fn run_recurrent_layer_keep_past(session: Session, k: LayerKernels, spec: M
 priv fn run_ple_layer_keep_past(session: Session, k: LayerKernels, pk: PleKernels, spec: ModelSpec, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, layer: u32, tokens: [i32]) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
     let tcount = tokens.len().to_u32()
     require_ple_layer(cfg, layer, tcount)?
-    run_ple_block(session, pk, cfg, weights, mut state, fd, seq, layer, tokens)?
+    run_ple_block(session, pk, cfg, mut weights, mut state, fd, seq, layer, tokens)?
     run_recurrent_layer_keep_past(session, k, spec, cfg, mut weights, mut state, fd, layer, tcount)?
 }
 
@@ -6396,6 +6404,14 @@ priv fn run_logits(session: Session, k: LayerKernels, spec: ModelSpec, weights: 
 }
 
 priv fn run_forward(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, tokens: [i32], logit_rows: u32, top_k: u32) -> ForwardResult needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
+    let t0 = profile_now(weights)
+    let decode_step = tokens.len().to_u32() == 1
+    let result = run_forward_inner(session, k, pk, ak, cfg, mut weights, mut state, fd, seq, tokens, logit_rows, top_k)?
+    profile_add_forward(mut weights, t0, decode_step)
+    result
+}
+
+priv fn run_forward_inner(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnKernels, cfg: Qwen4ExpConfig, mut weights: Qwen4Weights, mut state: Qwen4State, fd: std.os.Fd, seq: u32, tokens: [i32], logit_rows: u32, top_k: u32) -> ForwardResult needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { ForwardError } {
     let tcount = tokens.len().to_u32()
     require_full_scope(state, seq, tcount, logit_rows)?
     require_token_ids(tokens, weights.token_embd.meta.dims[1].to_u32())?
@@ -6425,9 +6441,11 @@ priv fn run_forward(session: Session, k: LayerKernels, pk: PleKernels, ak: AttnK
     run_head_mix(session, k, spec, weights, state, tcount)?
     run_logits(session, k, spec, weights, state, tcount, logit_rows)?
     let vocab = weights.output.meta.dims[1].to_u32()
+    let t_logits = profile_now(weights)
     let raw = memcpy_dtoh(session, logit_rows.to_u64() * vocab.to_u64() * FWD_F32_BYTES, scratch_ptr(state, .Logits)) catch {
         e => fail map_cuda_fwd(e)
     }
+    profile_add_logits_readback(mut weights, t_logits)
     let logits = decode_f32_le(raw) catch {
         CpuError.BadLength => fail .Io
     }

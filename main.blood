@@ -1707,7 +1707,7 @@ priv fn stream_decode_text(session: Session, k: LayerKernels, pk: PleKernels, ak
     })?
 }
 
-priv fn cmd_generate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+priv fn cmd_generate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.mem.Arena, Dyn, std.Unsafe, Driver } {
     let cli = try {
         parse_generate_cli(args)?
     } catch {
@@ -1946,6 +1946,7 @@ priv fn cmd_generate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.m
     }
     defer std.sys.Fs.close_quiet(move fd)
     let decode_cfg = decode_config_of(cli.max_new, cli.max_ctx, sample_params, cli.seed, stop_token_ids_of(index), copy_stop_strings(cli.stop))
+    profile_reset_request(mut weights)
     let result = try {
         stream_decode_text(session, k, pk, ak, cfg, mut weights, mut state, fd, index, prompt_ids, decode_cfg)?
     } catch {
@@ -1956,6 +1957,9 @@ priv fn cmd_generate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.m
             let _ = say_decode_error(e)
             return 1
         }
+    }
+    if weights.profile.enabled {
+        let _ = say_err(profile_summary(weights))
     }
     let print_ok = say("\n") == 0
     say_err("tokens ${result.generated_tokens} stop ${finish_reason_name(result.finish_reason)}\n")
@@ -1969,7 +1973,7 @@ priv fn cmd_generate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.m
     }
 }
 
-priv fn cmd_chat(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.mem.Arena, Dyn, std.Unsafe, Driver } {
+priv fn cmd_chat(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.mem.Arena, Dyn, std.Unsafe, Driver } {
     let cli = try {
         parse_chat_cli(args)?
     } catch {
@@ -2195,6 +2199,7 @@ priv fn cmd_chat(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.mem.A
                     break
                 }
                 let decode_cfg = decode_config_of(cli.max_new, cli.max_ctx, sample_params, cli.seed, stop_token_ids_of(index), copy_stop_strings(cli.stop))
+                profile_reset_request(mut weights)
                 let result = try {
                     stream_decode_text(session, k, pk, ak, cfg, mut weights, mut state, fd, index, prompt_ids, decode_cfg)?
                 } catch {
@@ -2214,6 +2219,9 @@ priv fn cmd_chat(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.mem.A
                 }
                 if !running {
                     break
+                }
+                if weights.profile.enabled {
+                    let _ = say_err(profile_summary(weights))
                 }
                 if say("\n") != 0 {
                     exit_code = 1

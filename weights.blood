@@ -57,6 +57,25 @@ priv struct ExpertCacheIndex {
     evictions: u64
 }
 
+priv struct DecodeProfile {
+    enabled: bool
+    checked: bool
+    forward_calls: u64
+    decode_steps: u64
+    forward_ns: u64
+    decode_forward_ns: u64
+    router_readback_ns: u64
+    resolve_ns: u64
+    miss_fill_ns: u64
+    fence_ns: u64
+    logits_readback_ns: u64
+    ple_gather_ns: u64
+    sampling_ns: u64
+    hits_base: u64
+    misses_base: u64
+    evictions_base: u64
+}
+
 @derive(Copy)
 priv struct ExpertCacheAccess {
     slot: u32
@@ -98,6 +117,7 @@ priv struct Qwen4Weights {
     device_bytes: u64
     expert_count: u32
     expert_used_count: Vec<u32>
+    profile: DecodeProfile
 }
 
 @derive(Eq, Show)
@@ -908,6 +928,7 @@ priv fn plan_qwen4_weights(header: ModelHeader, cfg: Qwen4ExpConfig) -> Qwen4Wei
         device_bytes: device_bytes,
         expert_count: cfg.expert_count,
         expert_used_count: move used,
+        profile: empty_decode_profile(),
     }
 }
 
@@ -1206,6 +1227,244 @@ priv fn cache_access(mut index: ExpertCacheIndex, layer: u32, expert_id: u32) ->
 
 priv fn cache_enabled(cache: ExpertCache) -> bool {
     cache.capacity > 0 && cache.dptr != 0
+}
+
+priv fn expert_cache_hits(weights: Qwen4Weights) -> u64 {
+    weights.cache.index.hits
+}
+
+priv fn expert_cache_misses(weights: Qwen4Weights) -> u64 {
+    weights.cache.index.misses
+}
+
+priv fn expert_cache_evictions(weights: Qwen4Weights) -> u64 {
+    weights.cache.index.evictions
+}
+
+priv fn expert_cache_capacity(weights: Qwen4Weights) -> u32 {
+    weights.cache.index.capacity
+}
+
+priv fn expert_cache_filled(weights: Qwen4Weights) -> u32 {
+    weights.cache.index.filled
+}
+
+priv fn empty_decode_profile() -> DecodeProfile {
+    DecodeProfile {
+        enabled: false,
+        checked: false,
+        forward_calls: 0,
+        decode_steps: 0,
+        forward_ns: 0,
+        decode_forward_ns: 0,
+        router_readback_ns: 0,
+        resolve_ns: 0,
+        miss_fill_ns: 0,
+        fence_ns: 0,
+        logits_readback_ns: 0,
+        ple_gather_ns: 0,
+        sampling_ns: 0,
+        hits_base: 0,
+        misses_base: 0,
+        evictions_base: 0,
+    }
+}
+
+priv fn profile_env_enabled() -> bool needs { std.sys.Env } {
+    let value = std.os.env("HEMOPTX_PROFILE") catch { std.NotFound => return false }
+    value == "1"
+}
+
+priv fn profile_enabled(mut weights: Qwen4Weights) -> bool needs { std.sys.Env } {
+    if !weights.profile.checked {
+        weights.profile.checked = true
+        weights.profile.enabled = profile_env_enabled()
+    }
+    weights.profile.enabled
+}
+
+priv fn profile_now(weights: Qwen4Weights) -> u64 {
+    if weights.profile.enabled {
+        std.perf.now_ns()
+    } else {
+        0
+    }
+}
+
+priv fn profile_add_forward(mut weights: Qwen4Weights, t0: u64, decode_step: bool) {
+    if !weights.profile.enabled || t0 == 0 {
+        return
+    }
+    let dt = std.perf.now_ns() - t0
+    weights.profile.forward_calls = weights.profile.forward_calls + 1
+    weights.profile.forward_ns = weights.profile.forward_ns + dt
+    if decode_step {
+        weights.profile.decode_steps = weights.profile.decode_steps + 1
+        weights.profile.decode_forward_ns = weights.profile.decode_forward_ns + dt
+    }
+}
+
+priv fn profile_add_router_readback(mut weights: Qwen4Weights, t0: u64) {
+    if !weights.profile.enabled || t0 == 0 {
+        return
+    }
+    weights.profile.router_readback_ns = weights.profile.router_readback_ns + (std.perf.now_ns() - t0)
+}
+
+priv fn profile_add_resolve(mut weights: Qwen4Weights, t0: u64) {
+    if !weights.profile.enabled || t0 == 0 {
+        return
+    }
+    weights.profile.resolve_ns = weights.profile.resolve_ns + (std.perf.now_ns() - t0)
+}
+
+priv fn profile_add_miss_fill(mut weights: Qwen4Weights, t0: u64) {
+    if !weights.profile.enabled || t0 == 0 {
+        return
+    }
+    weights.profile.miss_fill_ns = weights.profile.miss_fill_ns + (std.perf.now_ns() - t0)
+}
+
+priv fn profile_add_fence(mut weights: Qwen4Weights, t0: u64) {
+    if !weights.profile.enabled || t0 == 0 {
+        return
+    }
+    weights.profile.fence_ns = weights.profile.fence_ns + (std.perf.now_ns() - t0)
+}
+
+priv fn profile_add_logits_readback(mut weights: Qwen4Weights, t0: u64) {
+    if !weights.profile.enabled || t0 == 0 {
+        return
+    }
+    weights.profile.logits_readback_ns = weights.profile.logits_readback_ns + (std.perf.now_ns() - t0)
+}
+
+priv fn profile_add_ple_gather(mut weights: Qwen4Weights, t0: u64) {
+    if !weights.profile.enabled || t0 == 0 {
+        return
+    }
+    weights.profile.ple_gather_ns = weights.profile.ple_gather_ns + (std.perf.now_ns() - t0)
+}
+
+priv fn profile_add_sampling(mut weights: Qwen4Weights, t0: u64) {
+    if !weights.profile.enabled || t0 == 0 {
+        return
+    }
+    weights.profile.sampling_ns = weights.profile.sampling_ns + (std.perf.now_ns() - t0)
+}
+
+priv fn profile_reset_request(mut weights: Qwen4Weights) needs { std.sys.Env } {
+    if !profile_enabled(mut weights) {
+        return
+    }
+    weights.profile.forward_calls = 0
+    weights.profile.decode_steps = 0
+    weights.profile.forward_ns = 0
+    weights.profile.decode_forward_ns = 0
+    weights.profile.router_readback_ns = 0
+    weights.profile.resolve_ns = 0
+    weights.profile.miss_fill_ns = 0
+    weights.profile.fence_ns = 0
+    weights.profile.logits_readback_ns = 0
+    weights.profile.ple_gather_ns = 0
+    weights.profile.sampling_ns = 0
+    weights.profile.hits_base = weights.cache.index.hits
+    weights.profile.misses_base = weights.cache.index.misses
+    weights.profile.evictions_base = weights.cache.index.evictions
+}
+
+priv fn profile_fmt_ms(ns: u64) -> str {
+    let s = std.text.with_capacity(0)
+    std.text.push_u64(mut s, ns / 1000000)
+    s.push(".")
+    let frac = std.text.with_capacity(0)
+    std.text.push_u64(mut frac, (ns / 1000) % 1000)
+    while frac.len() < 3 {
+        let tmp = frac.clone()
+        frac = std.text.with_capacity(0)
+        frac.push("0")
+        frac.push(tmp)
+    }
+    s.push(frac)
+    s
+}
+
+priv fn profile_fmt_hit_rate(hits: u64, misses: u64) -> str {
+    let total = hits + misses
+    if total == 0 {
+        return "0.0%"
+    }
+    let tenths = hits * 1000 / total
+    let s = std.text.with_capacity(0)
+    std.text.push_u64(mut s, tenths / 10)
+    s.push(".")
+    std.text.push_u64(mut s, tenths % 10)
+    s.push("%")
+    s
+}
+
+priv fn profile_fmt_per_step(misses: u64, steps: u64) -> str {
+    if steps == 0 {
+        return "0.00"
+    }
+    let scaled = misses * 100 / steps
+    let s = std.text.with_capacity(0)
+    std.text.push_u64(mut s, scaled / 100)
+    s.push(".")
+    let frac = std.text.with_capacity(0)
+    std.text.push_u64(mut frac, scaled % 100)
+    while frac.len() < 2 {
+        let tmp = frac.clone()
+        frac = std.text.with_capacity(0)
+        frac.push("0")
+        frac.push(tmp)
+    }
+    s.push(frac)
+    s
+}
+
+priv fn profile_summary(weights: Qwen4Weights) -> str {
+    let hits_delta = weights.cache.index.hits - weights.profile.hits_base
+    let misses_delta = weights.cache.index.misses - weights.profile.misses_base
+    let evictions_delta = weights.cache.index.evictions - weights.profile.evictions_base
+    let s = std.text.with_capacity(0)
+    s.push("hemoptx-profile forward_calls=")
+    std.text.push_u64(mut s, weights.profile.forward_calls)
+    s.push(" decode_steps=")
+    std.text.push_u64(mut s, weights.profile.decode_steps)
+    s.push(" forward_ms=")
+    s.push(profile_fmt_ms(weights.profile.forward_ns))
+    s.push(" decode_forward_ms=")
+    s.push(profile_fmt_ms(weights.profile.decode_forward_ns))
+    s.push(" router_readback_ms=")
+    s.push(profile_fmt_ms(weights.profile.router_readback_ns))
+    s.push(" resolve_ms=")
+    s.push(profile_fmt_ms(weights.profile.resolve_ns))
+    s.push(" miss_fill_ms=")
+    s.push(profile_fmt_ms(weights.profile.miss_fill_ns))
+    s.push(" fence_ms=")
+    s.push(profile_fmt_ms(weights.profile.fence_ns))
+    s.push(" logits_readback_ms=")
+    s.push(profile_fmt_ms(weights.profile.logits_readback_ns))
+    s.push(" ple_gather_ms=")
+    s.push(profile_fmt_ms(weights.profile.ple_gather_ns))
+    s.push(" sampling_ms=")
+    s.push(profile_fmt_ms(weights.profile.sampling_ns))
+    s.push(" cache_hits=")
+    std.text.push_u64(mut s, hits_delta)
+    s.push(" cache_misses=")
+    std.text.push_u64(mut s, misses_delta)
+    s.push(" cache_evictions=")
+    std.text.push_u64(mut s, evictions_delta)
+    s.push(" hit_rate_pct=")
+    s.push(profile_fmt_hit_rate(hits_delta, misses_delta))
+    s.push(" misses_per_step=")
+    s.push(profile_fmt_per_step(misses_delta, weights.profile.decode_steps))
+    s.push(" cache_capacity=")
+    std.text.push_u64(mut s, weights.cache.index.capacity.to_u64())
+    s.push(" cache_filled=")
+    std.text.push_u64(mut s, weights.cache.index.filled.to_u64())
+    s
 }
 
 priv fn host_store_cache_part(mut cache_host: Vec<u8>, cache: ExpertCache, slot: u32, part: u32, src: [u8]) fails { WeightsError } {
@@ -1508,6 +1767,13 @@ priv fn fill_cache_part_async(session: Session, mut weights: Qwen4Weights, fd: s
 }
 
 priv fn fill_cache_expert_from_disk(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer_w: LayerWeights, expert_id: u32, cache_slot: u32) -> bool needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+    let t_fill = profile_now(weights)
+    let used_async = fill_cache_expert_from_disk_inner(session, mut weights, fd, layer_w, expert_id, cache_slot)?
+    profile_add_miss_fill(mut weights, t_fill)
+    used_async
+}
+
+priv fn fill_cache_expert_from_disk_inner(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer_w: LayerWeights, expert_id: u32, cache_slot: u32) -> bool needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
     let used_async = false
     for part in 0..3 {
         let p = part.to_u32()
@@ -1520,7 +1786,8 @@ priv fn fill_cache_expert_from_disk(session: Session, mut weights: Qwen4Weights,
     used_async
 }
 
-priv fn fence_async_expert_copies(session: Session) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+priv fn fence_async_expert_copies(session: Session, mut weights: Qwen4Weights) needs { std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+    let t_fence = profile_now(weights)
     let fenced = try {
         let ev = record_copy_event(session)?
         wait_event_stream0(session, ev)?
@@ -1536,6 +1803,7 @@ priv fn fence_async_expert_copies(session: Session) needs { std.mem.Arena, Dyn, 
             e => fail map_cuda(e)
         }
     }
+    profile_add_fence(mut weights, t_fence)
 }
 
 priv fn stage_layer_experts_cached(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, expert_ids: [u32]) needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
@@ -1545,9 +1813,11 @@ priv fn stage_layer_experts_cached(session: Session, mut weights: Qwen4Weights, 
         let accessed = cache_access(mut weights.cache.index, layer, id)
         let slot = accessed.slot
         if !accessed.hit {
+            let t_fill = profile_now(weights)
             fill_cache_part_from_disk(session, mut weights, fd, layer_w, id, slot, 0)?
             fill_cache_part_from_disk(session, mut weights, fd, layer_w, id, slot, 1)?
             fill_cache_part_from_disk(session, mut weights, fd, layer_w, id, slot, 2)?
+            profile_add_miss_fill(mut weights, t_fill)
         }
         copy_cache_part_to_stage(session, weights, slot, 0, s.to_u32(), layer_w.gate_exps.expert_stride)?
         copy_cache_part_to_stage(session, weights, slot, 1, s.to_u32(), layer_w.up_exps.expert_stride)?
@@ -1579,6 +1849,13 @@ priv fn stage_layer_experts(session: Session, mut weights: Qwen4Weights, fd: std
 }
 
 priv fn resolve_layer_experts(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, expert_ids: [u32]) -> Vec<ResolvedExpertPtrs> needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
+    let t0 = profile_now(weights)
+    let out = resolve_layer_experts_inner(session, mut weights, fd, layer, expert_ids)?
+    profile_add_resolve(mut weights, t0)
+    out
+}
+
+priv fn resolve_layer_experts_inner(session: Session, mut weights: Qwen4Weights, fd: std.os.Fd, layer: u32, expert_ids: [u32]) -> Vec<ResolvedExpertPtrs> needs { std.sys.Fs, std.mem.Arena, Dyn, std.Unsafe, Driver } fails { WeightsError } {
     check_stage_request(weights, layer, expert_ids)?
     let out: Vec<ResolvedExpertPtrs> = []
     if cache_enabled(weights.cache) && weights.cache.index.capacity >= expert_ids.len().to_u32() && weights.cache.dptr != 0 {
@@ -1600,7 +1877,7 @@ priv fn resolve_layer_experts(session: Session, mut weights: Qwen4Weights, fd: s
             })
         }
         if any_async {
-            fence_async_expert_copies(session)?
+            fence_async_expert_copies(session, mut weights)?
         }
         return out
     }

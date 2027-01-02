@@ -405,9 +405,11 @@ priv fn run_decode_gpu(session: Session, k: LayerKernels, pk: PleKernels, ak: At
     }
     let n_past = prompt_tokens
     while generated_ids.len() < decode_cfg.max_new_tokens.to_u64() && n_past < decode_cfg.max_ctx {
+        let t_sample = profile_now(weights)
         let next_id = sample_token(mut sampler, last_logits, recent_tokens, decode_cfg.sample_params) catch {
             e => fail .Sample { err: e }
         }
+        profile_add_sampling(mut weights, t_sample)
         if decode_is_stop_token(next_id, decode_cfg.stop_token_ids) {
             return decode_flush_end(mut decoder, mut buf, on_text, move generated_ids, prompt_tokens, .StopToken)
         }
