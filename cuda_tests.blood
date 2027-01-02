@@ -294,7 +294,6 @@ priv fn fake_api(pinned: bool) -> Api {
         cu_stream_wait_event: 1,
         cu_event_create: 1,
         cu_event_record: 1,
-        cu_event_query: 1,
         cu_event_destroy: 1,
     }
 }
@@ -530,7 +529,6 @@ test "sync succeeds on a host-fake session and fails on an unopened session" {
                 cu_stream_wait_event: base.cu_stream_wait_event,
                 cu_event_create: base.cu_event_create,
                 cu_event_record: base.cu_event_record,
-                cu_event_query: base.cu_event_query,
                 cu_event_destroy: base.cu_event_destroy,
             }
             let session = Session { lib: 0, ctx: 1, device: 0, api, host: 0 }
@@ -588,7 +586,6 @@ priv fn fake_launch_api() -> Api {
         cu_stream_wait_event: base.cu_stream_wait_event,
         cu_event_create: base.cu_event_create,
         cu_event_record: base.cu_event_record,
-        cu_event_query: base.cu_event_query,
         cu_event_destroy: base.cu_event_destroy,
     }
 }

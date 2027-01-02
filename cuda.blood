@@ -36,7 +36,6 @@ extern service Driver {
     @indirect fn cu_stream_wait_event(fp: u64, stream: u64, event: u64, flags: u32) -> i32
     @indirect fn cu_event_create(fp: u64, phEvent: u64, flags: u32) -> i32
     @indirect fn cu_event_record(fp: u64, event: u64, stream: u64) -> i32
-    @indirect fn cu_event_query(fp: u64, event: u64) -> i32
     @indirect fn cu_event_destroy(fp: u64, event: u64) -> i32
     @indirect fn host_memcpy_from_slice(fp: u64, dst: u64, @ptr src: [u8], n: u64) -> u64
     @indirect fn host_memcpy_to_slice(fp: u64, @ptr mut dst: [u8], src: u64, n: u64) -> u64
@@ -108,7 +107,6 @@ priv struct Api {
     cu_stream_wait_event: u64
     cu_event_create: u64
     cu_event_record: u64
-    cu_event_query: u64
     cu_event_destroy: u64
 }
 
@@ -223,7 +221,6 @@ priv fn load_api(lib: u64) -> Api needs { std.mem.Arena, Dyn } fails { CudaError
         cu_stream_wait_event: optional_sym(lib, "cuStreamWaitEvent")?,
         cu_event_create: optional_sym(lib, "cuEventCreate")?,
         cu_event_record: optional_sym(lib, "cuEventRecord")?,
-        cu_event_query: optional_sym(lib, "cuEventQuery")?,
         cu_event_destroy: optional_sym(lib, "cuEventDestroy_v2")?,
     }
 }
@@ -256,7 +253,6 @@ priv fn empty_api() -> Api {
         cu_stream_wait_event: 0,
         cu_event_create: 0,
         cu_event_record: 0,
-        cu_event_query: 0,
         cu_event_destroy: 0,
     }
 }
@@ -544,7 +540,7 @@ priv fn async_copy_ok(s: Session) -> bool {
 }
 
 pub fn async_miss_ready(s: Session) -> bool {
-    async_copy_ok(s) && s.api.cu_event_record != 0 && !host_fake(s.api.cu_event_record) && s.api.cu_event_query != 0 && !host_fake(s.api.cu_event_query) && s.miss_staging != 0 && s.events != 0 && s.api.cu_stream_wait_event != 0 && !host_fake(s.api.cu_stream_wait_event)
+    async_copy_ok(s) && s.api.cu_event_record != 0 && !host_fake(s.api.cu_event_record) && s.miss_staging != 0 && s.events != 0 && s.api.cu_stream_wait_event != 0 && !host_fake(s.api.cu_stream_wait_event)
 }
 
 pub fn memcpy_htod_async(s: Session, dst: u64, src: u64, n: u64) needs { Driver } fails { CudaError } {
@@ -670,17 +666,6 @@ pub fn record_copy_event(s: Session) -> u64 needs { std.Unsafe, Driver } fails {
     check(Driver.cu_event_record(api.cu_event_record, ev, s.copy_stream))?
     write_u64(s.events, counter + 1)
     ev
-}
-
-pub fn event_done(s: Session, ev: u64) -> bool needs { std.Unsafe, Driver } {
-    if ev == 0 {
-        return true
-    }
-    if s.api.cu_event_query == 0 || host_fake(s.api.cu_event_query) {
-        return false
-    }
-    let code = Driver.cu_event_query(s.api.cu_event_query, ev)
-    code == 0 || code == 34
 }
 
 pub fn wait_event_stream0(s: Session, ev: u64) needs { Driver } fails { CudaError } {
